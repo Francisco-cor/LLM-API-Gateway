@@ -448,7 +448,7 @@ Los presets **no** incluyen modelos, precios ni claves. Los defaults de capacida
 - [x] Fase 2D — Gemini `n>1`, SSE oversize, timeouts de lectura, cached tokens/IDs/finish/safety, Anthropic parallel_tool_calls+tool ordinals, Retry-After.
 - [x] Fase 3F — Helm, dashboards, reglas Prometheus, compose Redis/observabilidad, release GHCR lowercase/firma, versión inyectada, CI más estricta.
 - [x] Fase 3G — COC, GOVERNANCE, SUPPORT, editorconfig, ADR index, guía de providers, ejemplos.
-- [x] Fase 3E (parcial) — OpenAPI sincronizado (admin/health/embeddings/errores), README/proveedores, test de drift de rutas; conformance pendiente de un entorno con caché npm escribible.
+- [x] Fase 3E — OpenAPI sincronizado (admin/health/embeddings/errores), README/proveedores, test de drift de rutas y conformance Python+Node verde con upstream falso.
 - [x] Fase 3H (parcial) — fuzz de mensajes/SSE, tests de resiliencia, contrato, cobertura 69.9 % (>65 %).
 
 **Validación ejecutada en `main`:**
@@ -465,5 +465,6 @@ Los presets **no** incluyen modelos, precios ni claves. Los defaults de capacida
 | actionlint | verde |
 | Links Markdown | 0 roto |
 | `gateway -version` con ldflags | `v1.2.0`/commit |
+| Conformance SDK oficial Python + Node (fake upstream) | verde (chat, stream, tools, embeddings, models, 404, idempotencia) |
 
-**Pendiente / no incluido en esta ronda:** control plane Postgres, ledger, DNS pinning/redirect SSRF completo, headers `X-RateLimit-*` en todas las respuestas, sanitización de JSON Schema para Gemini, `providers.*.stream_idle_timeout` configurable, y una pasada de conformance en un entorno con caché npm escribible (el SDK Python sí se instala; el fallo observado fue `EROFS` en la caché npm del host, no del gateway).
+**Pendiente / no incluido en esta ronda:** control plane Postgres, ledger, DNS pinning/redirect SSRF completo, headers `X-RateLimit-*` en todas las respuestas, sanitización de JSON Schema para Gemini, `providers.*.stream_idle_timeout` configurable, y una pasada de conformance en CI sobre un runner estándar (localmente pasa con una caché npm escribible).
