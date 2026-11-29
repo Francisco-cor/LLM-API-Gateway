@@ -242,22 +242,26 @@ Prioridad: **P0** bloquea adopción; **P1** necesaria para operar; **P2** mejora
 | R-01 | **Cerrado** | `redocly lint --max-problems 0` (OpenAPI 3.1, zero warnings) y `oasdiff breaking --fail-on ERR` contra la rama base del PR o el tip remoto anterior (`github.event.before`) en push directo, en el job `openapi` de CI. Los cambios incompatibles intencionados requieren el marcador `[openapi-breaking-approved]`. Local: `make openapi-lint` / `make openapi-breaking`. |
 | R-03 | **Cerrado** | `internal/idempotency`: `Idempotency-Key` por tenant+ruta, fingerprint del body, replay de 2xx con `Idempotent-Replayed`, 409 `idempotency_key_reuse`/`in_progress`, single-flight local + lock Redis `SET NX`; store LRU acotado + Redis. Tests unitarios, de middleware y de integración cross-réplica. |
 | R-02 | **Cerrado** | Job `conformance` de CI: gateway real + upstream falso stdlib, `openai==3.51.0` (Python) y `openai@7.57.0` (Node) cubriendo chat, streaming con usage, tools, embeddings, `/v1/models`, 404 e idempotencia. `make conformance` en local. |
-| R-04 | **Cerrado** | Gate de cobertura 55 % con `-coverpkg=./...` y job de integración con Redis real; los smoke tests e2e de `tests/integration` usan upstream falso y se ejecutan en CI. |
-| R-04 | **Parcial** | Gate de cobertura al 55 % con `-coverpkg=./...` y job de integración Redis opt-in; falta el e2e con upstream falso. |
+| R-04 | **Cerrado** | Gate de cobertura 65 % con `-coverpkg=./...` (actual 69.9 %), job de integración con Redis real que falla si no hay Redis (`REQUIRE_REDIS=1`, cero SKIPs) y conformance SDK. |
 | R-07 | **Parcial** | Keys de tenant y admin key se recargan en caliente; el solape entre réplicas y la revocación ≤ 5 s requieren control plane. |
 | R-09 | **Parcial** | Audit `admin_audit` con actor fingerprint, acción y detalle; es log de proceso, no tabla persistente ni identidad de operador. |
 | R-13 | **Parcial** | Catálogo versionado y tarifas por millón con cache read/write; falta precio efectivo por fecha. |
 | R-15 | **Cerrado** | `internal/capability` define `Set`/`Overrides`/`Table` con defaults por proveedor y overrides por modelo/glob; `providers.<name>.capabilities` en YAML; `GET /admin/providers` expone el set efectivo. |
 | R-16 | **Cerrado** | `Registry.ResolveForChat` y `RemapForFallbackWithCapabilities` filtran weighted/patrón/fallback por capacidades; hedge y streaming también. Fallback sin candidato compatible registra `gateway_capability_mismatches_total` y no degrada tools/visión/JSON. |
 | R-17 | **Cerrado** | Validación temprana antes de llamar al proveedor: 400 `model_capability_mismatch` con `param` (`tools`, `messages`, `response_format`, `stream`) para tools/visión/audio/JSON. |
+| R-18 | **Cerrado** | `type: openai-compatible` con `base_url`, auth bearer/header/none, headers, query y paths con `{model}`; constructor/fábrica por configuración; Azure incluido. `docs/PROVIDERS.md`. |
+| R-19 | **Cerrado** | Presets Groq, DeepSeek, OpenRouter, Together, Fireworks, Mistral, xAI, Ollama, vLLM, LM Studio, llama.cpp y Azure; backends locales sin API key. |
+| R-20 | **Parcial** | Azure OpenAI funciona vía preset (deployment + api-version + api-key); no hay cliente nativo ni auto-discovery de deployments. |
 | R-23 | **Parcial** | Strict valida https, hosts privados/loopback/link-local y metadata, con `allow_private`; faltan DNS pinning y allowlist de redirects. |
 | R-26 | **Parcial** | Admin key rota sin reiniciar; `/metrics` sigue sin autenticación. |
+| R-28 | **Parcial** | Dashboard Grafana y reglas Prometheus versionados; SLOs medidos y alertmanager siguen pendientes. |
+| R-29 | **Parcial** | Helm chart de producción (`deploy/helm/llm-api-gateway`); faltan Terraform y e2e en kind. |
 
-Todo lo demás (R-05, R-06, R-08, R-10–R-12, R-14, R-18–R-22, R-24, R-25, R-27–R-30) sigue **pendiente**.
+Todo lo demás (R-05, R-06, R-08, R-10–R-12, R-14, R-21, R-22, R-24, R-25, R-27, R-30) sigue **pendiente**.
 
 **Fuera de alcance hasta que lo pidan clientes:** operador de Kubernetes, plugins WASM, facturación con Stripe, multi-región activo-activo, fine-tuning, batches, realtime API.
 
-**Dependencias críticas:** R-05 bloquea R-06/R-07/R-08/R-10/R-11. R-10 bloquea R-11/R-12/R-14. R-15 bloquea R-16/R-17. R-18 no debería empezar antes de R-05: un adaptador genérico sin control plane multiplica configuración manual.
+**Dependencias críticas:** R-05 bloquea R-06/R-07/R-08/R-10/R-11. R-10 bloquea R-11/R-12/R-14. R-15 bloquea R-16/R-17. La secuencia original recomendaba R-05 antes que R-18; esta ronda priorizó R-18/R-19 por ser una barrera de adopción open source, aceptando que el control plane siga pendiente.
 
 ---
 
