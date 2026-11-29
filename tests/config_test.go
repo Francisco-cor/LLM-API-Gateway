@@ -820,3 +820,33 @@ func TestConfig_WatchTreatsStaleSnapshotAsApplied(t *testing.T) {
 		t.Fatalf("reported errors = %d, want 0 for a stale snapshot", got)
 	}
 }
+
+func TestConfig_CORSNormalizesOrigins(t *testing.T) {
+	cfg, err := loadConfig(t, baseConfigYAML(`
+cors:
+  allowed_origins:
+    - "HTTPS://App.Example.com/"
+    - "http://localhost:3000/"
+    - "https://app.example.com:443"
+`))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	want := []string{"https://app.example.com", "http://localhost:3000", "https://app.example.com"}
+	if len(cfg.CORS.AllowedOrigins) != len(want) {
+		t.Fatalf("origins = %v, want %v", cfg.CORS.AllowedOrigins, want)
+	}
+	for i := range want {
+		if cfg.CORS.AllowedOrigins[i] != want[i] {
+			t.Fatalf("origins = %v, want %v", cfg.CORS.AllowedOrigins, want)
+		}
+	}
+
+	invalid := baseConfigYAML(`
+cors:
+  allowed_origins: ["https://app.example.com/admin"]
+`)
+	if _, err := loadConfig(t, invalid); err == nil || !strings.Contains(err.Error(), "cors.allowed_origins") {
+		t.Fatalf("origin with a path error = %v, want cors.allowed_origins failure", err)
+	}
+}

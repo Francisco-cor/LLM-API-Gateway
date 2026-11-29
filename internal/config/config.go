@@ -239,6 +239,45 @@ type CORSConfig struct {
 	AllowedOrigins []string `yaml:"allowed_origins"`
 }
 
+// NormalizeOrigin canonicalizes a CORS origin so entries match the Origin
+// header a browser sends: lowercase scheme/host, no trailing slash, no
+// default port. "*" is preserved. Paths, queries, fragments and userinfo are
+// rejected because an Origin header never contains them.
+func NormalizeOrigin(raw string) (string, error) {
+	origin := strings.TrimSpace(raw)
+	if origin == "" {
+		return "", fmt.Errorf("cors.allowed_origins must not contain an empty origin")
+	}
+	if origin == "*" {
+		return origin, nil
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("cors.allowed_origins entry %q is not a valid origin", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("cors.allowed_origins entry %q must use http or https", raw)
+	}
+	if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return "", fmt.Errorf("cors.allowed_origins entry %q must be scheme://host[:port] with no path, query or credentials", raw)
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("cors.allowed_origins entry %q has no host", raw)
+	}
+	port := u.Port()
+	if scheme == "http" && port == "80" || scheme == "https" && port == "443" {
+		port = ""
+	}
+	if port != "" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host, nil
+}
+
 type AuthConfig struct {
 	Enabled bool           `yaml:"enabled"`
 	Keys    []APIKeyConfig `yaml:"keys"`
@@ -388,6 +427,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Logging.Format != "" && c.Logging.Format != "json" && c.Logging.Format != "text" {
 		return fmt.Errorf("logging.format must be json or text, got %q", c.Logging.Format)
+	}
+	for _, origin := range c.CORS.AllowedOrigins {
+		if _, err := NormalizeOrigin(origin); err != nil {
+			return err
+		}
 	}
 	if c.RateLimit.RequestsPerMinute < 0 {
 		return fmt.Errorf("rate_limit.requests_per_minute must be >= 0")
@@ -1088,6 +1132,11 @@ func setDefaults(cfg *Config) {
 	if cfg.Admin.BindAddress == "" {
 		// The admin surface must not be reachable from other hosts by default.
 		cfg.Admin.BindAddress = "127.0.0.1"
+	}
+	for i, origin := range cfg.CORS.AllowedOrigins {
+		if normalized, err := NormalizeOrigin(origin); err == nil {
+			cfg.CORS.AllowedOrigins[i] = normalized
+		}
 	}
 	if cfg.Admin.APIKey == "" {
 		// allow env var ADMIN_API_KEY as fallback
