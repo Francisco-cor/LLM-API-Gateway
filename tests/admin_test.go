@@ -142,6 +142,120 @@ func TestAdmin_GetConfigRedacted(t *testing.T) {
 	}
 }
 
+func TestAdmin_GetConfigRedactsProviderHeadersAndQuery(t *testing.T) {
+	cfg, err := config.Load(writeTempConfig(t, `
+server:
+  port: 8080
+providers:
+  openai:
+    api_key: provider-secret
+    base_url: https://api.openai.com/v1
+    timeout: 30s
+    models: [gpt-4o]
+  custom:
+    type: openai-compatible
+    api_key: provider-secret
+    base_url: https://api.example.com/v1
+    timeout: 30s
+    models: [custom-model]
+    auth:
+      type: none
+    headers:
+      Authorization: "Bearer header-secret"
+      X-Org: platform
+    query:
+      api-version: "2024-10-21"
+      key: query-secret
+fallback_chain: [openai]
+admin:
+  port: 8081
+  api_key: secret123
+logging:
+  level: info
+  format: json
+`))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	registry := proxy.NewRegistry([]provider.Provider{
+		&mockProvider{name: "openai", models: []string{"gpt-4o"}},
+		&mockProvider{name: "custom", models: []string{"custom-model"}},
+	})
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, registry, nil, nil)
+	h := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+	req.Header.Set("Authorization", "Bearer secret123")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /admin/config %d body %s", w.Code, w.Body.String())
+	}
+	raw := w.Body.String()
+	for _, secret := range []string{"provider-secret", "header-secret", "query-secret"} {
+		if strings.Contains(raw, secret) {
+			t.Errorf("GET /admin/config leaked %q: %s", secret, raw)
+		}
+	}
+
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	providers, ok := body["Providers"].(map[string]any)
+	if !ok {
+		t.Fatalf("Providers not in body: %v", body)
+	}
+	custom, ok := providers["custom"].(map[string]any)
+	if !ok {
+		t.Fatalf("custom provider not in body: %v", providers)
+	}
+	if custom["APIKey"] != "***" {
+		t.Errorf("custom APIKey not redacted: %v", custom["APIKey"])
+	}
+	headers, ok := custom["Headers"].(map[string]any)
+	if !ok {
+		t.Fatalf("custom Headers not in body: %v", custom)
+	}
+	if headers["Authorization"] != "***" {
+		t.Errorf("Authorization header not redacted: %v", headers["Authorization"])
+	}
+	if headers["X-Org"] != "platform" {
+		t.Errorf("non-secret header was altered: %v", headers["X-Org"])
+	}
+	query, ok := custom["Query"].(map[string]any)
+	if !ok {
+		t.Fatalf("custom Query not in body: %v", custom)
+	}
+	if query["key"] != "***" {
+		t.Errorf("query key not redacted: %v", query["key"])
+	}
+	if query["api-version"] != "2024-10-21" {
+		t.Errorf("non-secret query value was altered: %v", query["api-version"])
+	}
+
+	// Redaction must not mutate the live config: later requests still use the
+	// real credentials.
+	if got := cfg.Providers["custom"].Headers["Authorization"]; got != "Bearer header-secret" {
+		t.Errorf("live header mutated to %q", got)
+	}
+	if got := cfg.Providers["custom"].Query["key"]; got != "query-secret" {
+		t.Errorf("live query mutated to %q", got)
+	}
+
+	// /admin/providers must stay a provider list, without leaking config.
+	req = httptest.NewRequest(http.MethodGet, "/admin/providers", nil)
+	req.Header.Set("Authorization", "Bearer secret123")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /admin/providers %d", w.Code)
+	}
+	if strings.Contains(w.Body.String(), "provider-secret") || strings.Contains(w.Body.String(), "header-secret") {
+		t.Errorf("GET /admin/providers leaked a credential: %s", w.Body.String())
+	}
+}
+
 func TestAdmin_ReloadRollback(t *testing.T) {
 	valid := minimalValidConfig()
 	path := writeTempConfig(t, valid)
