@@ -167,6 +167,9 @@ func ToAnthropicStrict(req types.ChatRequest) (AnthropicRequest, error) {
 	}
 	native.Tools = tools
 	native.ToolChoice = toAnthropicToolChoice(req.ToolChoice)
+	if req.ParallelToolCalls != nil && !*req.ParallelToolCalls && len(tools) > 0 {
+		native.ToolChoice = disableParallelToolUse(native.ToolChoice)
+	}
 
 	var systemParts []string
 	for _, msg := range req.Messages {
@@ -317,6 +320,48 @@ func toAnthropicTools(tools []types.Tool) ([]AnthropicTool, error) {
 		})
 	}
 	return native, nil
+}
+
+// disableParallelToolUse merges Anthropic's disable_parallel_tool_use into an
+// existing tool_choice. The flag is only meaningful for auto/any/tool; "none"
+// means no tool is allowed, so it is left untouched.
+func disableParallelToolUse(choice any) any {
+	if choice == nil {
+		return map[string]any{"type": "auto", "disable_parallel_tool_use": true}
+	}
+	switch value := choice.(type) {
+	case string:
+		switch value {
+		case "none":
+			return choice
+		case "required":
+			return map[string]any{"type": "any", "disable_parallel_tool_use": true}
+		default:
+			return map[string]any{"type": "auto", "disable_parallel_tool_use": true}
+		}
+	case map[string]string:
+		if value["type"] == "none" {
+			return choice
+		}
+		merged := make(map[string]any, len(value)+1)
+		for key, item := range value {
+			merged[key] = item
+		}
+		merged["disable_parallel_tool_use"] = true
+		return merged
+	case map[string]any:
+		if value["type"] == "none" {
+			return choice
+		}
+		merged := make(map[string]any, len(value)+1)
+		for key, item := range value {
+			merged[key] = item
+		}
+		merged["disable_parallel_tool_use"] = true
+		return merged
+	default:
+		return choice
+	}
 }
 
 func toAnthropicToolChoice(choice any) any {

@@ -411,3 +411,80 @@ func TestGeminiResponseIDIsUnique(t *testing.T) {
 		t.Fatalf("ids = %q and %q, want non-empty and distinct", first.ID, second.ID)
 	}
 }
+
+func TestAnthropicHonorsDisableParallelToolUse(t *testing.T) {
+	tools := []types.Tool{{Type: "function", Function: types.ToolFunc{Name: "lookup"}}}
+	disabled, enabled := false, true
+
+	tests := []struct {
+		name        string
+		tools       []types.Tool
+		choice      any
+		parallel    *bool
+		wantType    string
+		wantName    string
+		wantDisable bool
+	}{
+		{
+			name: "auto choice gains disable flag", tools: tools, parallel: &disabled,
+			wantType: "auto", wantDisable: true,
+		},
+		{
+			name: "required merges with disable flag", tools: tools, parallel: &disabled, choice: "required",
+			wantType: "any", wantDisable: true,
+		},
+		{
+			name: "function choice keeps tool and name", tools: tools, parallel: &disabled,
+			choice:   map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}},
+			wantType: "tool", wantName: "lookup", wantDisable: true,
+		},
+		{
+			name: "none is left untouched", tools: tools, parallel: &disabled, choice: "none",
+			wantType: "none",
+		},
+		{
+			name: "parallel enabled leaves choice nil", tools: tools, parallel: &enabled,
+		},
+		{
+			name: "no tools leaves choice nil", parallel: &disabled,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			native, err := ToAnthropicStrict(types.ChatRequest{
+				Tools:             tc.tools,
+				ToolChoice:        tc.choice,
+				ParallelToolCalls: tc.parallel,
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantType == "" {
+				if native.ToolChoice != nil {
+					t.Fatalf("tool_choice = %#v, want nil", native.ToolChoice)
+				}
+				return
+			}
+			switch choice := native.ToolChoice.(type) {
+			case map[string]string:
+				if choice["type"] != tc.wantType || choice["name"] != tc.wantName {
+					t.Errorf("tool_choice = %#v, want type %q name %q", choice, tc.wantType, tc.wantName)
+				}
+				if tc.wantDisable {
+					t.Errorf("tool_choice = %#v, missing disable_parallel_tool_use", choice)
+				}
+			case map[string]any:
+				name, _ := choice["name"].(string)
+				if choice["type"] != tc.wantType || name != tc.wantName {
+					t.Errorf("tool_choice = %#v, want type %q name %q", choice, tc.wantType, tc.wantName)
+				}
+				got, _ := choice["disable_parallel_tool_use"].(bool)
+				if got != tc.wantDisable {
+					t.Errorf("disable_parallel_tool_use = %v, want %v", got, tc.wantDisable)
+				}
+			default:
+				t.Fatalf("tool_choice = %#v (%T)", native.ToolChoice, native.ToolChoice)
+			}
+		})
+	}
+}

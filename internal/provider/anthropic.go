@@ -176,13 +176,15 @@ func (a *Anthropic) SendStream(ctx context.Context, req ChatRequest) (<-chan Str
 		}
 
 		created := time.Now().Unix()
-		messageID := "chatcmpl-anthropic"
+		messageID := translate.NewResponseID("anthropic")
 		includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
 		promptTokens, completionTokens, cachedTokens := 0, 0, 0
-		toolBlocks := make(map[int]struct {
-			id   string
-			name string
-		})
+		type toolBlock struct {
+			id      string
+			name    string
+			ordinal int
+		}
+		toolBlocks := make(map[int]toolBlock)
 
 		emit := func(chunk StreamChunk) bool {
 			select {
@@ -295,10 +297,12 @@ func (a *Anthropic) SendStream(ctx context.Context, req ChatRequest) (<-chan Str
 					} `json:"content_block"`
 				}
 				if json.Unmarshal([]byte(payload), &evt) == nil && evt.ContentBlock.Type == "tool_use" {
-					toolBlocks[evt.Index] = struct {
-						id   string
-						name string
-					}{id: evt.ContentBlock.ID, name: evt.ContentBlock.Name}
+					block := toolBlock{
+						id:      evt.ContentBlock.ID,
+						name:    evt.ContentBlock.Name,
+						ordinal: len(toolBlocks),
+					}
+					toolBlocks[evt.Index] = block
 					if !emit(StreamChunk{
 						ID:      messageID,
 						Object:  "chat.completion.chunk",
@@ -307,7 +311,7 @@ func (a *Anthropic) SendStream(ctx context.Context, req ChatRequest) (<-chan Str
 						Choices: []StreamChoice{{
 							Index: 0,
 							Delta: ChatMessage{Role: "assistant", ToolCalls: []ToolCall{{
-								Index: evt.Index,
+								Index: block.ordinal,
 								ID:    evt.ContentBlock.ID,
 								Type:  "function",
 								Function: ToolCallFunction{
@@ -346,7 +350,7 @@ func (a *Anthropic) SendStream(ctx context.Context, req ChatRequest) (<-chan Str
 					}
 				}
 				if evt.Delta.PartialJSON != "" {
-					if _, ok := toolBlocks[evt.Index]; ok {
+					if block, ok := toolBlocks[evt.Index]; ok {
 						if !emit(StreamChunk{
 							ID:      messageID,
 							Object:  "chat.completion.chunk",
@@ -355,7 +359,7 @@ func (a *Anthropic) SendStream(ctx context.Context, req ChatRequest) (<-chan Str
 							Choices: []StreamChoice{{
 								Index: 0,
 								Delta: ChatMessage{ToolCalls: []ToolCall{{
-									Index:    evt.Index,
+									Index:    block.ordinal,
 									Function: ToolCallFunction{Arguments: evt.Delta.PartialJSON},
 								}}},
 							}},

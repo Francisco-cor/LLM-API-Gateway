@@ -184,13 +184,13 @@ func TestAnthropicStreamFixtures(t *testing.T) {
 		t.Fatalf("chunks = %d, want 5 (tool start, two args, finish, usage)", len(got))
 	}
 	start := got[0].Choices[0].Delta.ToolCalls[0]
-	if start.Index != 1 || start.ID != "toolu_1" || start.Function.Name != "lookup" {
+	if start.Index != 0 || start.ID != "toolu_1" || start.Function.Name != "lookup" {
 		t.Errorf("tool start = %+v", start)
 	}
 	for _, index := range []int{1, 2} {
 		call := got[index].Choices[0].Delta.ToolCalls[0]
-		if call.Index != 1 || call.ID != "" || call.Function.Name != "" {
-			t.Errorf("tool delta %d = %+v, want only index/arguments", index, call)
+		if call.Index != 0 || call.ID != "" || call.Function.Name != "" {
+			t.Errorf("tool delta %d = %+v, want only ordinal 0/arguments", index, call)
 		}
 	}
 	if got[1].Choices[0].Delta.ToolCalls[0].Function.Arguments != `{"q":` {
@@ -674,5 +674,94 @@ func TestHealthCheckDrainsBodiesForKeepAlive(t *testing.T) {
 				t.Fatalf("connections = %d, want 1 (health body must be drained for keep-alive)", got)
 			}
 		})
+	}
+}
+
+// TestAnthropicStreamToolCallIndexUsesToolOrdinal covers a text block before
+// two tool blocks: OpenAI's tool-call index counts tools, not content blocks,
+// so the two tools must be [0,1] even though their content blocks are 1 and 2.
+func TestAnthropicStreamToolCallIndexUsesToolOrdinal(t *testing.T) {
+	fixture := "" +
+		"event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n" +
+		"event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n" +
+		"event: content_block_start\ndata: {\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_a\",\"name\":\"a\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" +
+		"event: content_block_start\ndata: {\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_b\",\"name\":\"b\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" +
+		"event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n" +
+		"event: message_stop\ndata: {}\n\n"
+
+	srv, _ := captureProviderRequest(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w, fixture)
+	})
+	p := NewAnthropic("secret", srv.URL, time.Second, nil)
+	chunks, errs := p.SendStream(context.Background(), ChatRequest{
+		Model:    "claude-test",
+		Messages: []ChatMessage{{Role: "user", Content: "find both"}},
+	})
+	got, err := collectStream(t, chunks, errs)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var indexes []int
+	var names []string
+	for _, chunk := range got {
+		for _, call := range chunk.Choices[0].Delta.ToolCalls {
+			indexes = append(indexes, call.Index)
+			if call.Function.Name != "" {
+				names = append(names, call.Function.Name)
+			}
+		}
+	}
+	wantIndexes := []int{0, 0, 1, 1}
+	if len(indexes) != len(wantIndexes) {
+		t.Fatalf("tool indexes = %v, want %v", indexes, wantIndexes)
+	}
+	for i := range wantIndexes {
+		if indexes[i] != wantIndexes[i] {
+			t.Fatalf("tool indexes = %v, want %v", indexes, wantIndexes)
+		}
+	}
+	if len(names) != 2 || names[0] != "a" || names[1] != "b" {
+		t.Fatalf("tool names = %v, want [a b]", names)
+	}
+}
+
+// TestAnthropicStreamIDsAreUniqueAcrossRequests ensures synthetic stream ids
+// do not collide between concurrent requests that reuse the same adapter.
+func TestAnthropicStreamIDsAreUniqueAcrossRequests(t *testing.T) {
+	fixture := "" +
+		"event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+		"event: message_stop\ndata: {}\n\n"
+	srv, _ := captureProviderRequest(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w, fixture)
+	})
+	p := NewAnthropic("secret", srv.URL, time.Second, nil)
+
+	ids := make(chan string, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			chunks, errs := p.SendStream(context.Background(), ChatRequest{
+				Model:    "claude-test",
+				Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+			})
+			id := ""
+			for chunk := range chunks {
+				if id == "" {
+					id = chunk.ID
+				}
+			}
+			for range errs {
+			}
+			ids <- id
+		}()
+	}
+	first, second := <-ids, <-ids
+	if first == "" || second == "" {
+		t.Fatalf("ids = %q and %q, want non-empty", first, second)
+	}
+	if first == second {
+		t.Fatalf("ids = %q and %q, want distinct per request", first, second)
 	}
 }
