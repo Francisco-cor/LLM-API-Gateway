@@ -182,6 +182,18 @@ groups:
           description: "Only meaningful when cache.enabled is true. Review TTL, key scoping and prompt variance."
           runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#5-diagnóstico-rápido-con-métricas"
 
+      - alert: LedgerBudgetDrift
+        expr: max by (tenant) (gateway_ledger_reconciliation_drift_ratio) > 0.005
+        for: 2h
+        labels:
+          severity: warning
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Ledger and budget drifted for tenant {{ $labels.tenant }}"
+          description: "Relative USD drift is {{ $value }} for the current UTC month. The ledger lags the budget by the flush interval; a sustained drift means lost ledger events, different prices or wrong month attribution. Check gateway_ledger_events_total{result=\"dropped\"|\"failed\"} and gateway_ledger_write_errors_total."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#414-reconciliación-ledgerbudget"
+
       - alert: IdempotencyConflictSpike
         expr: gateway:idempotency_anomaly_rate5m > 0.05
         for: 15m

@@ -110,6 +110,28 @@ var (
 		Buckets: []float64{1, 5, 10, 25, 50, 100, 200, 500, 1000},
 	})
 
+	// Ledger reconciliation compares committed ledger usage with budget
+	// counters. `result` is ok, drift or error.
+	LedgerReconcileRuns = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "gateway_ledger_reconciliation_runs_total",
+		Help: "Ledger reconciliation runs by result",
+	}, []string{"result"})
+
+	LedgerReconcileDriftUSD = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "gateway_ledger_reconciliation_drift_usd",
+		Help: "Absolute USD difference between ledger and budget for the current month",
+	}, []string{"tenant"})
+
+	LedgerReconcileDriftTokens = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "gateway_ledger_reconciliation_drift_tokens",
+		Help: "Absolute token difference between ledger and budget for the current month",
+	}, []string{"tenant"})
+
+	LedgerReconcileDriftRatio = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "gateway_ledger_reconciliation_drift_ratio",
+		Help: "Relative USD drift between ledger and budget (0.005 = 0.5%)",
+	}, []string{"tenant"})
+
 	// Control plane state, sampled by the credential poll loop.
 	ControlPlaneCredentials = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "gateway_control_plane_credentials",

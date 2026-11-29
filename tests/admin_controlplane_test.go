@@ -115,11 +115,19 @@ func (f *fakeControlPlane) RevokeKey(_ context.Context, _, slug, id string) erro
 	return controlplane.ErrNotFound
 }
 
-func (f *fakeControlPlane) RotateKey(ctx context.Context, actor, slug, id string) (controlplane.CreatedKey, error) {
+func (f *fakeControlPlane) RotateKey(ctx context.Context, actor, slug, id string, overlap time.Duration) (controlplane.CreatedKey, error) {
+	if overlap < 0 || overlap > 24*time.Hour {
+		return controlplane.CreatedKey{}, controlplane.ErrInvalid
+	}
 	if err := f.RevokeKey(ctx, actor, slug, id); err != nil {
 		return controlplane.CreatedKey{}, err
 	}
-	return f.CreateKey(ctx, actor, slug, "rotated", []string{"chat:write"}, nil)
+	created, err := f.CreateKey(ctx, actor, slug, "rotated", []string{"chat:write"}, nil)
+	if err == nil {
+		retireAt := time.Now().Add(overlap)
+		created.PreviousKeyRetiresAt = &retireAt
+	}
+	return created, err
 }
 
 func newControlPlaneAdminServer(t *testing.T, fake admin.ControlPlane, adminKey string) http.Handler {
@@ -234,9 +242,18 @@ func TestAdminControlPlaneKeyLifecycle(t *testing.T) {
 	}
 
 	rec = httptest.NewRecorder()
-	handler.ServeHTTP(rec, adminRequest(http.MethodPost, "/admin/tenants/acme/keys/"+created.ID+"/rotate", ""))
+	handler.ServeHTTP(rec, adminRequest(http.MethodPost, "/admin/tenants/acme/keys/"+created.ID+"/rotate?overlap=5m", ""))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("rotate status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "previous_key_retires_at") {
+		t.Fatalf("rotate response lacks previous_key_retires_at: %s", rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, adminRequest(http.MethodPost, "/admin/tenants/acme/keys/"+created.ID+"/rotate?overlap=25h", ""))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized overlap status = %d body=%s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -300,6 +317,6 @@ func (e *errorControlPlane) CreateKey(context.Context, string, string, string, [
 func (e *errorControlPlane) RevokeKey(context.Context, string, string, string) error {
 	return e.err
 }
-func (e *errorControlPlane) RotateKey(context.Context, string, string, string) (controlplane.CreatedKey, error) {
+func (e *errorControlPlane) RotateKey(context.Context, string, string, string, time.Duration) (controlplane.CreatedKey, error) {
 	return controlplane.CreatedKey{}, e.err
 }

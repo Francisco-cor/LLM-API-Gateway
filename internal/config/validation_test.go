@@ -377,3 +377,44 @@ func TestStrictControlPlaneNeedsAuth(t *testing.T) {
 		t.Fatalf("strict error = %v, want control_plane/auth message", err)
 	}
 }
+
+func TestLedgerReconciliationDefaultsAndBounds(t *testing.T) {
+	cfg := &Config{Ledger: LedgerConfig{Enabled: true, PostgresURL: "postgres://db/gateway"}}
+	setDefaults(cfg)
+	if cfg.Ledger.ReconcileInterval != time.Hour {
+		t.Fatalf("reconcile_interval = %v, want 1h", cfg.Ledger.ReconcileInterval)
+	}
+	if cfg.Ledger.ReconcileThreshold != 0.005 {
+		t.Fatalf("reconcile_threshold = %v, want 0.005", cfg.Ledger.ReconcileThreshold)
+	}
+	base := LedgerConfig{
+		Enabled:            true,
+		PostgresURL:        "postgres://db/gateway",
+		QueueSize:          10,
+		BatchSize:          1,
+		FlushInterval:      time.Second,
+		WriteTimeout:       time.Second,
+		MaxAttempts:        1,
+		ReconcileInterval:  time.Minute,
+		ReconcileThreshold: 0.01,
+	}
+	cases := []struct {
+		name   string
+		mutate func(*LedgerConfig)
+		want   string
+	}{
+		{"interval too small", func(l *LedgerConfig) { l.ReconcileInterval = 30 * time.Second }, "at least 1m"},
+		{"interval too large", func(l *LedgerConfig) { l.ReconcileInterval = 48 * time.Hour }, "reconcile_interval"},
+		{"threshold above one", func(l *LedgerConfig) { l.ReconcileThreshold = 1.5 }, "reconcile_threshold"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := base
+			tc.mutate(&l)
+			err := l.validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}

@@ -76,7 +76,7 @@ type ControlPlane interface {
 	ListKeys(ctx context.Context, slug string) ([]controlplane.APIKey, error)
 	CreateKey(ctx context.Context, actor, slug, name string, scopes []string, expiresAt *time.Time) (controlplane.CreatedKey, error)
 	RevokeKey(ctx context.Context, actor, slug, id string) error
-	RotateKey(ctx context.Context, actor, slug, id string) (controlplane.CreatedKey, error)
+	RotateKey(ctx context.Context, actor, slug, id string, overlap time.Duration) (controlplane.CreatedKey, error)
 }
 
 // SetControlPlane installs the persistent control plane. It must be called

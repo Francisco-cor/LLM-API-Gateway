@@ -150,3 +150,49 @@ func sanitizePQError(err error) error {
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	return migrate.Run(ctx, pool)
 }
+
+// TenantUsage aggregates ledger rows for one tenant over a time window.
+type TenantUsage struct {
+	Tenant           string
+	Events           int
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
+	CostUSD          float64
+}
+
+// UsageByTenant aggregates committed usage for reconciliation. The window is
+// [from, to); callers normally pass the start of the UTC month and now.
+func (s *PostgresSink) UsageByTenant(ctx context.Context, from, to time.Time) (map[string]TenantUsage, error) {
+	if s == nil || s.pool == nil {
+		return nil, errors.New("ledger postgres sink is not configured")
+	}
+	rows, err := s.pool.Query(ctx, `
+		select tenant,
+		       count(*),
+		       coalesce(sum(prompt_tokens), 0),
+		       coalesce(sum(completion_tokens), 0),
+		       coalesce(sum(total_tokens), 0),
+		       coalesce(sum(cost_usd), 0)::float8
+		from usage_events
+		where created_at >= $1 and created_at < $2
+		group by tenant`, from.UTC(), to.UTC())
+	if err != nil {
+		return nil, sanitizePQError(err)
+	}
+	defer rows.Close()
+	out := make(map[string]TenantUsage)
+	for rows.Next() {
+		var usage TenantUsage
+		var events, prompt, completion, total int64
+		if err := rows.Scan(&usage.Tenant, &events, &prompt, &completion, &total, &usage.CostUSD); err != nil {
+			return nil, sanitizePQError(err)
+		}
+		usage.Events = int(events)
+		usage.PromptTokens = int(prompt)
+		usage.CompletionTokens = int(completion)
+		usage.TotalTokens = int(total)
+		out[usage.Tenant] = usage
+	}
+	return out, sanitizePQError(rows.Err())
+}

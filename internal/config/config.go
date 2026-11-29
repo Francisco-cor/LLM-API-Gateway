@@ -118,6 +118,15 @@ type LedgerConfig struct {
 	WriteTimeout  time.Duration `yaml:"write_timeout"`
 	MaxAttempts   int           `yaml:"max_attempts"`
 	RetryDelay    time.Duration `yaml:"retry_delay"`
+	// ReconcileInterval runs the ledger-vs-budget comparison. Zero keeps the
+	// 1h default when the ledger is enabled; negative is rejected.
+	ReconcileInterval time.Duration `yaml:"reconcile_interval"`
+	// DisableReconciliation opts out of the periodic comparison without
+	// disabling the ledger itself.
+	DisableReconciliation bool `yaml:"disable_reconciliation"`
+	// ReconcileThreshold is the relative USD drift that logs a warning. Zero
+	// keeps the 0.5% default.
+	ReconcileThreshold float64 `yaml:"reconcile_threshold"`
 }
 
 type RoutingConfig struct {
@@ -157,6 +166,15 @@ func (l LedgerConfig) validate() error {
 	}
 	if l.RetryDelay < 0 || l.RetryDelay > maxLedgerRetryDelay {
 		return fmt.Errorf("ledger.retry_delay must be >= 0 and <= %s", maxLedgerRetryDelay)
+	}
+	if l.ReconcileInterval < 0 || l.ReconcileInterval > maxLedgerReconcileInterval {
+		return fmt.Errorf("ledger.reconcile_interval must be >= 0 and <= %s", maxLedgerReconcileInterval)
+	}
+	if l.ReconcileInterval > 0 && l.ReconcileInterval < time.Minute {
+		return fmt.Errorf("ledger.reconcile_interval must be at least 1m")
+	}
+	if l.ReconcileThreshold < 0 || l.ReconcileThreshold > 1 {
+		return fmt.Errorf("ledger.reconcile_threshold must be between 0 and 1")
 	}
 	if l.PostgresURL == "" {
 		if l.Enabled {
@@ -1013,11 +1031,12 @@ const (
 
 	// Ledger bounds keep a typo from turning the async writer into either an
 	// unbounded buffer or a retry loop that outlives shutdown.
-	maxLedgerQueueSize     = 1_000_000
-	maxLedgerFlushInterval = time.Minute
-	maxLedgerWriteTimeout  = 5 * time.Minute
-	maxLedgerAttempts      = 10
-	maxLedgerRetryDelay    = time.Minute
+	maxLedgerQueueSize         = 1_000_000
+	maxLedgerFlushInterval     = time.Minute
+	maxLedgerWriteTimeout      = 5 * time.Minute
+	maxLedgerAttempts          = 10
+	maxLedgerRetryDelay        = time.Minute
+	maxLedgerReconcileInterval = 24 * time.Hour
 
 	minControlPlaneReloadInterval = 250 * time.Millisecond
 	maxControlPlaneReloadInterval = 5 * time.Minute
@@ -1316,6 +1335,12 @@ func setDefaults(cfg *Config) {
 	}
 	if cfg.Ledger.RetryDelay == 0 {
 		cfg.Ledger.RetryDelay = 500 * time.Millisecond
+	}
+	if cfg.Ledger.Enabled && !cfg.Ledger.DisableReconciliation && cfg.Ledger.ReconcileInterval == 0 {
+		cfg.Ledger.ReconcileInterval = time.Hour
+	}
+	if cfg.Ledger.Enabled && cfg.Ledger.ReconcileThreshold == 0 {
+		cfg.Ledger.ReconcileThreshold = 0.005
 	}
 	if cfg.ControlPlane.ReloadInterval == 0 {
 		cfg.ControlPlane.ReloadInterval = 5 * time.Second

@@ -629,3 +629,34 @@ func TestRedisStoreReplaceURLDisableAndFailurePreservesClient(t *testing.T) {
 		t.Fatalf("WithClient after disable = %v, want ErrUnavailable", err)
 	}
 }
+
+func TestRedisBudgetUsageSnapshotExcludesReservations(t *testing.T) {
+	client := newRedisClient(t)
+	prefix := uniquePrefix(t)
+	cleanupKeys(t, client, "budget:*")
+
+	mgr := newBudgetManager(t, client, 1_000_000, budget.Options{})
+	tenant := prefix + ":snapshot"
+
+	reservation, err := mgr.Reserve(tenant, 100, 0)
+	if err != nil || reservation == nil {
+		t.Fatalf("reserve: %v, %v", reservation, err)
+	}
+	tokens, usd, err := mgr.UsageSnapshot(tenant)
+	if err != nil {
+		t.Fatalf("UsageSnapshot: %v", err)
+	}
+	if tokens != 0 || usd != 0 {
+		t.Fatalf("snapshot before commit = %d, %v; want committed only", tokens, usd)
+	}
+	if err := reservation.Commit(100, 0); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	tokens, usd, err = mgr.UsageSnapshot(tenant)
+	if err != nil {
+		t.Fatalf("UsageSnapshot after commit: %v", err)
+	}
+	if tokens != 100 || usd != 0 {
+		t.Fatalf("snapshot after commit = %d, %v; want 100/0", tokens, usd)
+	}
+}

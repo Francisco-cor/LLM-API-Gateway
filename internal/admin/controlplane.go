@@ -176,13 +176,33 @@ func (s *Server) handleRevokeKey(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRotateKey(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	id := r.PathValue("id")
-	created, err := s.controlPlaneService().RotateKey(r.Context(), actorFromRequest(r), slug, id)
+	overlap, err := parseRotationOverlap(r.URL.Query().Get("overlap"))
+	if err != nil {
+		writeControlPlaneError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	created, err := s.controlPlaneService().RotateKey(r.Context(), actorFromRequest(r), slug, id, overlap)
 	if err != nil {
 		s.writeControlPlaneServiceError(w, err)
 		return
 	}
 	s.audit(r, "api_key.rotate", actorFromRequest(r), slug+"/"+created.ID)
 	writeControlPlaneJSON(w, http.StatusCreated, created)
+}
+
+// parseRotationOverlap accepts a Go duration (for example 5m) and bounds it.
+func parseRotationOverlap(raw string) (time.Duration, error) {
+	if strings.TrimSpace(raw) == "" {
+		return 0, nil
+	}
+	overlap, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, errors.New("overlap must be a Go duration such as 5m or 1h")
+	}
+	if overlap < 0 || overlap > 24*time.Hour {
+		return 0, errors.New("overlap must be between 0 and 24h")
+	}
+	return overlap, nil
 }
 
 // parseExpiresAt accepts an RFC 3339 timestamp or null/absent.

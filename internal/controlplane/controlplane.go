@@ -67,6 +67,9 @@ type APIKey struct {
 type CreatedKey struct {
 	APIKey
 	Plaintext string `json:"key"`
+	// PreviousKeyRetiresAt is set by RotateKey with an overlap: the old key
+	// keeps authenticating until this instant. Absent for create.
+	PreviousKeyRetiresAt *time.Time `json:"previous_key_retires_at,omitempty"`
 }
 
 // Service owns the Postgres pool and maps rows to the control-plane models.
@@ -357,7 +360,7 @@ func (s *Service) RevokeKey(ctx context.Context, actor, slug, id string) error {
 		tag, err := tx.Exec(ctx, `
 			update api_keys
 			set revoked_at = now()
-			where id = $1 and revoked_at is null
+			where id = $1 and (revoked_at is null or revoked_at > now())
 			  and tenant_id = (select id from tenants where slug = $2)`, id, slug)
 		if err != nil {
 			return sanitizeError(err)
@@ -377,12 +380,18 @@ func (s *Service) RevokeKey(ctx context.Context, actor, slug, id string) error {
 	return nil
 }
 
-// RotateKey revokes id and creates a replacement with the same name, scopes and
-// expiry. Both changes commit atomically.
-func (s *Service) RotateKey(ctx context.Context, actor, slug, id string) (CreatedKey, error) {
+// RotateKey creates a replacement with the same name, scopes and expiry and
+// schedules the old key to stop authenticating after overlap. A zero overlap
+// revokes the old key immediately; a positive overlap gives clients a window to
+// deploy the new credential. Both changes commit atomically.
+func (s *Service) RotateKey(ctx context.Context, actor, slug, id string, overlap time.Duration) (CreatedKey, error) {
 	if !isUUID(id) {
 		return CreatedKey{}, fmt.Errorf("%w: key id must be a UUID", ErrInvalid)
 	}
+	if overlap < 0 || overlap > maxRotationOverlap {
+		return CreatedKey{}, fmt.Errorf("%w: overlap must be between 0 and %s", ErrInvalid, maxRotationOverlap)
+	}
+	retireAt := time.Now().Add(overlap)
 	raw, prefix, hash, err := GenerateKey()
 	if err != nil {
 		return CreatedKey{}, err
@@ -399,7 +408,8 @@ func (s *Service) RotateKey(ctx context.Context, actor, slug, id string) (Create
 		err = tx.QueryRow(ctx, `
 			select name, scopes, expires_at
 			from api_keys
-			where id = $1 and tenant_id = $2 and revoked_at is null
+			where id = $1 and tenant_id = $2
+			  and (revoked_at is null or revoked_at > now())
 			for update`, id, tenantID).Scan(&name, &scopes, &expiresAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -407,7 +417,7 @@ func (s *Service) RotateKey(ctx context.Context, actor, slug, id string) (Create
 		if err != nil {
 			return sanitizeError(err)
 		}
-		if _, err := tx.Exec(ctx, `update api_keys set revoked_at = now() where id = $1`, id); err != nil {
+		if _, err := tx.Exec(ctx, `update api_keys set revoked_at = $2 where id = $1`, id, retireAt); err != nil {
 			return sanitizeError(err)
 		}
 		err = tx.QueryRow(ctx, `
@@ -421,11 +431,14 @@ func (s *Service) RotateKey(ctx context.Context, actor, slug, id string) (Create
 		}
 		created.Tenant = slug
 		created.Plaintext = raw
+		if overlap > 0 {
+			created.PreviousKeyRetiresAt = &retireAt
+		}
 		if err := touchRevision(ctx, tx); err != nil {
 			return err
 		}
 		return audit(ctx, tx, actor, "api_key.rotate", "api_key", created.ID,
-			map[string]any{"revoked_id": id},
+			map[string]any{"revoked_id": id, "retire_at": retireAt},
 			map[string]any{"id": created.ID, "name": created.Name, "prefix": created.Prefix})
 	})
 	if err != nil {
@@ -442,7 +455,7 @@ func (s *Service) Credentials(ctx context.Context) ([]auth.Credential, error) {
 		select t.slug, k.key_hash, k.scopes, k.expires_at
 		from api_keys k
 		join tenants t on t.id = k.tenant_id
-		where k.revoked_at is null
+		where (k.revoked_at is null or k.revoked_at > now())
 		  and t.status = 'active'
 		  and (k.expires_at is null or k.expires_at > now())`)
 	if err != nil {
@@ -520,6 +533,10 @@ func GenerateKey() (raw, prefix, hash string, err error) {
 	hash = auth.HashKeySHA256(raw)
 	return raw, prefix, hash, nil
 }
+
+// maxRotationOverlap bounds how long an old key can keep working after a
+// rotation. Longer windows defeat the purpose of rotation.
+const maxRotationOverlap = 24 * time.Hour
 
 var (
 	slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$`)

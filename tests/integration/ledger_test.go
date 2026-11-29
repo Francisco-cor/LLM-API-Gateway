@@ -122,4 +122,26 @@ func TestLedgerPostgresMigrateWriteAndIdempotency(t *testing.T) {
 	if latency != 42 {
 		t.Fatalf("latency_ms = %d, want 42", latency)
 	}
+
+	usage, err := sink.UsageByTenant(ctx, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("UsageByTenant: %v", err)
+	}
+	tenantUsage, ok := usage["tenant-a"]
+	if !ok {
+		t.Fatalf("tenant-a missing from usage: %+v", usage)
+	}
+	if tenantUsage.Events != 2 || tenantUsage.PromptTokens != 20 || tenantUsage.CompletionTokens != 10 || tenantUsage.TotalTokens != 30 {
+		t.Fatalf("tenant usage = %+v", tenantUsage)
+	}
+	if tenantUsage.CostUSD != 0.000246 {
+		t.Fatalf("tenant cost = %v, want 0.000246", tenantUsage.CostUSD)
+	}
+	outside, err := sink.UsageByTenant(ctx, time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("UsageByTenant outside: %v", err)
+	}
+	if len(outside) != 0 {
+		t.Fatalf("usage outside window = %+v", outside)
+	}
 }

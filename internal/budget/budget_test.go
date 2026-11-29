@@ -318,3 +318,36 @@ func (s *toggleStore) WithClient(fn func(*redis.Client) error) error {
 
 func (s *toggleStore) setActive(v bool) { s.active.Store(v) }
 func (s *toggleStore) setFail(v bool)   { s.fail.Store(v) }
+
+func TestUsageSnapshotExcludesReservations(t *testing.T) {
+	manager := New(1_000_000, 100, nil)
+	reservation, err := manager.Reserve("snapshot-tenant", 100, 0.5)
+	if err != nil {
+		t.Fatalf("Reserve: %v", err)
+	}
+	tokens, usd, err := manager.UsageSnapshot("snapshot-tenant")
+	if err != nil {
+		t.Fatalf("UsageSnapshot: %v", err)
+	}
+	if tokens != 0 || usd != 0 {
+		t.Fatalf("snapshot after reserve = %d tokens, %v USD; want committed only", tokens, usd)
+	}
+	if err := reservation.Commit(100, 0.5); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	tokens, usd, err = manager.UsageSnapshot("snapshot-tenant")
+	if err != nil {
+		t.Fatalf("UsageSnapshot after commit: %v", err)
+	}
+	if tokens != 100 || usd != 0.5 {
+		t.Fatalf("snapshot = %d tokens, %v USD; want 100/0.5", tokens, usd)
+	}
+}
+
+func TestUsageSnapshotDisabledManager(t *testing.T) {
+	manager := NewConfigured(false, 0, 0, 0, nil, nil)
+	tokens, usd, err := manager.UsageSnapshot("any")
+	if err != nil || tokens != 0 || usd != 0 {
+		t.Fatalf("disabled snapshot = %d, %v, %v", tokens, usd, err)
+	}
+}

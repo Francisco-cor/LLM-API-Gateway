@@ -550,6 +550,48 @@ type ReconcileResult struct {
 	USD          float64
 }
 
+// UsageSnapshot returns the committed tokens and USD for the current UTC month.
+// Uncommitted reservations are excluded, so it can be compared with the
+// append-only ledger. It returns zero when the budget is disabled.
+func (m *Manager) UsageSnapshot(tenant string) (int, float64, error) {
+	enabled, _, _ := m.limitsSnapshot()
+	if !enabled {
+		return 0, 0, nil
+	}
+	now := m.clock()
+	month := monthKeyAt(now)
+	store, ok, err := m.sharedStore()
+	if err != nil {
+		return 0, 0, err
+	}
+	if ok {
+		var raw interface{}
+		err := store.WithClient(func(client *redis.Client) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			var err error
+			raw, err = budgetCommittedSnapshotScript.Run(ctx, client,
+				[]string{budgetKey(tenant, month)}).Result()
+			return err
+		})
+		if err != nil {
+			return 0, 0, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		values, ok := raw.([]interface{})
+		if !ok || len(values) < 2 {
+			return 0, 0, fmt.Errorf("%w: unexpected committed snapshot response %T", ErrUnavailable, raw)
+		}
+		return parseInt(values, 0), parseFloat(values, 1), nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u := m.mem[memKey(tenant, month)]
+	if u == nil {
+		return 0, 0, nil
+	}
+	return u.tokens, u.usd, nil
+}
+
 // Reconcile reclaims reservations whose lease expired without Commit/Cancel.
 // It is safe to call periodically from a background job and also runs lazily
 // on Check/Reserve. The result reports what this pass reclaimed; cumulative
@@ -1093,6 +1135,17 @@ local usd = tonumber(redis.call("HGET", usage, "usd")) or 0
 if redis.call("EXISTS", usage) == 1 then redis.call("EXPIRE", usage, ttl) end
 if redis.call("EXISTS", leases) == 1 then redis.call("EXPIRE", leases, ttl) end
 return {tokens + pending_tokens, tostring(usd + pending_usd)}
+`)
+
+// budgetCommittedSnapshotScript reads only committed usage. Reservations in
+// flight are excluded because the ledger records settled usage after commit;
+// including leases would make reconciliation report drift for every request in
+// progress.
+var budgetCommittedSnapshotScript = redis.NewScript(`
+local usage = KEYS[1]
+local tokens = tonumber(redis.call("HGET", usage, "tokens")) or 0
+local usd = tonumber(redis.call("HGET", usage, "usd")) or 0
+return {tokens, tostring(usd)}
 `)
 
 var budgetCommitLeaseScript = redis.NewScript(`

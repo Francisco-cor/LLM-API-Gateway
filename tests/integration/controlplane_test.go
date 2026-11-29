@@ -133,7 +133,7 @@ func TestControlPlaneTenantAndKeyLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateKey for rotation: %v", err)
 	}
-	rotated, err := service.RotateKey(ctx, "tester", "acme", rotatedSource.ID)
+	rotated, err := service.RotateKey(ctx, "tester", "acme", rotatedSource.ID, 200*time.Millisecond)
 	if err != nil {
 		t.Fatalf("RotateKey: %v", err)
 	}
@@ -144,8 +144,16 @@ func TestControlPlaneTenantAndKeyLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Credentials after rotate: %v", err)
 	}
+	if len(credentials) != 2 {
+		t.Fatalf("credentials during overlap = %+v, want old and new", credentials)
+	}
+	time.Sleep(300 * time.Millisecond)
+	credentials, err = service.Credentials(ctx)
+	if err != nil {
+		t.Fatalf("Credentials after overlap: %v", err)
+	}
 	if len(credentials) != 1 {
-		t.Fatalf("credentials after rotate = %+v, want one", credentials)
+		t.Fatalf("credentials after overlap = %+v, want one", credentials)
 	}
 
 	var auditCount int

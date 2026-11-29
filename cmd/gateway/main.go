@@ -84,9 +84,11 @@ func main() {
 	// the first request can already be recorded. Setup failure is fatal: a
 	// money/audit path must not silently run without its store.
 	var ledgerWriter *ledger.Writer
+	var ledgerSink *ledger.PostgresSink
 	if cfg.Ledger.Enabled {
 		ledgerCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		ledgerSink, ledgerErr := ledger.OpenPostgres(ledgerCtx, cfg.Ledger.PostgresURL)
+		var ledgerErr error
+		ledgerSink, ledgerErr = ledger.OpenPostgres(ledgerCtx, cfg.Ledger.PostgresURL)
 		if ledgerErr == nil {
 			ledgerErr = ledgerSink.Migrate(ledgerCtx)
 		}
@@ -265,6 +267,41 @@ func main() {
 		budgetOpts.ReservationTTL = budgetCfg.ReservationTTL
 	}
 	budgetMgr := budget.NewConfiguredWithStoreOptions(budgetEnabled, budgetTokens, budgetUSD, budgetCostPerToken, pricingCatalog, budgetOpts)
+
+	// Periodic ledger-vs-budget reconciliation. It runs off the request path and
+	// is deliberately skipped when either side is absent: a disabled budget
+	// would make every ledger tenant look like drift.
+	if ledgerSink != nil && cfg.Ledger.ReconcileInterval > 0 {
+		if !budgetEnabled {
+			log.Warn("ledger reconciliation disabled because the budget is not enabled")
+		} else {
+			reconciler := ledger.NewReconciler(ledgerSink, func(ctx context.Context, tenant string) (ledger.BudgetUsage, error) {
+				tokens, usd, err := budgetMgr.UsageSnapshot(tenant)
+				return ledger.BudgetUsage{Tokens: tokens, USD: usd}, err
+			}, cfg.Ledger.ReconcileThreshold, log)
+			reconcileCtx, reconcileCancel := context.WithCancel(context.Background())
+			defer reconcileCancel()
+			go func() {
+				ticker := time.NewTicker(cfg.Ledger.ReconcileInterval)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-reconcileCtx.Done():
+						return
+					case <-ticker.C:
+						now := time.Now().UTC()
+						monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+						if err := reconciler.Run(reconcileCtx, monthStart, now); err != nil {
+							if reconcileCtx.Err() == nil {
+								log.Warn("ledger reconciliation failed", "error", err)
+							}
+						}
+					}
+				}
+			}()
+			log.Info("ledger reconciliation enabled", "interval", cfg.Ledger.ReconcileInterval, "threshold", cfg.Ledger.ReconcileThreshold)
+		}
+	}
 	if budgetCfg != nil && budgetCfg.Enabled {
 		log.Info("budget enabled", "tokens", budgetCfg.MonthlyTokens, "usd", budgetCfg.MonthlyUSD, "pricing_rules", len(budgetCfg.Pricing.Catalog), "require_shared_store", budgetCfg.RequireSharedStore)
 	}
