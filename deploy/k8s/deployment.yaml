@@ -42,9 +42,9 @@ spec:
               app: llm-api-gateway
       containers:
         - name: gateway
-          # TODO(supply-chain): pin by digest, e.g.
-          #   image: ghcr.io/fcordero/llm-api-gateway@sha256:<digest>
-          image: llm-api-gateway:latest
+          # Replace the tag with the release digest in production:
+          #   image: ghcr.io/francisco-cor/llm-api-gateway@sha256:<digest>
+          image: ghcr.io/francisco-cor/llm-api-gateway:v1.2.0
           imagePullPolicy: IfNotPresent
           # The ConfigMap is mounted as a directory (no subPath) so the file
           # watcher can reload it in place. Rollout is not required for config
