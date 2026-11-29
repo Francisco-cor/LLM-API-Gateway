@@ -91,14 +91,19 @@ REQUIRE_REDIS=1 REDIS_URL=redis://127.0.0.1:6380/0 \
 ### 2.3 Contrato y documentación
 
 - El spec OpenAPI no se contrasta con los handlers: nada detecta una ruta documentada que ya no existe o un header omitido. Plan: test que parsee `api/openapi.yaml` y compare paths/errores/headers contra el mux real, más Redocly/oasdiff ya existentes.
+- Derivas concretas: `/health/providers` documentado siempre-200 pero el código devuelve 503; `PATCH /admin/config` devuelve 409/429/500 y `ETag`/`If-Match` no documentados; códigos de error reales (`request_timeout`, `request_too_large`, `provider_auth_error`, 499) no coinciden con los ejemplos; `EmbeddingRequest.additionalProperties:false` contradice el decoder tolerante; `top_k` se acepta pero no está en el schema; `X-RateLimit-Limit: 0` en el bucket global.
 - `README.md` sobreafirma compatibilidad: `seed`, `logprobs`, `n>1`, audio, `json_schema` y timeout por proveedor no aplican igual en Anthropic/Gemini/streaming. Plan: matriz por adaptador y texto explícito de campos ignorados.
 - `VERSION`/`CHANGELOG` dicen v1.1.1 pero no hay tag; `-X main.version` no tiene variable destino. Plan: `var version/commit` + `-version`, chequeo `VERSION == tag` en release.
-- Ejemplos: hay que añadir configs de Groq/OpenRouter/Ollama/Azure y un test de conformance que use un provider genérico.
+- Ejemplos: hay que añadir configs de Groq/OpenRouter/Ollama/Azure y un test de conformance que use un provider genérico; vendorizar `api/baseline/openapi.yaml` para que `make openapi-breaking` sea reproducible.
 
 ### 2.4 Seguridad (resumen; informe 08)
 
-- Persistencia de secretos en PATCH (ver arriba), `allow_insecure + 0.0.0.0 + pprof` sin auth, throttle spoofable, redacción heurística que no cubre headers/query nuevos del provider genérico, SSRF solo por IP literal (sin DNS pinning/redirect allowlist), `/metrics` sin auth (documentado), bodies/SSE/discovery con límites desiguales.
-- El adaptador genérico añade `base_url`, headers y query arbitrarios: **toda** cabecera debe validarse contra CRLF, el auth header debe ganar, y admin debe redactar cabeceras/query sensibles. Sin eso, la generalización empeora la seguridad.
+- **S1 P1:** `admin.allow_insecure: true` no fuerza loopback; con `bind_address: 0.0.0.0` el control plane y pprof quedan sin auth. Validar en `Validate`, no solo loguear.
+- **S2 P1:** throttle 401/admin por `RemoteAddr`; tras ingress-nginx todos comparten IP y 20 fallos/min bloquean a todos los tenants. Añadir `server.trusted_proxies` (CIDR, hop derecho-no-confiable) y aplicar a auth y admin.
+- **S3 P1:** SSRF de proveedor: la validación de `base_url` es por host literal, el cliente sigue redirects y el DNS se resuelve al dial. Añadir `CheckRedirect` cerrado + resolución/pinning al dial para proveedores (o allowlist de IPs), y ampliar egress de NetworkPolicy.
+- **S4 P2:** PATCH persiste secretos resueltos (ver C1); **S5 P2:** idempotencia/budget confían en `X-Tenant-ID` con auth off; **S6 P2:** body de 8 MiB se bufferiza antes del rate limit; **S7 P2:** `/metrics` sin auth; **S8 P2:** imágenes mutables; **S9 P3:** `X-Request-ID` sin validar y CORS refleja orígenes.
+- El adaptador genérico añade `base_url`, headers y query arbitrarios: **toda** cabecera debe validarse contra CRLF, `Host`/`Content-Length`/`Transfer-Encoding` denegados, auth header gana, query URL-encoded, y admin debe redactar cabeceras/query sensibles. Sin eso, la generalización empeora la seguridad.
+- Positivos: auth fail-closed, scopes, pepper, admin auth/ETag, redacción actual, límites 8 MiB, non-root/read-only, acciones SHA-pinned, gosec/trivy/govulncheck bloqueantes.
 
 ### 2.5 Generalización open source
 
@@ -201,7 +206,11 @@ Todas parten de `main` **después** del merge de Fase 1. Las ramas no comparten 
 **Archivos:** `internal/config/*`, `internal/auth/*`, `internal/admin/*`, `internal/logger/*`, `internal/metrics/*`, `internal/tracing/*`, `cmd/gateway/{main,cors}.go`, `tests/{auth,admin,config}_test.go`.
 
 - [ ] PATCH: persistencia **opt-in** (`admin.persist_patches: false` por defecto), overlay de claves PATCH-ables, nunca serializar secretos resueltos; respuesta `persisted: false`; test de `${ENV}` preservado y de directorio read-only.
-- [ ] Throttle: `server.trusted_proxies`/`trust_forwarded_for` con CIDR; resolver IP derecha-no-confiable; aplicar a auth y admin; test de XFF spoofeado vs proxy confiable.
+- [ ] Throttle: `server.trusted_proxies`/`trust_forwarded_for` con CIDR; resolver IP derecha-no-confiable; aplicar a auth y admin; test de XFF spoofeado vs proxy confiable. (S2)
+- [ ] Config: rechazar `base_url` sin resolver; rechazar `allow_insecure && (pprof || bind no-loopback)` **en Validate**, no solo log; validar admin key ≥32 y distinta de tenant keys; duplicados en fallback; aliases; CORS normalizado; `admin.enabled`. (S1/C6/C8/C22)
+- [ ] `/metrics`: opción de auth/allowlist o listener interno; documentar el contrato de scrape. (S7)
+- [ ] Body pre-limit: rechazar por `Content-Length`/`MaxBytesReader` antes de leer para overrides; `MaxHeaderBytes` y semáforo de concurrencia si es viable. (S6)
+- [ ] Request-ID: validar `^[A-Za-z0-9._:-]{8,128}$` o generar; no reflejar basura; quitar `X-Admin-API-Key` del CORS de data plane; `Vary: Origin` siempre. (S9)
 - [ ] Config: rechazar `base_url` sin resolver; rechazar `allow_insecure && (pprof || bind no-loopback)`; validar admin key ≥32 y distinta de tenant keys; duplicados en fallback; aliases; CORS normalizado; `admin.enabled`.
 - [ ] Reload: reintentar Redis tras fallo; aplicar la config más nueva (mtime/versión); `logging.format` no se guarda si no se aplica; un cambio restart-only no bloquea el resto (aplicar subconjunto + warning); test.
 - [ ] Auth: pepper + table bajo un solo lock/atomic snapshot; test de rotación concurrente.
@@ -222,6 +231,8 @@ Todas parten de `main` **después** del merge de Fase 1. Las ramas no comparten 
 - [ ] Gemini: `cachedContentTokenCount` → `prompt_tokens_details.cached_tokens`; `id` no vacío; `IMAGE_SAFETY` → `content_filter`; `promptFeedback.blockReason` → 200 `content_filter` o 400, no 502; audio output/URL images rechazados explícitamente (o capability `vision_url`).
 - [ ] Anthropic: `tool_choice.disable_parallel_tool_use` cuando `parallel_tool_calls=false`; documentar/limitar thinking si no hay round-trip.
 - [ ] `parseRetryAfter`: enteros, decimales y HTTP-date; rechazar basura; clamp a 0.
+- [ ] **SSRF (S3):** `CheckRedirect` que rechace redirects (o solo mismo host/IP), resolución DNS + pinning en `DialContext` para bloquear loopback/privadas/link-local/metadata, y tests con redirect a `169.254.169.254` y DNS rebinding. Coordinar con C (validación de config) y F (egress NetworkPolicy).
+- [ ] Anthropic stream: `index` de tool-call ordinal (no content-block index); ids sintéticos únicos por request (`chatcmpl-<requestID>`). (C7/C8)
 - [ ] Capability defaults: no afirmar Vision/Audio/JSONSchema para todo OpenAI; defaults conservadores por tipo/preset + overrides; tests snapshot.
 - [ ] Tests: matriz de traducción por campo, SSE, usage, finish reasons, discovery.
 
@@ -245,7 +256,9 @@ Parte de `main` tras mergear Fase 2. Sin solape de archivos.
 **Archivos:** `api/openapi.yaml`, `redocly.yaml`, `README.md`, `docs/{ARCHITECTURE,ROADMAP,PROVIDERS}.md`, `CHANGELOG.md`, `examples/**`, `tests/conformance/**`, `tests/contract/**` (solo tests de contrato).
 
 - [ ] Sincronizar OpenAPI con handlers: paths, errores, headers, SSE, capabilities, idempotencia, provider genérico; añadir ejemplos.
-- [ ] Test que parsee el spec y compare paths/errores/headers con el mux real; permitir `/debug/pprof*`.
+- [ ] Contrato: `/health/providers` (200+degraded vs 503, documentar `?strict=1`), `PATCH /admin/config` (+409/429/500, `ETag`/`If-Match`), códigos `request_timeout`/`request_too_large`/`provider_auth_error`/499/405, `EmbeddingRequest.additionalProperties:true` + `encoding_format:base64` documentado, `top_k`, `X-RateLimit-*`, ids de stream y tool index. (C1–C8)
+- [ ] Vendorizar `api/baseline/openapi.yaml`/tag para que `make openapi-breaking` sea reproducible localmente. (C9)
+- [ ] Test que parsee el spec y compare paths/errores/headers con el mux real; permitir `/debug/pprof*`; validación de response con kin-openapi si es viable. (C10)
 - [ ] README: matriz real por adaptador (campos ignorados/rechazados), sección “cualquier endpoint OpenAI-compatible”, límites honestos, enlaces a PROVIDERS.
 - [ ] `docs/PROVIDERS.md`: presets, auth, paths, Azure, local, troubleshooting; `docs/ARCHITECTURE.md` actualizado.
 - [ ] Ejemplos ejecutables: Groq, OpenRouter, Ollama, Azure, genérico; corregir modelos/headers/env obsoletos.
@@ -258,14 +271,16 @@ Parte de `main` tras mergear Fase 2. Sin solape de archivos.
 
 **Archivos:** `Dockerfile`, `docker-compose*.yaml`, `deploy/**`, `.github/workflows/{ci,release}.yaml`, `.github/dependabot.yml`, `docs/RUNBOOK.md`, `BENCH.md`, `SECURITY.md` (solo sección deploy), `Makefile` (solo targets docker/deploy).
 
-- [ ] Helm chart `deploy/helm/llm-api-gateway` (values, probes, HPA, PDB, ServiceMonitor, NetworkPolicy, SA, NOTES, upgrade/rollback).
-- [ ] Grafana dashboard JSON + Prometheus alert rules (SLOs propuestos, marcados como no medidos si aplica); scrape config.
-- [ ] K8s: `kustomization` con `images:`/namespace, probes y `terminationGracePeriod` coherentes con el drain (45 s), securityContext, NetworkPolicy egress a Redis/proveedores/OTEL, admin interno.
-- [ ] Compose: perfiles `local`/`prod`, Ollama opcional, fake upstream para demo, no exigir los tres vendors en local.
-- [ ] CI: kubeconform/helm lint/template, timeouts en todos los jobs, integración estricta, `docker` needs completo, OpenAPI↔handler test, dependabot docker.
-- [ ] Release: versión/commit inyectados (`-version`), `VERSION == tag`, multi-arch, checksums firmados, SBOM atestiguado, naming GHCR configurable.
-- [ ] Docker: bases digest-pinned, builder escaneado, labels OCI, healthcheck y shutdown correctos.
-- [ ] RUNBOOK: despliegue Helm, upgrade/rollback, OOM/DNS/provider outage/hot-reload failure, Redis backup, air-gapped.
+- [ ] **Release bloqueante:** GHCR debe ir en minúsculas (`ghcr.io/francisco-cor/llm-api-gateway`); `github.repository` conserva mayúsculas y el primer tag falla antes de build/syft/cosign. Añadir `workflow_dispatch` y smoke del binario.
+- [ ] **Compose bloqueante:** Redis sin password y publicado en `prod` (permite borrar/resetear budget/rate-limit); añadir `--requirepass`, `redis://:${REDIS_PASSWORD}@...`, `profiles: [dev]` para el 6379 público, `cap_drop`, `read_only`, `no-new-privileges`; no exigir los tres vendors (`OPENAI/ANTHROPIC/GEMINI:?`); resolver el choque de 8080; Grafana/Jaeger en perfiles separados y bind loopback.
+- [ ] **K8s bloqueante:** base no aplicable (imagen `llm-api-gateway:latest` + `IfNotPresent`, ServiceMonitor CRD obligatorio, namespaces/labels hardcodeados). Separar `base/` + `overlays/`, `images:` con GHCR/digest, ServiceMonitor en componente opcional, selectores configurables, `Namespace`, probes/grace coherentes, admin loopback o NetworkPolicy real.
+- [ ] Helm chart `deploy/helm/llm-api-gateway` (values, probes, HPA, PDB, ServiceMonitor opcional, NetworkPolicy, SA, NOTES, upgrade/rollback).
+- [ ] Grafana dashboard JSON + Prometheus alert rules con nombres de job reales (`gateway`, no `llm-api-gateway`), `rule_files`/`alerting`; scrape del service correcto; sin flags OTLP deprecados; provisioning de dashboards.
+- [ ] Compose: perfiles `local`/`prod`/`obs`, Ollama opcional, fake upstream para demo, límites reales (`mem_limit`/`cpus`/`pids_limit`), no `deploy.resources` fuera de swarm.
+- [ ] CI: kubeconform/helm lint/template, `docker compose config`, timeouts en todos los jobs, integración estricta, `docker` needs completo, OpenAPI↔handler test, dependabot docker, smoke arm64.
+- [ ] Release: versión/commit inyectados (`internal/version` + `-version` + `/health`), `VERSION == tag`, multi-arch, `latest` o digest en el manifiesto, checksums y SBOM firmados/atestiguados, naming GHCR en minúsculas.
+- [ ] Docker: bases digest-pinned, builder escaneado, labels OCI, healthcheck y shutdown correctos; no hornear `config.yaml` con auth off (usar perfil prod/`config.dev.yaml` montado).
+- [ ] RUNBOOK: despliegue Helm, upgrade/rollback, ventana de shutdown (40 s peor caso, 45 s manifiesto), OOM/DNS/provider outage/hot-reload failure, Redis backup, air-gapped; corregir 35 s y queries de alertas inexistentes.
 
 **Commits (≈8).**
 
