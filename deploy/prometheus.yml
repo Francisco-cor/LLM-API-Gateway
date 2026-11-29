@@ -1,13 +1,36 @@
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
+  external_labels:
+    monitor: llm-api-gateway
+
+# Mount deploy/prometheus/rules at /etc/prometheus/rules (read-only).
+rule_files:
+  - /etc/prometheus/rules/*.yaml
+
+# Alertmanager is optional and not shipped here. Prometheus evaluates the
+# recording/alerting rules either way; uncomment after deploying Alertmanager.
+alerting:
+  alertmanagers: []
+  # - static_configs:
+  #     - targets: ["alertmanager:9093"]
 
 scrape_configs:
+  # Compose dev profile.
   - job_name: gateway
-    static_configs:
-      - targets: ["gateway:8080"]
     metrics_path: /metrics
     scrape_interval: 5s
+    static_configs:
+      - targets: ["gateway:8080"]
+
+  # Compose prod profile. Remove the unused job if you only run one profile;
+  # in 3.x an unreachable static target is reported as "down" but does not stop
+  # Prometheus.
+  - job_name: gateway-prod
+    metrics_path: /metrics
+    scrape_interval: 5s
+    static_configs:
+      - targets: ["gateway-prod:8080"]
 
   - job_name: prometheus
     static_configs:
