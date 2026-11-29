@@ -1,0 +1,36 @@
+# OpenRouter — merge this block into config.yaml.
+# OPENROUTER_API_KEY is required. The attribution headers are optional.
+server:
+  port: 8080
+
+providers:
+  openrouter:
+    preset: openrouter
+    api_key: ${OPENROUTER_API_KEY}
+    headers:
+      HTTP-Referer: https://your-app.example
+      X-Title: llm-api-gateway
+    models:
+      - anthropic/claude-sonnet-4
+      - openai/gpt-4o
+      - google/gemini-2.5-flash
+    capabilities:
+      default:
+        tools: true
+        json_object: true
+
+fallback_chain: [openrouter]
+
+rate_limit:
+  enabled: false
+
+cache:
+  enabled: false
+
+admin:
+  port: 8081
+  bind_address: 127.0.0.1
+  allow_insecure: true
+
+auth:
+  enabled: false

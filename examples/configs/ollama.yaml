@@ -1,0 +1,30 @@
+# Ollama — local, keyless, OpenAI-compatible.
+# Start Ollama first: ollama serve && ollama pull qwen2.5-coder:7b
+server:
+  port: 8080
+
+providers:
+  ollama:
+    preset: ollama
+    models:
+      - qwen2.5-coder:7b
+      - llama3.2:3b
+    capabilities:
+      default:
+        tools: true
+
+fallback_chain: [ollama]
+
+rate_limit:
+  enabled: false
+
+cache:
+  enabled: false
+
+admin:
+  port: 8081
+  bind_address: 127.0.0.1
+  allow_insecure: true
+
+auth:
+  enabled: false

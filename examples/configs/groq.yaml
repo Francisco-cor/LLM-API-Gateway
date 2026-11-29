@@ -1,0 +1,33 @@
+# Groq — merge this block into config.yaml or run with
+#   GROQ_API_KEY=... ./bin/gateway -config examples/configs/groq.yaml
+server:
+  port: 8080
+
+providers:
+  groq:
+    preset: groq
+    api_key: ${GROQ_API_KEY}
+    models:
+      - llama-3.3-70b-versatile
+      - llama-3.1-8b-instant
+    capabilities:
+      default:
+        tools: true
+        json_object: true
+        json_schema: true
+
+fallback_chain: [groq]
+
+rate_limit:
+  enabled: false
+
+cache:
+  enabled: false
+
+admin:
+  port: 8081
+  bind_address: 127.0.0.1
+  allow_insecure: true
+
+auth:
+  enabled: false

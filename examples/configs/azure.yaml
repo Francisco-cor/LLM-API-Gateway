@@ -1,0 +1,37 @@
+# Azure OpenAI — deployment names, api-key header and api-version query.
+# Replace the resource host and deployment names with your own.
+server:
+  port: 8080
+
+providers:
+  azure:
+    preset: azure
+    base_url: https://your-resource.openai.azure.com
+    api_key: ${AZURE_OPENAI_API_KEY}
+    models:
+      - gpt-4o-deploy
+      - text-embedding-3-small-deploy
+    query:
+      api-version: "2024-10-21"
+    capabilities:
+      default:
+        tools: true
+        vision: true
+        json_object: true
+        json_schema: true
+
+fallback_chain: [azure]
+
+rate_limit:
+  enabled: false
+
+cache:
+  enabled: false
+
+admin:
+  port: 8081
+  bind_address: 127.0.0.1
+  allow_insecure: true
+
+auth:
+  enabled: false

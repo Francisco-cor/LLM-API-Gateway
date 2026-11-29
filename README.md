@@ -17,6 +17,7 @@ You have one app and three model vendors. You do not want three SDKs, three retr
 
 - **A stable contract** — `POST /v1/chat/completions`, `POST /v1/embeddings`, `GET /v1/models`; OpenAI-shaped requests, responses, errors and SSE.
 - **Provider choice without client changes** — route `gpt-*`, `claude-*` and `gemini-*` to their APIs, with alias remapping on fallback.
+- **Bring any OpenAI-compatible backend** — Groq, DeepSeek, OpenRouter, Together, Fireworks, Mistral, xAI, Ollama, vLLM, LM Studio, llama.cpp, Azure and custom gateways are added by YAML, not Go code. See [`docs/PROVIDERS.md`](docs/PROVIDERS.md).
 - **Resilience as code** — retry with jitter, circuit breaker, hedge for non-streaming calls, fallback before the first SSE chunk.
 - **Cost and traffic control** — per-client request/token buckets (local or Redis), monthly token/USD budgets, pricing catalog, exact and opt-in semantic cache.
 - **Operability** — health/readiness, Prometheus, OTLP traces, redacted logs, validated hot reload and an admin API that fails closed and rotates its key live.
@@ -370,9 +371,35 @@ The plan to close these gaps, with acceptance criteria and effort, is in **[`doc
 
 ---
 
+## Providers
+
+The gateway ships native OpenAI, Anthropic and Gemini adapters, plus a generic
+OpenAI-compatible adapter for everything else. Adding a provider is configuration:
+
+```yaml
+providers:
+  groq:
+    preset: groq
+    api_key: ${GROQ_API_KEY}
+    models: [llama-3.3-70b-versatile]
+
+  ollama:
+    preset: ollama
+    models: [qwen2.5-coder:7b]
+```
+
+Use `type: openai-compatible` with `base_url`, `auth`, `headers`, `query` and
+`paths` for a custom endpoint; `preset: azure` handles deployment paths,
+`api-key` auth and `api-version`. Full field reference, presets and limitations:
+[`docs/PROVIDERS.md`](docs/PROVIDERS.md).
+
+---
+
 ## Contributing, security, license
 
 - Setup, make targets, PR criteria and how to add a provider: [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- How decisions are made: [`GOVERNANCE.md`](GOVERNANCE.md); support: [`SUPPORT.md`](SUPPORT.md).
+- Community standards: [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 - Report vulnerabilities via **GitHub private security advisory**; details and threat model: [`SECURITY.md`](SECURITY.md).
 - Changelog: [`CHANGELOG.md`](CHANGELOG.md). Version: `VERSION`.
 - MIT — see [`LICENSE`](LICENSE).
