@@ -184,7 +184,7 @@ func TestAnthropicToolsDefaultSchemaAndInvalidArguments(t *testing.T) {
 
 func TestGeminiStrictMessagesParametersAndTools(t *testing.T) {
 	temp := 3.0
-	n := 2
+	n := 1
 	req := types.ChatRequest{
 		Temperature: &temp,
 		Stop:        []string{"END"},
@@ -215,7 +215,7 @@ func TestGeminiStrictMessagesParametersAndTools(t *testing.T) {
 	if len(native.GenerationConfig.StopSequences) != 1 || native.GenerationConfig.StopSequences[0] != "END" {
 		t.Errorf("stopSequences = %v", native.GenerationConfig.StopSequences)
 	}
-	if native.GenerationConfig.CandidateCount == nil || *native.GenerationConfig.CandidateCount != 2 {
+	if native.GenerationConfig.CandidateCount == nil || *native.GenerationConfig.CandidateCount != 1 {
 		t.Errorf("candidateCount = %v", native.GenerationConfig.CandidateCount)
 	}
 	image := native.Contents[0].Parts[0].InlineData
@@ -259,9 +259,21 @@ func TestGeminiStrictRejectsUnsupportedInput(t *testing.T) {
 		t.Fatal("expected remote image URL to be rejected for gemini")
 	}
 
-	n := 9
-	if _, err := ToGeminiStrict(types.ChatRequest{N: &n}); err == nil {
-		t.Fatal("expected n>8 to be rejected for gemini")
+	for _, n := range []int{2, 8, 9} {
+		value := n
+		_, err := ToGeminiStrict(types.ChatRequest{N: &value})
+		var translationErr *Error
+		if !errors.As(err, &translationErr) || translationErr.Code != "unsupported_parameter" || translationErr.Parameter != "n" {
+			t.Errorf("n=%d error = %v, want unsupported_parameter for n", n, err)
+		}
+	}
+	one := 1
+	native, err := ToGeminiStrict(types.ChatRequest{N: &one})
+	if err != nil {
+		t.Fatalf("n=1 rejected: %v", err)
+	}
+	if native.GenerationConfig.CandidateCount == nil || *native.GenerationConfig.CandidateCount != 1 {
+		t.Errorf("n=1 candidateCount = %v", native.GenerationConfig.CandidateCount)
 	}
 	if _, err := ToGeminiStrict(types.ChatRequest{ResponseFormat: &types.ResponseFormat{Type: "json_schema"}}); err == nil {
 		t.Fatal("expected json_schema to be rejected for gemini")

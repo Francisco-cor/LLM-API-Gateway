@@ -3,12 +3,15 @@ package tests
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/translate"
 )
 
 // TestAnthropicTranslation verifies that an OpenAI-format ChatRequest is
@@ -293,5 +296,71 @@ func TestProviderError_Retryable(t *testing.T) {
 				t.Errorf("IsRetryable() = %v, want %v", got, tc.retryable)
 			}
 		})
+	}
+}
+
+// TestGeminiRejectsMultipleCandidates fixes the gateway contract for n: the
+// Gemini adapter returns one choice, so n>1 must fail with 400 instead of
+// paying for candidates the gateway would silently drop.
+func TestGeminiRejectsMultipleCandidates(t *testing.T) {
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if strings.HasSuffix(r.URL.Path, ":streamGenerateContent") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{{
+				"content":      map[string]any{"parts": []map[string]string{{"text": "ok"}}},
+				"finishReason": "STOP",
+			}},
+			"usageMetadata": map[string]int{"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+		})
+	}))
+	defer srv.Close()
+
+	p := provider.NewGemini("test-key", srv.URL, 5*time.Second, []string{"gemini-test"})
+	msgs := []provider.ChatMessage{{Role: "user", Content: "hi"}}
+	n := 2
+
+	_, err := p.Send(context.Background(), provider.ChatRequest{Model: "gemini-test", Messages: msgs, N: &n})
+	var translationErr *translate.Error
+	if !errors.As(err, &translationErr) || translationErr.Code != "unsupported_parameter" || translationErr.Parameter != "n" {
+		t.Fatalf("Send n=2 error = %v, want unsupported_parameter for n", err)
+	}
+
+	chunks, errs := p.SendStream(context.Background(), provider.ChatRequest{Model: "gemini-test", Messages: msgs, N: &n})
+	for range chunks {
+	}
+	var streamErr error
+	for e := range errs {
+		if e != nil {
+			streamErr = e
+		}
+	}
+	if !errors.As(streamErr, &translationErr) || translationErr.Code != "unsupported_parameter" || translationErr.Parameter != "n" {
+		t.Fatalf("SendStream n=2 error = %v, want unsupported_parameter for n", streamErr)
+	}
+	if requests != 0 {
+		t.Fatalf("n=2 reached the upstream %d times, want 0", requests)
+	}
+
+	one := 1
+	if _, err := p.Send(context.Background(), provider.ChatRequest{Model: "gemini-test", Messages: msgs, N: &one}); err != nil {
+		t.Fatalf("Send n=1 failed: %v", err)
+	}
+	chunks, errs = p.SendStream(context.Background(), provider.ChatRequest{Model: "gemini-test", Messages: msgs, N: &one})
+	for range chunks {
+	}
+	for e := range errs {
+		if e != nil {
+			t.Fatalf("SendStream n=1 failed: %v", e)
+		}
+	}
+	if requests != 2 {
+		t.Fatalf("n=1 requests = %d, want 2 (one per call)", requests)
 	}
 }

@@ -160,8 +160,11 @@ func ToGeminiStrict(req types.ChatRequest) (GeminiRequest, error) {
 	}
 	config.StopSequences = stops
 	if req.N != nil {
-		if *req.N < 1 || *req.N > 8 {
-			return GeminiRequest{}, unsupportedParameter("n", "gemini candidateCount must be between 1 and 8")
+		if *req.N > 1 {
+			return GeminiRequest{}, unsupportedParameter("n", "gemini returns a single candidate; n>1 is not supported")
+		}
+		if *req.N < 1 {
+			return GeminiRequest{}, invalidRequest("n must be a positive integer")
 		}
 		config.CandidateCount = req.N
 	}
