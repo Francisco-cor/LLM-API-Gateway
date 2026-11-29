@@ -735,6 +735,13 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 	defer session.cancel()
 	effectiveModel = session.model
 
+	// The breaker permission acquired by openStream stays held until the
+	// stream reaches a terminal outcome. Settling on the first chunk (the
+	// previous behaviour) hid every post-header failure: a provider that
+	// returns headers plus one chunk and then dies never opened its circuit.
+	outcome := streamOutcomeRelease
+	defer func() { settleStreamOutcome(session.breaker, outcome) }()
+
 	streamStart := time.Now()
 	defer func() {
 		metrics.StreamDuration.WithLabelValues(session.provider.Name()).Observe(time.Since(streamStart).Seconds())
@@ -825,6 +832,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 	if session.first != nil {
 		observeChunk(*session.first)
 		if err := writeChunk(*session.first); err != nil {
+			outcome = streamOutcomeCancel
 			return true, usage, effectiveModel
 		}
 		recordTTFT()
@@ -839,6 +847,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			}
 			observeChunk(chunk)
 			if err := writeChunk(chunk); err != nil {
+				outcome = streamOutcomeCancel
 				return true, usage, effectiveModel
 			}
 			recordTTFT()
@@ -851,8 +860,10 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 				continue
 			}
 			if errors.Is(streamErr, context.Canceled) || ctx.Err() != nil {
+				outcome = streamOutcomeCancel
 				return true, usage, effectiveModel
 			}
+			outcome = streamOutcomeFailure
 			metrics.ProviderErrors.WithLabelValues(session.provider.Name(), providerErrorCode(streamErr)).Inc()
 			h.log.Error("stream provider error", "provider", session.provider.Name(), "request_id", requestID, "error", streamErr)
 			// Emit the OpenAI error event but never [DONE]: [DONE] means the
@@ -867,6 +878,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			session.cancel()
 			return true, usage, effectiveModel
 		case <-ctx.Done():
+			outcome = streamOutcomeCancel
 			session.cancel()
 			return true, usage, effectiveModel
 		}
@@ -888,10 +900,12 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			Code:    "stream_truncated",
 		}})
 		_ = writeEvent("error", payload)
+		outcome = streamOutcomeFailure
 		return true, usage, effectiveModel
 	}
 
 	_ = writeEvent("", []byte("[DONE]"))
+	outcome = streamOutcomeSuccess
 	h.log.Info("stream completed", "model", req.Model, "provider", session.provider.Name(), "request_id", requestID)
 	return true, usage, effectiveModel
 }
@@ -923,6 +937,38 @@ type streamSession struct {
 	errCh    <-chan error
 	first    *provider.StreamChunk
 	cancel   context.CancelFunc
+	// breaker is the permission acquired for this provider in openStream. It
+	// stays held for the whole stream and is settled once at the terminal
+	// outcome, not when the first chunk arrives.
+	breaker *resilience.Breaker
+}
+
+// streamOutcome is how a stream ended, from the provider-health perspective.
+type streamOutcome int
+
+const (
+	// streamOutcomeRelease means the failure was local or caused by the
+	// client, so it says nothing about provider health.
+	streamOutcomeRelease streamOutcome = iota
+	streamOutcomeSuccess
+	streamOutcomeFailure
+	streamOutcomeCancel
+)
+
+func settleStreamOutcome(b *resilience.Breaker, outcome streamOutcome) {
+	if b == nil {
+		return
+	}
+	switch outcome {
+	case streamOutcomeSuccess:
+		b.RecordSuccess()
+	case streamOutcomeFailure:
+		b.RecordFailure()
+	case streamOutcomeCancel:
+		b.RecordCancel()
+	default:
+		b.Release()
+	}
 }
 
 // openStream waits for the first upstream event before committing the HTTP
@@ -981,8 +1027,7 @@ func (h *Handler) openStream(ctx context.Context, req provider.ChatRequest, prim
 			h.log.Warn("stream provider failed before first chunk, trying fallback", "provider", p.Name(), "request_id", requestID, "error", err)
 			continue
 		}
-		b.RecordSuccess()
-		return &streamSession{provider: p, model: mapped.Model, ch: ch, errCh: errCh, first: first, cancel: cancel}, nil
+		return &streamSession{provider: p, model: mapped.Model, ch: ch, errCh: errCh, first: first, cancel: cancel, breaker: b}, nil
 	}
 	if lastErr != nil {
 		return nil, lastErr
@@ -1103,12 +1148,17 @@ func (h *Handler) dispatch(ctx context.Context, req provider.ChatRequest, reques
 			continue
 		}
 		attempted[name] = true
-		if b := h.breakerFor(fallback.Name()); !b.Allow() {
-			h.log.Warn("circuit open, skipping fallback", "provider", fallback.Name(), "request_id", requestID, "state", b.StateReadOnly().String())
+		fallbackBreaker := h.breakerFor(fallback.Name())
+		if !fallbackBreaker.Allow() {
+			h.log.Warn("circuit open, skipping fallback", "provider", fallback.Name(), "request_id", requestID, "state", fallbackBreaker.StateReadOnly().String())
 			continue
 		}
 		mappedReq, capable := h.registry.RemapForFallbackWithCapabilities(req, fallback, reqs)
 		if !capable {
+			// The probe permission was already consumed by Allow above. A
+			// capability mismatch is not a provider failure, so release it or
+			// the breaker stays wedged in half-open until OpenTimeout.
+			fallbackBreaker.Release()
 			_, missing := h.registry.Supports(fallback.Name(), req.Model, reqs)
 			metrics.CapabilityMismatches.WithLabelValues(fallback.Name(), capabilityName(missing), "fallback_skipped").Inc()
 			h.log.Warn("fallback skipped: no model preserves the required capabilities",

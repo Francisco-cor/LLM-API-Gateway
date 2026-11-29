@@ -16,6 +16,7 @@ import (
 
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
@@ -660,5 +661,154 @@ func TestHandler_SingleflightSurvivesLeaderCancel(t *testing.T) {
 	}
 	if p.calls.Load() != 1 {
 		t.Fatalf("provider called %d times, want 1 (single-flight)", p.calls.Load())
+	}
+}
+
+// chunkThenErrorProvider emits one non-terminal chunk and then a retryable
+// upstream error, the post-header failure mode that used to bypass the breaker.
+type chunkThenErrorProvider struct {
+	name   string
+	models []string
+	calls  atomic.Int32
+}
+
+func (p *chunkThenErrorProvider) Name() string                      { return p.name }
+func (p *chunkThenErrorProvider) Models() []string                  { return p.models }
+func (p *chunkThenErrorProvider) HealthCheck(context.Context) error { return nil }
+
+func (p *chunkThenErrorProvider) Send(context.Context, provider.ChatRequest) (provider.ChatResponse, error) {
+	return provider.ChatResponse{}, &provider.ProviderError{ProviderName: p.name, StatusCode: http.StatusInternalServerError, Message: "send failed", Retryable: true}
+}
+
+func (p *chunkThenErrorProvider) SendStream(context.Context, provider.ChatRequest) (<-chan provider.StreamChunk, <-chan error) {
+	n := p.calls.Add(1)
+	ch := make(chan provider.StreamChunk, 1)
+	errCh := make(chan error, 1)
+	if n > 5 {
+		close(ch)
+		close(errCh)
+		return ch, errCh
+	}
+	ch <- streamChunk("chatcmpl-post-header", nil, nil)
+	close(ch)
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		errCh <- &provider.ProviderError{ProviderName: p.name, StatusCode: http.StatusInternalServerError, Message: "upstream died after first chunk", Retryable: true}
+		close(errCh)
+	}()
+	return ch, errCh
+}
+
+// Five streams that produce one chunk and then fail must open the circuit and
+// make the sixth request skip the provider. Before the fix success was
+// recorded on the first chunk and no later failure reached the breaker.
+func TestHandler_StreamPostChunkFailuresOpenCircuit(t *testing.T) {
+	p := &chunkThenErrorProvider{name: "openai", models: []string{"gpt-4o"}}
+	handler := proxy.NewHandlerWithResilience(proxy.NewRegistry([]provider.Provider{p}), []string{"openai"}, discardLogger(),
+		resilience.RetryConfig{MaxAttempts: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+		resilience.CircuitConfig{FailureThreshold: 5, OpenTimeout: time.Minute, HalfOpenMax: 1},
+		struct {
+			Enabled bool
+			Delay   time.Duration
+		}{})
+
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("stream %d got %d, want committed 200: %s", i+1, w.Code, w.Body.String())
+		}
+		got := w.Body.String()
+		if !strings.Contains(got, "event: error") || strings.Contains(got, "data: [DONE]") {
+			t.Fatalf("stream %d did not end as a provider failure: %s", i+1, got)
+		}
+	}
+	if got := p.calls.Load(); got != 5 {
+		t.Fatalf("provider called %d times, want 5", got)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("sixth request got %d, want 502 because the circuit is open: %s", w.Code, w.Body.String())
+	}
+	if got := p.calls.Load(); got != 5 {
+		t.Fatalf("open circuit still called the provider (%d calls)", got)
+	}
+}
+
+// A half-open probe consumed by the fallback loop must be released when the
+// fallback cannot serve the request. Leaking it wedges the breaker in
+// half-open and hides the provider's recovery.
+func TestHandler_CapabilityFallbackReleasesHalfOpenProbe(t *testing.T) {
+	primary := &mockProvider{
+		name:   "openai",
+		models: []string{"gpt-4o"},
+		err:    &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusInternalServerError, Message: "down", Retryable: true},
+	}
+	fallback := &mockProvider{
+		name:   "anthropic",
+		models: []string{"claude-sonnet-4-6"},
+		err:    &provider.ProviderError{ProviderName: "anthropic", StatusCode: http.StatusInternalServerError, Message: "down", Retryable: true},
+	}
+	noTools := false
+	tables := map[string]capability.Table{
+		"openai":    capability.NewTable("openai", "", nil),
+		"anthropic": capability.NewTable("anthropic", "", map[string]capability.Overrides{"claude-sonnet-4-6": {Tools: &noTools}}),
+	}
+	registry := proxy.NewRegistryWithCapabilities([]provider.Provider{primary, fallback}, nil, nil, tables)
+	handler := proxy.NewHandlerWithResilience(registry, []string{"openai", "anthropic"}, discardLogger(),
+		resilience.RetryConfig{MaxAttempts: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+		resilience.CircuitConfig{FailureThreshold: 5, OpenTimeout: 30 * time.Millisecond, HalfOpenMax: 1},
+		struct {
+			Enabled bool
+			Delay   time.Duration
+		}{})
+
+	plain := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(plain))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("warmup %d got %d, want 502: %s", i+1, w.Code, w.Body.String())
+		}
+	}
+	if fallback.callCount != 5 {
+		t.Fatalf("fallback called %d times during warmup, want 5", fallback.callCount)
+	}
+
+	// Both breakers are open; wait for them to become half-open.
+	time.Sleep(60 * time.Millisecond)
+
+	tools := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"fn","parameters":{"type":"object"}}}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(tools))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("capability-mismatch request got %d, want 502: %s", w.Code, w.Body.String())
+	}
+	if fallback.callCount != 5 {
+		t.Fatalf("incapable fallback was dispatched (%d calls)", fallback.callCount)
+	}
+
+	// The probe must have been released: the next plain request can use the
+	// fallback's half-open permission and close the circuit on success.
+	fallback.err = nil
+	fallback.resp = provider.ChatResponse{ID: "fallback-recovered", Model: "claude-sonnet-4-6"}
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(plain))
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("recovered fallback got %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("X-Gateway-Provider") != "anthropic" {
+		t.Fatalf("provider header %q, want anthropic", w.Header().Get("X-Gateway-Provider"))
+	}
+	if fallback.callCount != 6 {
+		t.Fatalf("fallback called %d times, want 6", fallback.callCount)
 	}
 }
