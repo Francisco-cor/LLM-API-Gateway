@@ -432,3 +432,38 @@ Los presets **no** incluyen modelos, precios ni claves. Los defaults de capacida
 ---
 
 **Estado:** plan aprobado para ejecución. Siguiente paso: crear worktrees y lanzar Fase 1.
+
+---
+
+## 12. Estado de ejecución (2026-11-29)
+
+**Rondas de auditoría:** 9 áreas auditadas (data plane, providers, estado, control, contrato, calidad, generalización, seguridad, ops) con 6 informes completos y 3 pasadas cortas; los hallazgos se volcaron en §2 y en las fases.
+
+**Implementación (59+ commits sobre `db9adcb`):**
+
+- [x] Fase 1 — proveedor genérico, presets, config `type/auth/headers/query/paths`, keyless local, Azure, adaptador configurable, factory determinista, capacidades por tipo/preset, decodificación tolerante, redacción admin.
+- [x] Fase 2A — single-flight independiente del líder, breaker al final del stream, timeouts SSE, fallback de embeddings, billing con usage, readiness/coalesced.
+- [x] Fase 2B — `top_k` en caché, commit de budget idempotente, lease de idempotencia, tamaño base64, integración estricta, límites de buckets/anonymous.
+- [x] Fase 2C — PATCH en memoria, `trusted_proxies`, pepper atómico, reload Redis/estado más nuevo, CORS, admin HTTP, sampler/buckets, validación insegura.
+- [x] Fase 2D — Gemini `n>1`, SSE oversize, timeouts de lectura, cached tokens/IDs/finish/safety, Anthropic parallel_tool_calls+tool ordinals, Retry-After.
+- [x] Fase 3F — Helm, dashboards, reglas Prometheus, compose Redis/observabilidad, release GHCR lowercase/firma, versión inyectada, CI más estricta.
+- [x] Fase 3G — COC, GOVERNANCE, SUPPORT, editorconfig, ADR index, guía de providers, ejemplos.
+- [x] Fase 3E (parcial) — OpenAPI sincronizado (admin/health/embeddings/errores), README/proveedores, test de drift de rutas; conformance pendiente de un entorno con caché npm escribible.
+- [x] Fase 3H (parcial) — fuzz de mensajes/SSE, tests de resiliencia, contrato, cobertura 69.9 % (>65 %).
+
+**Validación ejecutada en `main`:**
+
+| Gate | Resultado |
+|---|---|
+| `go vet ./...` + `go test ./... -race -shuffle=on` | verde (22 paquetes) |
+| `golangci-lint v2.15.0` | 0 issues |
+| `go test -tags=integration` con `REQUIRE_REDIS=1` (Redis propio, 0 SKIPs) | verde |
+| Cobertura `-coverpkg=./...` | 69.9 % (floor 65) |
+| Redocly `lint --max-problems 0` | válido |
+| `helm lint --strict` + `helm template` + kubeconform | verde |
+| `docker compose config` | válido con envs de producción |
+| actionlint | verde |
+| Links Markdown | 0 roto |
+| `gateway -version` con ldflags | `v1.2.0`/commit |
+
+**Pendiente / no incluido en esta ronda:** control plane Postgres, ledger, DNS pinning/redirect SSRF completo, headers `X-RateLimit-*` en todas las respuestas, sanitización de JSON Schema para Gemini, `providers.*.stream_idle_timeout` configurable, y una pasada de conformance en un entorno con caché npm escribible (el SDK Python sí se instala; el fallo observado fue `EROFS` en la caché npm del host, no del gateway).
