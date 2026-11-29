@@ -460,6 +460,8 @@ Los presets **no** incluyen modelos, precios ni claves. Los defaults de capacida
 | `go test -tags=integration` con `REQUIRE_REDIS=1` (Redis propio, 0 SKIPs) | verde |
 | Cobertura `-coverpkg=./...` | 69.9 % (floor 65) |
 | Redocly `lint --max-problems 0` | válido |
+| oasdiff breaking vs `origin/main` | sin cambios incompatibles |
+| Smoke e2e de provider genérico (chat + embeddings) | 200 y `X-Gateway-Provider: conformance-generic` |
 | `helm lint --strict` + `helm template` + kubeconform | verde |
 | `docker compose config` | válido con envs de producción |
 | actionlint | verde |
