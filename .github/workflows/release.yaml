@@ -10,11 +10,11 @@ permissions:
 
 env:
   GO_VERSION: "1.26"
-  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   verify:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -26,6 +26,8 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
+      - name: Check VERSION matches the tag
+        run: test "$(cat VERSION)" = "${GITHUB_REF_NAME}"
       - name: Vet
         run: go vet ./...
       - name: Test with race
@@ -43,6 +45,7 @@ jobs:
 
   release:
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     needs: verify
     permissions:
       contents: write # GitHub Release
@@ -57,6 +60,9 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
+
+      - name: Compute lowercase image reference
+        run: echo "IMAGE=ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -127,14 +133,23 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: cosign sign --yes "${IMAGE}@${DIGEST}"
 
+      - name: Attest SBOM and sign checksums
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cosign attest --yes --predicate "sbom-${VERSION}.spdx.json" --type spdxjson "${IMAGE}@${DIGEST}"
+          cosign sign-blob --yes dist/sha256sums.txt --output-signature dist/sha256sums.txt.sig
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           generate_release_notes: true
-          body_path: CHANGELOG.md
           files: |
             dist/*.tar.gz
             dist/sha256sums.txt
+            dist/sha256sums.txt.sig
             sbom-${{ github.ref_name }}.spdx.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
