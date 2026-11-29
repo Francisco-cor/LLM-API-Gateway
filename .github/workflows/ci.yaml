@@ -12,32 +12,19 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   GO_VERSION: "1.26"
   # Line coverage floor measured with -coverpkg=./... (current baseline ~66%).
-  COVERAGE_MIN: "55"
+  COVERAGE_MIN: "65"
 
 jobs:
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
-    services:
-      # Available to current and future tests through REDIS_URL. Tests that
-      # need a real server should be guarded by //go:build integration.
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-    env:
-      REDIS_URL: redis://127.0.0.1:6379/0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
@@ -47,10 +34,14 @@ jobs:
           cache: true
       - name: Download deps
         run: go mod download
+      - name: Verify modules
+        run: go mod verify
+      - name: Format check
+        run: test -z "$(gofmt -l cmd internal tests)"
       - name: Vet
         run: go vet ./...
       - name: Test with race and package-wide coverage
-        run: go test ./... -count=1 -race -coverpkg=./... -coverprofile=coverage.out
+        run: go test ./... -count=1 -race -shuffle=on -timeout 10m -coverpkg=./... -coverprofile=coverage.out
       - name: Enforce coverage floor
         run: |
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')
@@ -72,6 +63,7 @@ jobs:
 
   lint:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -90,6 +82,7 @@ jobs:
 
   openapi:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -165,6 +158,7 @@ jobs:
 
   vulncheck:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -183,6 +177,7 @@ jobs:
 
   integration:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
     services:
@@ -197,6 +192,7 @@ jobs:
           --health-retries 10
     env:
       REDIS_URL: redis://127.0.0.1:6379/0
+      REQUIRE_REDIS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
@@ -204,11 +200,10 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      # Redis-backed tests are skipped when REDIS_URL is unreachable; the
-      # gateway smoke tests run unconditionally. REDIS_URL points at the
-      # service container above.
+      # REQUIRE_REDIS=1 turns an unreachable/misconfigured Redis into a test
+      # failure instead of 11 silent SKIPs.
       - name: Run integration tests
-        run: go test -tags=integration ./tests/integration/... -count=1 -race -v
+        run: go test -tags=integration ./tests/integration/... -count=1 -race -timeout 10m -v
 
   conformance:
     runs-on: ubuntu-24.04
@@ -231,7 +226,8 @@ jobs:
 
   docker:
     runs-on: ubuntu-24.04
-    needs: [test, lint, vulncheck]
+    timeout-minutes: 20
+    needs: [test, lint, openapi, vulncheck, integration, conformance]
     permissions:
       contents: read
     steps:
