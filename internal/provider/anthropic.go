@@ -215,7 +215,9 @@ func (a *Anthropic) SendStream(ctx context.Context, req ChatRequest) (<-chan Str
 			})
 		}
 
-		reader := newSSEReader(resp.Body)
+		streamBody := newStreamBody(resp.Body)
+		defer streamBody.Close()
+		reader := newSSEReader(streamBody)
 		sawStop := false
 		for {
 			event, err := reader.Next()
@@ -419,7 +421,12 @@ func (a *Anthropic) HealthCheck(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	// Drain the body before closing so keep-alive connections are reusable and
+	// a large health payload cannot accumulate.
+	if _, readErr := readProviderResponse(resp.Body); readErr != nil {
+		resp.Body.Close()
+		return fmt.Errorf("read response: %w", readErr)
+	}
 	resp.Body.Close()
 
 	switch {

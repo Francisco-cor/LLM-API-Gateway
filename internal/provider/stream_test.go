@@ -1,13 +1,16 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -572,5 +575,93 @@ func TestSSEReaderOversizedEventAfterEventField(t *testing.T) {
 	event, err := reader.Next()
 	if !errors.Is(err, errSSEEventTooLarge) {
 		t.Fatalf("error = %v, want errSSEEventTooLarge (event=%+v)", err, event)
+	}
+}
+
+// TestStreamIdleTimeoutUnblocksHeadersThenStall proves a provider that sends
+// response headers and then stalls cannot pin a stream handler forever.
+func TestStreamIdleTimeoutUnblocksHeadersThenStall(t *testing.T) {
+	previous := streamIdleTimeout
+	streamIdleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { streamIdleTimeout = previous })
+
+	cases := []struct {
+		name  string
+		model string
+		build func(baseURL string) Provider
+	}{
+		{"openai", "gpt-test", func(baseURL string) Provider { return NewOpenAI("secret", baseURL, time.Second, nil) }},
+		{"anthropic", "claude-test", func(baseURL string) Provider { return NewAnthropic("secret", baseURL, time.Second, nil) }},
+		{"gemini", "gemini-test", func(baseURL string) Provider { return NewGemini("secret", baseURL, time.Second, nil) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				<-release
+			}))
+			defer srv.Close()
+			defer close(release)
+
+			start := time.Now()
+			chunks, errs := tc.build(srv.URL).SendStream(context.Background(), ChatRequest{
+				Model:    tc.model,
+				Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+			})
+			_, err := collectStream(t, chunks, errs)
+			if err == nil || !strings.Contains(err.Error(), ErrStreamIdle.Error()) {
+				t.Fatalf("error = %v, want %v", err, ErrStreamIdle)
+			}
+			if IsRetryable(err) {
+				t.Errorf("idle stream error must not be retryable: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed > 5*time.Second {
+				t.Errorf("idle timeout took %s, want under 5s", elapsed)
+			}
+		})
+	}
+}
+
+// TestHealthCheckDrainsBodiesForKeepAlive counts accepted connections: a
+// health body that is not drained forces a new TCP/TLS connection per probe.
+func TestHealthCheckDrainsBodiesForKeepAlive(t *testing.T) {
+	payload := bytes.Repeat([]byte("{} "), 32<<10)
+	cases := []struct {
+		name  string
+		build func(baseURL string) Provider
+	}{
+		{"anthropic", func(baseURL string) Provider { return NewAnthropic("secret", baseURL, time.Second, nil) }},
+		{"gemini", func(baseURL string) Provider { return NewGemini("secret", baseURL, time.Second, nil) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var accepted atomic.Int64
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(payload)
+			}))
+			srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateNew {
+					accepted.Add(1)
+				}
+			}
+			srv.Start()
+			defer srv.Close()
+
+			p := tc.build(srv.URL)
+			for i := 0; i < 2; i++ {
+				if err := p.HealthCheck(context.Background()); err != nil {
+					t.Fatalf("HealthCheck %d failed: %v", i, err)
+				}
+			}
+			if got := accepted.Load(); got != 1 {
+				t.Fatalf("connections = %d, want 1 (health body must be drained for keep-alive)", got)
+			}
+		})
 	}
 }

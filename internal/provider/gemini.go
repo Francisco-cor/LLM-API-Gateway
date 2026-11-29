@@ -231,7 +231,9 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 			})
 		}
 
-		reader := newSSEReader(resp.Body)
+		streamBody := newStreamBody(resp.Body)
+		defer streamBody.Close()
+		reader := newSSEReader(streamBody)
 		for {
 			event, err := reader.Next()
 			if err != nil {
@@ -395,7 +397,13 @@ func (g *Gemini) HealthCheck(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	// Drain the (bounded) body so keep-alive connections are reusable and a
+	// hostile health endpoint cannot stream without limit.
+	if _, readErr := readProviderResponse(resp.Body); readErr != nil {
+		resp.Body.Close()
+		return fmt.Errorf("read response: %w", readErr)
+	}
+	resp.Body.Close()
 
 	switch {
 	case resp.StatusCode == http.StatusOK:
@@ -574,13 +582,18 @@ func (g *Gemini) DiscoverModels(ctx context.Context) ([]string, error) {
 			} `json:"models"`
 			NextPageToken string `json:"nextPageToken"`
 		}
-		decodeErr := json.NewDecoder(resp.Body).Decode(&body)
+		// Discovery goes through the shared 8 MiB cap; a misconfigured or
+		// hostile catalog must not be able to stream unbounded JSON into memory.
+		data, readErr := readProviderResponse(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
 		}
-		if decodeErr != nil {
-			return nil, decodeErr
+		if readErr != nil {
+			return nil, fmt.Errorf("read models response: %w", readErr)
+		}
+		if err := json.Unmarshal(data, &body); err != nil {
+			return nil, err
 		}
 		for _, m := range body.Models {
 			name := strings.TrimPrefix(m.Name, "models/")
