@@ -7,9 +7,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/fcordero/llm-api-gateway/internal/capability"
-	"github.com/fcordero/llm-api-gateway/internal/provider"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 )
 
 func capBool(v bool) *bool { return &v }

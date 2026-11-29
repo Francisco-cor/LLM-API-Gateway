@@ -3,8 +3,8 @@ package tests
 import (
 	"testing"
 
-	"github.com/fcordero/llm-api-gateway/internal/provider"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 )
 
 func TestRegistry_Resolve(t *testing.T) {

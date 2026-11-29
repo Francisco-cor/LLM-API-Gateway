@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/translate"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/translate"
 )
 
 // Keep local type aliases for JSON compatibility; logic delegated to translate.

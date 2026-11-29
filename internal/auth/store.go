@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
 )
 
 // Key represents a validated API key with metadata.

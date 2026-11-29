@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/types"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/types"
 )
 
 // Re-export types from internal/types for backward compatibility.

@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/fcordero/llm-api-gateway/internal/types"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/types"
 )
 
 const AnthropicVersion = "2023-06-01"

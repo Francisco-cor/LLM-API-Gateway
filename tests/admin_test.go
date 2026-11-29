@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/admin"
-	"github.com/fcordero/llm-api-gateway/internal/capability"
-	"github.com/fcordero/llm-api-gateway/internal/config"
-	"github.com/fcordero/llm-api-gateway/internal/provider"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/admin"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 	"io"
 	"log/slog"
 )

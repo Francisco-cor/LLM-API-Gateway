@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/cache"
-	"github.com/fcordero/llm-api-gateway/internal/provider"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
-	"github.com/fcordero/llm-api-gateway/internal/resilience"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
 )
 
 func TestEmbeddings_Success(t *testing.T) {

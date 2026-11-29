@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
 )
 
 func TestConfig_LoadRejectsUnknownFields(t *testing.T) {

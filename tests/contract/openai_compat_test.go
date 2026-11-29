@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/provider"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
-	"github.com/fcordero/llm-api-gateway/internal/translate"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/translate"
 )
 
 // mockProvider is a local test double to avoid import cycle with tests package.

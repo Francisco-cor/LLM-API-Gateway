@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 )
 
 // mockProvider is a test double implementing provider.Provider.

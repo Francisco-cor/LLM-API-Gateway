@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/redisstore"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/redisstore"
 	"github.com/redis/go-redis/v9"
 )
 

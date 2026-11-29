@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/capability"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
 
 	"gopkg.in/yaml.v3"
 )

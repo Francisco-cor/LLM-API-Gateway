@@ -22,8 +22,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/cache"
-	"github.com/fcordero/llm-api-gateway/internal/redisstore"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/redisstore"
 )
 
 // Outcome is the result of Begin.

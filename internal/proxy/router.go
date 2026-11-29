@@ -9,8 +9,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/fcordero/llm-api-gateway/internal/capability"
-	"github.com/fcordero/llm-api-gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 )
 
 // Registry resolves model names to the Provider that serves them and looks
