@@ -433,6 +433,60 @@ func TestRedisCacheSetGetDeleteTTLAndIsolation(t *testing.T) {
 	})
 }
 
+func TestRedisBudgetCommitSyntheticTimeoutChargesOnce(t *testing.T) {
+	client := newRedisClient(t)
+	prefix := uniquePrefix(t)
+	cleanupKeys(t, client, "budget:*")
+
+	// Limit 15 with an actual charge of 10: a second charge would push the
+	// tenant over the limit and make Check fail.
+	mgr := newBudgetManager(t, client, 15, budget.Options{})
+	tenant := prefix + ":ambiguous-commit"
+
+	reservation, err := mgr.Reserve(tenant, 10, 0)
+	if err != nil || reservation == nil {
+		t.Fatalf("reserve: %v, %v", reservation, err)
+	}
+
+	// The wrapper runs the commit script for real and then reports a lost
+	// reply, exactly like a read timeout after Redis applied the script.
+	flaky := &execThenTimeoutStore{inner: redisstore.NewStatic(client)}
+	mgr.SetRedisStore(flaky)
+	err = reservation.CommitWithRetry(10, 0, 3)
+	if !errors.Is(err, budget.ErrUnavailable) {
+		t.Fatalf("commit error = %v, want ErrUnavailable", err)
+	}
+	if got := flaky.calls.Load(); got != 1 {
+		t.Fatalf("commit attempts = %d, want 1 (ambiguous outcome must not retry)", got)
+	}
+
+	mgr.SetRedisStore(redisstore.NewStatic(client))
+	if err := mgr.Check(tenant); err != nil {
+		t.Fatalf("Check after one ambiguous commit = %v, want usage charged exactly once", err)
+	}
+	// Check alone would also pass if nothing was charged. Reserving 6 must be
+	// denied (10 + 6 > 15) while a zero charge would allow it: together with
+	// Check this pins the recorded usage to exactly one 10-token charge.
+	if _, err := mgr.Reserve(tenant, 6, 0); err == nil {
+		t.Fatal("Reserve admitted 6 tokens after the commit, want the 10-token charge recorded")
+	}
+}
+
+type execThenTimeoutStore struct {
+	inner redisstore.Store
+	calls atomic.Int32
+}
+
+func (s *execThenTimeoutStore) Active() bool { return true }
+
+func (s *execThenTimeoutStore) WithClient(fn func(*redis.Client) error) error {
+	s.calls.Add(1)
+	if err := s.inner.WithClient(fn); err != nil {
+		return err
+	}
+	return context.DeadlineExceeded
+}
+
 func TestRedisStoreReplaceURLDisableAndFailurePreservesClient(t *testing.T) {
 	// A separate client owns cleanup: it must still work after the manager is
 	// deliberately disabled at the end of the test.

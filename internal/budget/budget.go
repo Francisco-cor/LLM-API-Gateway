@@ -7,8 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/pricing"
@@ -28,6 +31,13 @@ const (
 // decision. Budget enforcement fails closed so a Redis outage cannot silently
 // turn a hard quota into unlimited spend.
 var ErrUnavailable = errors.New("budget backend unavailable")
+
+// errCommitAmbiguous marks a commit error that may have been applied: the
+// command was dispatched but its reply was lost (read timeout, reset
+// connection). It is wrapped together with ErrUnavailable so callers keep
+// treating the backend as unavailable, while CommitWithRetry knows that
+// replaying the script would not be safe without the settle-once guard.
+var errCommitAmbiguous = errors.New("budget commit outcome unknown")
 
 // Options configures optional distributed-budget behavior. Zero values keep
 // historical behavior: a Redis store configured but inactive falls back to
@@ -439,7 +449,11 @@ func (r *Reservation) commit(actualTokens int, actualUSD float64, attempts int) 
 		delay := 25 * time.Millisecond
 		for attempt := 0; attempt < attempts; attempt++ {
 			err = r.manager.commitReservation(r, actualTokens, actualUSD)
-			if err == nil || !errors.Is(err, ErrUnavailable) {
+			// Only retry when the script provably did not run. A lost reply
+			// may have settled the reservation already; the Lua settle-once
+			// guard would make a replay harmless, but the caller still cannot
+			// distinguish success from failure, so stop and report it.
+			if err == nil || !errors.Is(err, ErrUnavailable) || errors.Is(err, errCommitAmbiguous) {
 				break
 			}
 			if attempt+1 < attempts {
@@ -730,12 +744,15 @@ func (m *Manager) commitRedis(store redisstore.Store, tenant, month, id string, 
 		defer cancel()
 		var err error
 		result, err = budgetCommitLeaseScript.Run(ctx, client,
-			[]string{budgetKey(tenant, month), leaseKey(tenant, month)},
+			[]string{budgetKey(tenant, month), leaseKey(tenant, month), settlementKey(tenant, month)},
 			id, actualTokens, actualUSD, tokenLimit, usdLimit, budgetTTLSeconds).Result()
 		return err
 	})
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		if isPreExecutionError(err) {
+			return fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+		return fmt.Errorf("%w: %w: %v", ErrUnavailable, errCommitAmbiguous, err)
 	}
 	over, ok := result.(int64)
 	if !ok {
@@ -745,6 +762,29 @@ func (m *Manager) commitRedis(store redisstore.Store, tenant, month, id string, 
 		return fmt.Errorf("insufficient_quota: monthly budget exceeded after adjustment")
 	}
 	return nil
+}
+
+// isPreExecutionError reports whether a Redis error proves the command never
+// reached the server. Dial and pool failures, a closed client, and an inactive
+// store are safe to retry; read timeouts and connection resets are not because
+// the server may have executed the script.
+func isPreExecutionError(err error) bool {
+	if errors.Is(err, errCommitAmbiguous) {
+		return false
+	}
+	if errors.Is(err, redisstore.ErrUnavailable) ||
+		errors.Is(err, redis.ErrClosed) ||
+		errors.Is(err, redis.ErrPoolTimeout) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && strings.HasPrefix(opErr.Op, "dial") {
+		return true
+	}
+	return false
 }
 
 func (m *Manager) cancelRedis(store redisstore.Store, tenant, month, id string) error {
@@ -939,6 +979,14 @@ func leaseKey(tenant, month string) string {
 	return "budget:lease:" + hex.EncodeToString(sum[:]) + ":" + month
 }
 
+// settlementKey names the per-tenant hash that records committed reservation
+// ids. It makes a retried commit a no-op instead of a second charge while the
+// monthly usage key is still alive.
+func settlementKey(tenant, month string) string {
+	sum := sha256.Sum256([]byte(tenant))
+	return "budget:settled:" + hex.EncodeToString(sum[:]) + ":" + month
+}
+
 func newReservationID() string {
 	var buf [12]byte
 	if _, err := rand.Read(buf[:]); err != nil {
@@ -1017,12 +1065,22 @@ return {tokens + pending_tokens, tostring(usd + pending_usd)}
 var budgetCommitLeaseScript = redis.NewScript(`
 local usage = KEYS[1]
 local leases = KEYS[2]
+local settled = KEYS[3]
 local id = ARGV[1]
 local actual_tokens = tonumber(ARGV[2]) or 0
 local actual_usd = tonumber(ARGV[3]) or 0
 local token_limit = tonumber(ARGV[4]) or 0
 local usd_limit = tonumber(ARGV[5]) or 0
 local ttl = tonumber(ARGV[6])
+
+-- Settle-once guard: a retried commit whose first reply was lost must not add
+-- the same usage again. HSETNX flips only for the first execution; later
+-- executions drop the stale lease and report success without touching usage.
+if redis.call("HSETNX", settled, id, "1") == 0 then
+  redis.call("HDEL", leases, id)
+  return 0
+end
+redis.call("EXPIRE", settled, ttl)
 
 redis.call("HDEL", leases, id)
 local tokens = (tonumber(redis.call("HGET", usage, "tokens")) or 0) + actual_tokens

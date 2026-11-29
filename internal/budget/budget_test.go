@@ -309,7 +309,9 @@ func (s *toggleStore) WithClient(fn func(*redis.Client) error) error {
 		return redisstore.ErrUnavailable
 	}
 	if s.fail.Load() {
-		return errors.New("redis: connection refused")
+		// A pool timeout proves the command never reached Redis, so
+		// CommitWithRetry is expected to retry it.
+		return redis.ErrPoolTimeout
 	}
 	return fn(nil)
 }
