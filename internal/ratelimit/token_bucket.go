@@ -8,6 +8,23 @@ import (
 	"time"
 )
 
+// MaxIdentityBytes bounds the rate-limit identity. Multi-tenant identities are
+// tenant, model and URL-scoped strings; anything longer is not a legitimate
+// key and would only grow the bucket maps and Redis keyspace.
+//
+// Proxy call sites still derive the identity from the wire Authorization
+// header when auth is off, so a client can mint fresh buckets by varying it.
+// Switching them to auth.TenantFromContext/remote host is proxy-owned follow-up
+// work; the caps below bound the damage in the meantime.
+const MaxIdentityBytes = 256
+
+const (
+	// maxBuckets caps the in-process bucket map per Limiter. Each of the 16
+	// shards is capped independently so one hot shard cannot exhaust the map.
+	maxBuckets         = 100_000
+	maxBucketsPerShard = maxBuckets / 16
+)
+
 // Limiter is a per-key token bucket rate limiter with sharded mutexes (16 shards)
 // and TTL expiration (10m) to avoid unbounded memory and contention.
 type Limiter struct {
@@ -34,8 +51,9 @@ type Backend interface {
 }
 
 type shard struct {
-	mu      sync.Mutex
-	buckets map[string]*bucket
+	mu        sync.Mutex
+	buckets   map[string]*bucket
+	lastEvict time.Time
 }
 
 type bucket struct {
@@ -86,7 +104,7 @@ func (l *Limiter) AllowWithLimits(key string, n, requestsPerMinute, burst int) b
 	if n <= 0 {
 		n = 1
 	}
-	if requestsPerMinute <= 0 || burst <= 0 {
+	if requestsPerMinute <= 0 || burst <= 0 || len(key) > MaxIdentityBytes {
 		return false
 	}
 	rate := float64(requestsPerMinute) / 60.0
@@ -139,7 +157,7 @@ func (l *Limiter) RetryAfter(key string) time.Duration {
 
 // RetryAfterWithLimits returns the wait time for one token using an override.
 func (l *Limiter) RetryAfterWithLimits(key string, requestsPerMinute, burst int) time.Duration {
-	if requestsPerMinute <= 0 || burst <= 0 {
+	if requestsPerMinute <= 0 || burst <= 0 || len(key) > MaxIdentityBytes {
 		return time.Second
 	}
 	sh := l.shardFor(limitKey(key, requestsPerMinute, burst))
@@ -158,6 +176,9 @@ func (l *Limiter) RetryAfterWithLimits(key string, requestsPerMinute, burst int)
 
 // Tokens returns current available tokens (for testing/metrics).
 func (l *Limiter) Tokens(key string) float64 {
+	if len(key) > MaxIdentityBytes {
+		return 0
+	}
 	l.mu.RLock()
 	rate := l.rate
 	burst := l.burst
@@ -176,6 +197,15 @@ func (l *Limiter) refillLocked(sh *shard, key string, rate, burst float64) *buck
 	now := time.Now()
 	b, ok := sh.buckets[key]
 	if !ok {
+		if len(sh.buckets) >= maxBucketsPerShard && now.Sub(sh.lastEvict) >= l.ttl/4 {
+			l.evictExpiredLocked(sh, now)
+			sh.lastEvict = now
+		}
+		if len(sh.buckets) >= maxBucketsPerShard {
+			// Keep the map bounded: an unknown identity gets an empty,
+			// uninserted bucket instead of a fresh full burst.
+			return &bucket{tokens: 0, lastRefill: now, lastSeen: now}
+		}
 		b = &bucket{tokens: burst, lastRefill: now, lastSeen: now}
 		sh.buckets[key] = b
 		return b
@@ -214,16 +244,34 @@ func (l *Limiter) Close() error {
 }
 
 func (l *Limiter) cleanup() {
-	cutoff := time.Now().Add(-l.ttl)
+	now := time.Now()
 	for _, sh := range l.shards {
 		sh.mu.Lock()
-		for k, b := range sh.buckets {
-			if b.lastSeen.Before(cutoff) {
-				delete(sh.buckets, k)
-			}
-		}
+		l.evictExpiredLocked(sh, now)
 		sh.mu.Unlock()
 	}
+}
+
+// evictExpiredLocked drops idle buckets from one shard so a full map can still
+// admit new identities. Callers must hold sh.mu.
+func (l *Limiter) evictExpiredLocked(sh *shard, now time.Time) {
+	cutoff := now.Add(-l.ttl)
+	for k, b := range sh.buckets {
+		if b.lastSeen.Before(cutoff) {
+			delete(sh.buckets, k)
+		}
+	}
+}
+
+// bucketCount reports the live bucket count (tests and future metrics).
+func (l *Limiter) bucketCount() int {
+	total := 0
+	for _, sh := range l.shards {
+		sh.mu.Lock()
+		total += len(sh.buckets)
+		sh.mu.Unlock()
+	}
+	return total
 }
 
 // limitKey fingerprints the effective limits into the bucket key. Without

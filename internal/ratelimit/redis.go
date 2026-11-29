@@ -101,7 +101,7 @@ func (r *RedisLimiter) AllowWithLimits(key string, n, requestsPerMinute, burst i
 	if n <= 0 {
 		n = 1
 	}
-	if requestsPerMinute <= 0 || burst <= 0 {
+	if requestsPerMinute <= 0 || burst <= 0 || len(key) > MaxIdentityBytes {
 		return false
 	}
 	rate := float64(requestsPerMinute) / 60.0
@@ -157,7 +157,7 @@ func (r *RedisLimiter) RetryAfter(key string) time.Duration {
 }
 
 func (r *RedisLimiter) RetryAfterWithLimits(key string, requestsPerMinute, burst int) time.Duration {
-	if requestsPerMinute <= 0 {
+	if requestsPerMinute <= 0 || len(key) > MaxIdentityBytes {
 		return time.Second
 	}
 	if r.degraded.Load() {
