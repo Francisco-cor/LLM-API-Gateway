@@ -248,3 +248,18 @@ admin:
   allow_insecure: true # local dev only; set false in production
   # port, bind_address and pprof_enabled require a restart.
   pprof_enabled: false
+
+ledger:
+  # Append-only usage ledger in Postgres. The request path only enqueues; a
+  # bounded background writer batches inserts, and a full queue drops events
+  # (counted in gateway_ledger_events_total{result="dropped"}) instead of
+  # blocking a completion. Postgres migrations run at startup under an advisory
+  # lock. Enabling or changing this section requires a restart.
+  enabled: false
+  # postgres_url: ${LEDGER_POSTGRES_URL}
+  queue_size: 8192
+  batch_size: 200
+  flush_interval: 1s
+  write_timeout: 5s
+  max_attempts: 3
+  retry_delay: 500ms

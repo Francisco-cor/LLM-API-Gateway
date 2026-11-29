@@ -230,6 +230,11 @@ func TestCache_EmbeddingBackedSemanticLookup(t *testing.T) {
 }
 
 func TestCache_BenchHash(t *testing.T) {
+	// Coverage instrumentation makes this timing assertion meaningless (and
+	// `-coverpkg=./...` instruments the marshaler heavily).
+	if testing.CoverMode() != "" {
+		t.Skip("timing assertion disabled under coverage instrumentation")
+	}
 	req := provider.ChatRequest{Model: "gpt-4o", Messages: []provider.ChatMessage{{Role: "user", Content: "hello world benchmark test content"}}}
 	start := time.Now()
 	for i := 0; i < 10000; i++ {

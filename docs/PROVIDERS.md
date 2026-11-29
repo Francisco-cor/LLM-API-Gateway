@@ -78,6 +78,7 @@ providers:
     base_url: https://llm.corp.example/v1
     api_key: ${CORP_GATEWAY_KEY}
     timeout: 45s
+    stream_idle_timeout: 120s   # gap between SSE bytes; 90s default
     models:
       - corp-chat-large
     auth:
@@ -186,6 +187,26 @@ degrading.
 - `/readyz` is 503 when no provider is configured or every checked provider is
   unhealthy.
 
+## Transport hardening
+
+- `timeout` bounds one non-streaming request, including the response body. A
+  stream cannot use an overall timeout (long generations are legitimate), so
+  `stream_idle_timeout` bounds the gap between SSE bytes instead. Default 90s,
+  configurable per provider up to 15m; a stalled upstream surfaces
+  `upstream stream idle timeout` and is not retried.
+- **Redirects are never followed.** A 301/302/307 from an upstream fails the
+  call instead of replaying the request (and its credential header) to an
+  address that was never validated.
+- **DNS is resolved and validated at dial time.** Every address a hostname
+  resolves to must be public unless `allow_private: true`; metadata addresses
+  (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) are always rejected.
+  The validated literal IP is dialed, so a DNS rebind between validation and
+  connection cannot redirect the request. Literal IPs are validated at config
+  load.
+- **Egress proxies are not used** for provider calls: a proxy would resolve the
+  target itself and bypass the dial-time guard. Use network policy for egress.
+- TLS verification is the Go default; the dial override does not disable it.
+
 ## Limitations
 
 - Native Anthropic/Gemini adapters translate the OpenAI pivot; they do not
@@ -195,7 +216,7 @@ degrading.
   capability gate but does not rewrite provider-specific fields.
 - Provider configuration is operator input, not tenant input. It is loaded from
   YAML/environment and cannot be changed through the data-plane API.
-- SSRF protections are strict-mode features: `https`, no private/loopback/
-  link-local/metadata hosts unless `allow_private: true`. A generic provider
-  still requires a trusted operator; do not expose provider config to untrusted
-  users.
+- SSRF protections combine config-load validation (scheme, literal
+  private/loopback/link-local/metadata hosts, unless `allow_private: true`) with
+  dial-time resolution/pinning and redirect refusal. A generic provider still
+  requires a trusted operator; do not expose provider config to untrusted users.

@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Usage ledger (opt-in):** append-only `usage_events` in Postgres 15+ with a
+  bounded asynchronous writer, batched idempotent inserts (`event_id` and
+  tenant/`Idempotency-Key`), embedded migrations applied at startup under an
+  advisory lock, and queue/write metrics. It records provider-billed chat,
+  stream and embeddings calls plus zero-cost cache hits, never blocks a request,
+  and is never read in the hot path. Configure with `ledger.*`; see
+  `docs/RUNBOOK.md` §4.12.
+- **Configurable stream idle timeout:** `providers.*.stream_idle_timeout`
+  (default 90s, max 15m) bounds the gap between upstream SSE bytes per provider.
+- **`X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`** are
+  emitted on successful and rejected responses that pass through the request
+  limiter. The limit now reports the configured global RPM instead of `0`, and
+  `Retry-After` is rounded up consistently.
+- **Gemini tool-schema sanitizer:** projects OpenAI JSON Schema onto Gemini's
+  supported subset (`$ref`/`$defs` inlining, `oneOf`→`anyOf`, `const`→`enum`,
+  array types with `null`→`nullable`, `allOf` merge, unsupported keywords
+  dropped, required fields filtered) and returns an actionable 400 for external
+  or recursive refs and invalid function names.
+- **SSRF hardening:** provider DNS is resolved and validated at dial time, a
+  pinned literal IP is dialed, metadata addresses are always blocked, and
+  upstream redirects are refused instead of replaying the request.
+- **Postgres integration test** for migrations, ledger writes and idempotency,
+  opt-in with `LEDGER_POSTGRES_URL`/`REQUIRE_POSTGRES=1`.
+
+### Changed
+
+- Provider HTTP transports are per provider, so dial policy and stream idle
+  timeouts do not leak between providers. Egress proxies are not used for
+  provider calls because they would bypass the dial-time SSRF guard.
+- The usage ledger section is restart-only; a reload keeps the running value and
+  reports `ledger` in the deferred-restart warnings.
+
+### Fixed
+
+- Gemini function declarations no longer forward `additionalProperties`,
+  `$schema`, `$defs`, `patternProperties` and other keywords the upstream
+  rejects, which turned valid OpenAI tool requests into Gemini 400s.
+- Provider transport failures preserve the underlying error, so blocked
+  endpoints and refused redirects are classified as non-retryable.
+
 ## [v1.2.0] - 2026-11-29
 
 ### Added

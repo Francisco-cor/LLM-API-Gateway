@@ -14,7 +14,7 @@
 | Admin API | `8081`, bind `127.0.0.1` por defecto | `/admin/*`, pprof opt-in | `internal/admin/server.go` |
 | pprof | **no tiene puerto propio** | Rutas `/debug/pprof/*` dentro del admin, solo si `admin.pprof_enabled: true` | `internal/admin/server.go` |
 | Redis | `6379` | rate limit distribuido, cache, budget | `internal/redisstore` |
-| Postgres | — | **no existe todavía** (roadmap fase 2) | `docs/ROADMAP.md` |
+| Postgres | — | ledger de uso append-only opt-in; el control plane persistente sigue en el roadmap | `internal/ledger`, `migrations/` |
 
 **Gotcha de Docker Compose:** `docker-compose.yaml` publica `8081`, pero `config.yaml` no define `admin.port`/`admin.bind_address`; el default es `127.0.0.1:8081` **dentro del contenedor**. Desde el host no se alcanza. Para operar el admin en local usa `config.dev.yaml` o define `admin.bind_address: 0.0.0.0` en un perfil propio y protégelo con red/firewall. En Kubernetes, `deploy/k8s/configmap.yaml` fija `0.0.0.0` y el Service `llm-api-gateway-admin` es `ClusterIP`.
 
@@ -101,7 +101,7 @@ curl -sS -X POST http://127.0.0.1:8081/admin/reload \
   -H "Authorization: Bearer $ADMIN_API_KEY"
 ```
 
-**Importante:** `POST /admin/reload`, `SIGHUP` y el watcher **no** pueden cambiar `server.port`, `server.read_timeout`/`write_timeout`, `admin.port`, `admin.bind_address`, `admin.pprof_enabled` ni `logging.format`: se rechazan con un error claro (`... requires restart`). `logging.format` es la excepción: registra un warning y mantiene el handler actual. La **admin key sí se rota en caliente** (§4.6). También se recargan `auth.enabled`, la pepper, CORS, `logging.level`, rate limit (incluido token bucket), cache, resiliencia, rutas, health, budget, pricing y proveedores. `PATCH /admin/config` solo expone rate limit, cache, health, resiliencia, routing y logging; auth/CORS/proveedores se cambian editando el archivo y recargando. **El PATCH es solo en memoria**: no reescribe el YAML (evita filtrar secretos resueltos y funciona con ConfigMap read-only); para persistir, edita el archivo y recarga.
+**Importante:** `POST /admin/reload`, `SIGHUP` y el watcher **no** pueden cambiar `server.port`, `server.read_timeout`/`write_timeout`, `admin.port`, `admin.bind_address`, `admin.pprof_enabled`, `ledger.*` ni `logging.format`: se rechazan con un error claro (`... requires restart`). `logging.format` es la excepción: registra un warning y mantiene el handler actual. La **admin key sí se rota en caliente** (§4.6). También se recargan `auth.enabled`, la pepper, CORS, `logging.level`, rate limit (incluido token bucket), cache, resiliencia, rutas, health, budget, pricing y proveedores. `PATCH /admin/config` solo expone rate limit, cache, health, resiliencia, routing y logging; auth/CORS/proveedores se cambian editando el archivo y recargando. **El PATCH es solo en memoria**: no reescribe el YAML (evita filtrar secretos resueltos y funciona con ConfigMap read-only); para persistir, edita el archivo y recarga.
 
 ### 3.1 Modo strict
 
@@ -384,6 +384,33 @@ Chat y embeddings aceptan hasta **8 MiB** (`MaxBytesReader`), pensado para visi�
 
 ---
 
+### 4.12 Ledger de uso retrasado, con errores o descartando eventos
+
+**Síntomas:** `gateway_ledger_events_total{result="dropped"}` o `{result="failed"}` sube; `gateway_ledger_write_errors_total` sube; `usage_events` deja de crecer; logs `usage ledger queue full; event dropped` o `usage ledger batch dropped after write failures`.
+
+**Comprobar:**
+
+```bash
+# cola y resultado de escrituras
+curl -s localhost:8080/metrics | grep -E 'gateway_ledger_(events_total|queue_depth|write_errors_total)'
+
+# ¿la tabla crece? (usa la URL del Secret, no la pegues en tickets)
+psql "$LEDGER_POSTGRES_URL" -c "select count(*), max(created_at) from usage_events;"
+psql "$LEDGER_POSTGRES_URL" -c "select * from schema_migrations order by version;"
+
+# errores recientes del gateway
+kubectl -n <ns> logs deploy/llm-api-gateway --since=15m | grep -i ledger
+```
+
+**Interpretación:**
+
+- `queue_depth` alto y `dropped` subiendo: el writer no vacía la cola. Revisa latencia/permisos de Postgres; subir `ledger.queue_size`/`batch_size` exige reinicio. El límite es deliberado: **nunca se bloquea una completion**; si la cola se llena, se pierde el evento y se cuenta.
+- `write_errors_total` subiendo con `failed`: cada lote se reintenta `max_attempts` con backoff y, si sigue fallando, se descarta. No hay reintento durable; para auditoría estricta usa un colector externo o mantén Postgres fuera del camino crítico.
+- `schema_migrations` con checksum distinto: alguien editó una migración ya aplicada. El arranque falla con `checksum mismatch`; no edites migraciones aplicadas: añade una nueva o restaura la versión que las aplicó.
+- Si Postgres cae **después** del arranque, el gateway sigue sirviendo y descarta lotes; `/readyz` no lo refleja todavía (gap conocido). Si el ledger es obligatorio para tu compliance, alerta por `failed > 0`.
+
+**No hagas:** `truncate usage_events` en producción (es el registro de facturación), ni reintentes inserts a mano sin `event_id`/`ON CONFLICT`: el writer ya es idempotente.
+
 ## 5. Diagnóstico rápido con métricas
 
 Métricas reales (`internal/metrics/metrics.go`):
@@ -402,6 +429,11 @@ Métricas reales (`internal/metrics/metrics.go`):
 | `gateway_idempotency_requests_total` | counter | `result` (`miss\|replay\|conflict\|in_progress\|invalid\|bypass`) | efectividad de `Idempotency-Key` |
 | `gateway_stream_ttft_seconds` | histogram | `provider` | time to first token SSE |
 | `gateway_stream_duration_seconds` | histogram | `provider` | duración del stream, incluidos los cortados |
+| `gateway_ledger_events_total` | counter | `result` (`queued\|written\|dropped\|rejected\|failed`) | salud del ledger |
+| `gateway_ledger_queue_depth` | gauge | — | eventos esperando en la cola |
+| `gateway_ledger_write_errors_total` | counter | — | fallos de escritura (incluye reintentos) |
+| `gateway_ledger_write_seconds` | histogram | — | latencia de un intento de lote |
+| `gateway_ledger_batch_size` | histogram | — | eventos por lote escrito |
 
 Consultas útiles:
 
@@ -416,6 +448,9 @@ sum by (status) (rate(gateway_requests_total{status="429"}[5m]))
 # p95 total (incluye el proveedor)
 histogram_quantile(0.95,
   sum by (le) (rate(gateway_request_duration_seconds_bucket[5m])))
+
+# ledger: eventos descartados por minuto
+sum(rate(gateway_ledger_events_total{result="dropped"}[5m]))
 
 # coste por hora y por modelo
 sum by (model) (increase(gateway_cost_usd_total[1h]))

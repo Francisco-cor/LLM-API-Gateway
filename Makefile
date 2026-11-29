@@ -25,7 +25,7 @@ test-integration:
 	REDIS_URL=$${REDIS_URL:-redis://127.0.0.1:6379/0} $(GO) test -tags=integration ./... -count=1 -race
 
 cover:
-	$(GO) test ./... -count=1 -race -coverpkg=./... -coverprofile=coverage.out
+	$(GO) test ./... -count=1 -race -coverpkg=$(shell $(GO) list -m)/... -coverprofile=coverage.out
 	$(GO) tool cover -func=coverage.out | tail -1
 
 lint:

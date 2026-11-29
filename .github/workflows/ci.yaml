@@ -16,7 +16,9 @@ concurrency:
 
 env:
   GO_VERSION: "1.26"
-  # Line coverage floor measured with -coverpkg=./... (current baseline ~66%).
+  # Line coverage floor over this module only. A relative `./...` also
+  # instruments the standard library on current Go, which makes the percentage
+  # meaningless (and incomparable across toolchains).
   COVERAGE_MIN: "65"
 
 jobs:
@@ -41,11 +43,11 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test with race and package-wide coverage
-        run: go test ./... -count=1 -race -shuffle=on -timeout 10m -coverpkg=./... -coverprofile=coverage.out
+        run: go test ./... -count=1 -race -shuffle=on -timeout 10m -coverpkg=github.com/Francisco-cor/LLM-API-Gateway/... -coverprofile=coverage.out
       - name: Enforce coverage floor
         run: |
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')
-          echo "Total coverage with -coverpkg=./...: ${total}% (minimum ${COVERAGE_MIN}%)"
+          echo "Total module coverage: ${total}% (minimum ${COVERAGE_MIN}%)"
           echo "### Coverage: ${total}% (minimum ${COVERAGE_MIN}%)" >> "$GITHUB_STEP_SUMMARY"
           awk -v total="$total" -v min="$COVERAGE_MIN" 'BEGIN {
             if (total + 0 < min + 0) {

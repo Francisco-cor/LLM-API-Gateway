@@ -41,17 +41,18 @@ Niveles: **prototipo** (funciona en local, sin garantías), **beta** (usable con
 | Dimensión | Nivel | Evidencia verificable | Qué falta para profesional |
 |---|---|---|---|
 | Contrato HTTP OpenAI | **beta** | `POST /v1/chat/completions`, `/v1/embeddings`, `GET /v1/models`; contrato tolerante a campos desconocidos; `api/openapi.yaml` 1.1.1 con `param`, `index`, usage details, `json_schema` e idempotencia; conformance con `openai` Python 3.51 y Node 7.57 en CI | Versionado de contrato; `/v1/responses`, audio, batches fuera de alcance |
-| Proveedores | **prototipo** | 3 adaptadores en `buildProviders`; interfaz `Provider` + `Embedder`; salud por proveedor | Registro genérico OpenAI-compatible, Azure/Bedrock/Vertex, presets (Groq, DeepSeek, OpenRouter, Ollama, vLLM), fixtures de contrato por proveedor |
+| Proveedores | **beta** | 3 adaptadores nativos, `type: openai-compatible`, 15 presets, Azure vía preset, backends locales sin key, capacidades por tipo/preset; salud por proveedor | Bedrock/Vertex nativos, fixtures de contrato por proveedor |
 | Routing | **beta** | exacto, glob/regex, `routing.weighted`, aliases, auto-discovery, capability registry con fallback restringido | Routing por coste, latencia y tenant; canary por cabecera; presupuesto de contexto |
 | Resiliencia | **beta** | retry 3× con jitter, circuit 5→30 s, hedge 300 ms (no-stream), fallback antes del primer chunk SSE, streaming truncado honesto | Backpressure, bulkheads, timeouts por ruta, presupuesto de reintentos global, hedge en streaming |
-| Control plane | **prototipo** | YAML + `SIGHUP` + watcher con reintento + admin `:8081`; validación y rollback; ETag/If-Match, audit y rotación de admin key en caliente | Postgres, migraciones, CRUD tenants/keys/proveedores/rutas, versionado y auditoría persistente, coherencia entre réplicas |
+| Control plane | **prototipo** | YAML + `SIGHUP` + watcher con reintento + admin `:8081`; validación y rollback; ETag/If-Match, audit y rotación de admin key en caliente; migraciones SQL embebidas y runner con advisory lock (hoy solo ledger) | CRUD tenants/keys/proveedores/rutas, versionado y auditoría persistente, coherencia entre réplicas |
+| Ledger de uso | **beta** | `usage_events` append-only en Postgres 15+, writer asíncrono acotado, inserts por lote idempotentes (`event_id` y tenant+`Idempotency-Key`), migraciones al arrancar, métricas de cola/errores | Reconciliación contra budget, cuotas por tenant/modelo, exportación, FK al control plane, spool durable ante caída de Postgres |
 | Multi-tenancy | **beta** | API keys con scopes obligatorios/allowlist, expiración, pepper y throttle 401; `X-Tenant-ID` derivado de la key | CRUD, rotación con solape entre réplicas, cuotas por tenant/modelo, aislamiento verificable, límites de modelo por tenant |
-| Uso y coste | **prototipo** | budget mensual UTC con reservas-lease y reconciliación; catálogo por millón; cached tokens a tarifa de caché; `gateway_cost_usd_total` | Ledger append-only, reconciliación contra ledger, cuotas, facturación, exportación, precio efectivo por fecha |
+| Uso y coste | **prototipo** | budget mensual UTC con reservas-lease y reconciliación; catálogo por millón; cached tokens a tarifa de caché; `gateway_cost_usd_total`; ledger append-only opt-in en Postgres | Reconciliación automática contra ledger, cuotas por tenant/modelo, facturación, exportación, precio efectivo por fecha |
 | Caché | **beta** | exacta en memoria/Redis, `max_bytes`/`max_ttl`, single-flight, namespace por identidad y forma, semántica opt-in con un solo embedding, stats Redis reales | Índice semántico compartido entre réplicas, invalidación, TTL por tenant, métricas de ahorro |
 | Observabilidad | **beta** | Prometheus (10 métricas, incl. TTFT/duración de stream), OTLP/gRPC, `slog` con `request_id`; `/metrics` | SLOs, dashboards, alertas como código, latencia de upstream separada, métricas de budget/cola/Redis, auth de `/metrics` |
-| Seguridad | **beta** | auth Bearer con scopes fail-closed, admin fail-closed/ETag/audit/rotación, pprof opt-in, bind loopback, pepper, throttle 401, strict mode y validación de `base_url` (https, metadata/privadas), redacción de userinfo | SSRF con DNS/redirect, secret manager, PII, mTLS, identidad de operador, `/metrics` auth |
-| Despliegue | **beta** | Dockerfile multi-stage, manifiestos K8s (Deployment/HPA/PDB/ServiceMonitor/NetworkPolicy/SA/topology), SBOM+cosign, perfil prod de Compose | Helm, Terraform, migraciones, e2e en kind, rollback probado |
-| Calidad | **beta** | tests unitarios/contrato, `-race` en CI, gate de cobertura 55 %, govulncheck, golangci-lint v2, job de integración Redis real, e2e con upstream falso y conformance con SDKs oficiales Python/Node | Pruebas de carga versionadas, caos de Redis/proveedor |
+| Seguridad | **beta** | auth Bearer con scopes fail-closed, admin fail-closed/ETag/audit/rotación, pprof opt-in, bind loopback, pepper, throttle 401, strict mode, validación de `base_url` y SSRF con validación DNS en dial, IP pinneada, redirects denegados y metadata siempre bloqueada | Secret manager, PII, mTLS, identidad de operador, `/metrics` auth |
+| Despliegue | **beta** | Dockerfile multi-stage, Helm chart de producción, manifiestos K8s, SBOM+cosign, perfil prod de Compose, migraciones embebidas del ledger | Terraform, e2e en kind, rollback probado |
+| Calidad | **beta** | tests unitarios/contrato, `-race` en CI, gate de cobertura 65 % (69.2 %), govulncheck, golangci-lint v2, integración Redis y Postgres reales, e2e con upstream falso y conformance con SDKs oficiales Python/Node | Pruebas de carga versionadas, caos de Redis/proveedor |
 | Rendimiento | **prototipo** | microbenchmarks medidos (2026-11-13, hardware/comando publicados); sin load test e2e | Arnés de carga con upstream falso, presupuesto de latencia y resultados publicados |
 | Documentación | **beta** | README, arquitectura, ADRs 001–005, runbook, seguridad, OpenAPI 1.1.1, roadmap | Guías de migración, troubleshooting probado, doc de API generada desde el contrato |
 
@@ -242,7 +243,9 @@ Prioridad: **P0** bloquea adopción; **P1** necesaria para operar; **P2** mejora
 | R-01 | **Cerrado** | `redocly lint --max-problems 0` (OpenAPI 3.1, zero warnings) y `oasdiff breaking --fail-on ERR` contra la rama base del PR o el tip remoto anterior (`github.event.before`) en push directo, en el job `openapi` de CI. Los cambios incompatibles intencionados requieren el marcador `[openapi-breaking-approved]`. Local: `make openapi-lint` / `make openapi-breaking`. |
 | R-03 | **Cerrado** | `internal/idempotency`: `Idempotency-Key` por tenant+ruta, fingerprint del body, replay de 2xx con `Idempotent-Replayed`, 409 `idempotency_key_reuse`/`in_progress`, single-flight local + lock Redis `SET NX`; store LRU acotado + Redis. Tests unitarios, de middleware y de integración cross-réplica. |
 | R-02 | **Cerrado** | Job `conformance` de CI: gateway real + upstream falso stdlib, `openai==3.51.0` (Python) y `openai@7.57.0` (Node) cubriendo chat, streaming con usage, tools, embeddings, `/v1/models`, 404 e idempotencia. `make conformance` en local. |
-| R-04 | **Cerrado** | Gate de cobertura 65 % con `-coverpkg=./...` (actual 69.9 %), job de integración con Redis real que falla si no hay Redis (`REQUIRE_REDIS=1`, cero SKIPs) y conformance SDK. |
+| R-04 | **Cerrado** | Gate de cobertura 65 % con `-coverpkg=<módulo>/...` (actual 69.2 %; `./...` instrumenta también la stdlib en Go 1.26), job de integración con Redis real que falla si no hay Redis (`REQUIRE_REDIS=1`, cero SKIPs) y conformance SDK. |
+| R-05 | **Parcial** | Runner de migraciones embebidas con checksum y advisory lock y esquema `usage_events`; faltan tablas/CRUD del control plane (tenants, keys, providers, routes, budgets). |
+| R-10 | **Parcial** | `internal/ledger` + `migrations/0001_usage_events.sql`: writer asíncrono acotado, lotes idempotentes, métricas y test de integración Postgres. Faltan reconciliación, cuotas y un spool durable si Postgres cae tras el arranque. |
 | R-07 | **Parcial** | Keys de tenant y admin key se recargan en caliente; el solape entre réplicas y la revocación ≤ 5 s requieren control plane. |
 | R-09 | **Parcial** | Audit `admin_audit` con actor fingerprint, acción y detalle; es log de proceso, no tabla persistente ni identidad de operador. |
 | R-13 | **Parcial** | Catálogo versionado y tarifas por millón con cache read/write; falta precio efectivo por fecha. |
@@ -252,16 +255,16 @@ Prioridad: **P0** bloquea adopción; **P1** necesaria para operar; **P2** mejora
 | R-18 | **Cerrado** | `type: openai-compatible` con `base_url`, auth bearer/header/none, headers, query y paths con `{model}`; constructor/fábrica por configuración; Azure incluido. `docs/PROVIDERS.md`. |
 | R-19 | **Cerrado** | Presets Groq, DeepSeek, OpenRouter, Together, Fireworks, Mistral, xAI, Ollama, vLLM, LM Studio, llama.cpp y Azure; backends locales sin API key. |
 | R-20 | **Parcial** | Azure OpenAI funciona vía preset (deployment + api-version + api-key); no hay cliente nativo ni auto-discovery de deployments. |
-| R-23 | **Parcial** | Strict valida https, hosts privados/loopback/link-local y metadata, con `allow_private`; faltan DNS pinning y allowlist de redirects. |
+| R-23 | **Cerrado** | Strict valida https y hosts literales; en dial se resuelven y validan todas las IPs, se marca metadata siempre, se dialea la IP pinneada y `CheckRedirect` rechaza cualquier redirección. Tests de rebinding, redirect y metadata en `internal/provider/ssrf_test.go`. |
 | R-26 | **Parcial** | Admin key rota sin reiniciar; `/metrics` sigue sin autenticación. |
 | R-28 | **Parcial** | Dashboard Grafana y reglas Prometheus versionados; SLOs medidos y alertmanager siguen pendientes. |
 | R-29 | **Parcial** | Helm chart de producción (`deploy/helm/llm-api-gateway`); faltan Terraform y e2e en kind. |
 
-Todo lo demás (R-05, R-06, R-08, R-10–R-12, R-14, R-21, R-22, R-24, R-25, R-27, R-30) sigue **pendiente**.
+Todo lo demás (R-06, R-08, R-11, R-12, R-14, R-21, R-22, R-24, R-25, R-27, R-30) sigue **pendiente**.
 
 **Fuera de alcance hasta que lo pidan clientes:** operador de Kubernetes, plugins WASM, facturación con Stripe, multi-región activo-activo, fine-tuning, batches, realtime API.
 
-**Dependencias críticas:** R-05 bloquea R-06/R-07/R-08/R-10/R-11. R-10 bloquea R-11/R-12/R-14. R-15 bloquea R-16/R-17. La secuencia original recomendaba R-05 antes que R-18; esta ronda priorizó R-18/R-19 por ser una barrera de adopción open source, aceptando que el control plane siga pendiente.
+**Dependencias críticas:** R-05 bloquea R-06/R-07/R-08/R-11. R-10 (parcial) bloquea R-12/R-14; R-11 depende de R-05+R-10. R-15 bloquea R-16/R-17. La secuencia original recomendaba R-05 antes que R-18; esta ronda priorizó R-18/R-19 por ser una barrera de adopción open source, aceptando que el control plane siga pendiente.
 
 ---
 
@@ -453,7 +456,7 @@ Commits de la rama `docs/final` (docs) sobre `main` en `f8663d0`; los cambios de
 | Capacidades | `capability.Set/Table` con defaults por proveedor y overrides por modelo/glob; 400 `model_capability_mismatch` antes de llamar; fallback/hedge/streaming filtran por capacidad; `/admin/providers` expone el set; métrica `gateway_capability_mismatches_total` | `internal/capability/*`, `internal/proxy/router.go`, `internal/proxy/handler.go` |
 | Idempotencia | `Idempotency-Key` en chat no-stream y embeddings; replay 2xx con `Idempotent-Replayed`; 409 en reuso o duplicado en vuelo; store LRU acotado + Redis cross-réplica; métrica `gateway_idempotency_requests_total` | `internal/idempotency/*`, `cmd/gateway/main.go` |
 | Conformance | SDKs oficiales `openai` Python 3.51 y Node 7.57 contra gateway real + upstream falso; chat, streaming con usage, tools, embeddings, `/v1/models`, 404 e idempotencia en el job `conformance` | `tests/conformance/*`, `.github/workflows/ci.yaml` |
-| CI/deploy | golangci-lint v2, cobertura `-coverpkg` + gate 55 %, Redis service, gate OpenAPI (Redocly cero warnings + oasdiff breaking), multiarch+SBOM+cosign, NetworkPolicy/SA/topology, perfil prod, `GATEWAY_ENV`/`GATEWAY_REPLICAS`, ConfigMap con `redis_url` | `.github/workflows/*`, `deploy/k8s/*`, `docker-compose.yaml` |
+| CI/deploy | golangci-lint v2, cobertura `-coverpkg` + gate 65 %, Redis service, gate OpenAPI (Redocly cero warnings + oasdiff breaking), multiarch+SBOM+cosign, NetworkPolicy/SA/topology, perfil prod, `GATEWAY_ENV`/`GATEWAY_REPLICAS`, ConfigMap con `redis_url` | `.github/workflows/*`, `deploy/k8s/*`, `docker-compose.yaml` |
 | Docs | README/RUNBOOK/ARCHITECTURE/OpenAPI/SECURITY/CONTRIBUTING/BENCH/ROADMAP sincronizados; ADR-005; cobertura medida 66.0 % y benchmarks locales | este repo |
 | Tests | Cobertura real 66.0 % (`-coverpkg=./...`, 2026-11-13, `f8663d0`); suite de integración Redis con `-tags=integration` (requiere `REDIS_URL`) | `go test ./... -coverpkg=./...`, `go test -tags=integration ./...` |
 

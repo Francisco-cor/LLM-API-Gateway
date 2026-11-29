@@ -227,11 +227,11 @@ Todas parten de `main` **después** del merge de Fase 1. Las ramas no comparten 
 
 - [ ] Gemini `n>1`: rechazar con `unsupported_parameter` (decisión conservadora) o devolver todos los candidates; test que fije la decisión.
 - [ ] SSE: comprobar `err` de `readLine` antes del early-return de blank line; test `event:` + frame >8 MiB.
-- [ ] Timeout de lectura de stream por proveedor (`stream_idle_timeout` o constante) y drenaje/cierre de health checks; límite en discovery.
+- [x] Timeout de lectura de stream por proveedor (`providers.*.stream_idle_timeout`, default 90 s) y drenaje/cierre de health checks; límite en discovery.
 - [ ] Gemini: `cachedContentTokenCount` → `prompt_tokens_details.cached_tokens`; `id` no vacío; `IMAGE_SAFETY` → `content_filter`; `promptFeedback.blockReason` → 200 `content_filter` o 400, no 502; audio output/URL images rechazados explícitamente (o capability `vision_url`).
 - [ ] Anthropic: `tool_choice.disable_parallel_tool_use` cuando `parallel_tool_calls=false`; documentar/limitar thinking si no hay round-trip.
 - [ ] `parseRetryAfter`: enteros, decimales y HTTP-date; rechazar basura; clamp a 0.
-- [ ] **SSRF (S3):** `CheckRedirect` que rechace redirects (o solo mismo host/IP), resolución DNS + pinning en `DialContext` para bloquear loopback/privadas/link-local/metadata, y tests con redirect a `169.254.169.254` y DNS rebinding. Coordinar con C (validación de config) y F (egress NetworkPolicy).
+- [x] **SSRF (S3):** `CheckRedirect` deniega todo redirect; `DialContext` resuelve y valida todas las IPs, bloquea loopback/privadas/link-local/metadata y dialea la IP pinneada. Tests de redirect, rebinding, metadata y `allow_private`. Coordinado con C (validación de config) y F (egress NetworkPolicy).
 - [ ] Anthropic stream: `index` de tool-call ordinal (no content-block index); ids sintéticos únicos por request (`chatcmpl-<requestID>`). (C7/C8)
 - [ ] Capability defaults: no afirmar Vision/Audio/JSONSchema para todo OpenAI; defaults conservadores por tipo/preset + overrides; tests snapshot.
 - [ ] Tests: matriz de traducción por campo, SSE, usage, finish reasons, discovery.
@@ -469,4 +469,6 @@ Los presets **no** incluyen modelos, precios ni claves. Los defaults de capacida
 | `gateway -version` con ldflags | `v1.2.0`/commit |
 | Conformance SDK oficial Python + Node (fake upstream) | verde (chat, stream, tools, embeddings, models, 404, idempotencia) |
 
-**Pendiente / no incluido en esta ronda:** control plane Postgres, ledger, DNS pinning/redirect SSRF completo, headers `X-RateLimit-*` en todas las respuestas, sanitización de JSON Schema para Gemini, `providers.*.stream_idle_timeout` configurable, y una pasada de conformance en CI sobre un runner estándar (localmente pasa con una caché npm escribible).
+**Ronda 2026-11-29 — cierre de pendientes:** se implementaron el ledger append-only en Postgres (writer asíncrono, migraciones, idempotencia y métricas), la sanitización de JSON Schema para Gemini, `providers.*.stream_idle_timeout`, `X-RateLimit-Limit/Remaining/Reset` en respuestas 200 y 429, y SSRF con DNS pinning + redirects denegados. Tests: `internal/translate/schema_test.go`, `internal/provider/ssrf_test.go`, `internal/ledger/*_test.go`, `tests/integration/ledger_test.go` y aserciones de headers en `internal/proxy/middleware_test.go`.
+
+**Pendiente / no incluido en esta ronda:** control plane Postgres con CRUD de tenants/keys/rutas y propagación entre réplicas, reconciliación diaria ledger↔budget, cuotas por tenant/modelo contra el ledger, y una pasada de conformance en CI sobre un runner estándar (localmente pasa con una caché npm escribible).

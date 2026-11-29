@@ -76,7 +76,7 @@ flowchart TB
 | Admin | `8081`, bind `127.0.0.1` by default | `internal/admin/server.go` | `/admin/*`; pprof routes only when `admin.pprof_enabled: true` |
 | pprof | **same admin listener** | `net/http/pprof` handlers mounted in the admin mux | No separate `:6060`; off by default; admin auth applies |
 | Redis | `6379` | `go-redis/v9` behind `internal/redisstore` | Optional; rate limit falls back local, budget fails closed, cache misses |
-| Postgres | — | **not implemented** | Roadmap phase 2 |
+| Postgres | — | `pgx/v5` behind `internal/ledger` | Optional; append-only usage ledger only, never read in the request path. Control-plane schema is roadmap phase 2 |
 
 The Dockerfile exposes only `8080` (data plane) and `8081` (admin); nothing listens on `6060`.
 
@@ -159,11 +159,12 @@ flowchart LR
 |---|---|---|
 | `cmd/gateway/main.go` | Wiring, flags (`-config`, `-strict`), `applyConfig` (the single reload path), servers, drain | Provider adapters are still hardcoded in `buildProviders` |
 | `internal/proxy` | HTTP handlers, routing, streaming, cache single-flight, error mapping, middleware | Data plane tolerates unknown JSON; control plane is strict |
-| `internal/provider` | OpenAI/Anthropic/Gemini adapters, shared transport, SSE decoding, bounded upstream bodies | Three adapters only |
+| `internal/provider` | OpenAI/Anthropic/Gemini adapters, configurable OpenAI-compatible adapter, per-provider transport with DNS pinning/redirect refusal, SSE decoding and idle guard | Native adapters still translate through the OpenAI pivot |
 | `internal/translate` | OpenAI pivot ↔ native request/response/tools/errors | `unsupported_parameter` is surfaced as 400 with `param` |
 | `internal/resilience` | Retry with jitter, circuit breaker, hedge | Hedge is non-streaming only |
 | `internal/ratelimit` | 16-shard token bucket, overrides, Redis Lua backend | The token estimate is `chars/4`, not a tokenizer |
-| `internal/budget` | Monthly quota, reservation leases, reconciliation, cached-token pricing | No ledger; Redis or per-process counters |
+| `internal/budget` | Monthly quota, reservation leases, reconciliation, cached-token pricing | Counters, not an audit ledger; Redis or per-process |
+| `internal/ledger` | Append-only `usage_events`, bounded async writer, idempotent batched inserts, embedded migrations | Postgres only; events can be dropped when the queue is full (counted) |
 | `internal/pricing` | Per-million catalog, glob specificity, cache rates, fallback/reject policy | USD only |
 | `internal/cache` | Exact memory/Redis, byte and TTL bounds, semantic index, single-flight | No layered fallback; semantic index is per process |
 | `internal/auth` | Key hashes (SHA-256 or HMAC pepper), scopes, expiry, 401 throttle | Static config; no key CRUD |
@@ -318,6 +319,6 @@ No Helm, no Terraform, no migration job. The Dockerfile exposes only 8080/8081.
 - **`ServeMux` instead of a framework:** Go 1.22 patterns are enough; no Gin/Echo dependency.
 - **In-process state + Redis:** simple and fast, but per-replica semantics for local fallbacks, semantic cache and budget without Redis.
 - **YAML control plane:** excellent for a demo and single-node ops; insufficient for tenant CRUD, audit, multi-replica consistency and billing.
-- **Known gaps:** Postgres/migrations, tenant/key CRUD, usage ledger, quotas per tenant, cost/latency/tenant routing, generic OpenAI-compatible provider, Azure/Bedrock/Vertex, DNS-rebinding/redirect-safe SSRF guard, secret manager, PII, SLOs/backpressure, Helm/Terraform, UI. Full plan and acceptance criteria: `docs/ROADMAP.md`.
+- **Known gaps:** Postgres control plane (tenant/key CRUD, config versioning, multi-replica propagation), reconciliation and quotas against the ledger, cost/latency/tenant routing, native Bedrock/Vertex, secret manager, PII, SLOs/backpressure, Terraform, UI. The opt-in usage ledger, generic OpenAI-compatible providers, Helm chart and DNS-pinning/redirect-safe SSRF guard are implemented. Full plan and acceptance criteria: `docs/ROADMAP.md`.
 
 Refs: `BENCH.md`, `config.yaml`, `config.dev.yaml`, `config.prod.yaml`, `deploy/`, `examples/`, `docs/adr/`, `docs/adr/ADR-005-fail-closed-auth-and-strict-mode.md`.

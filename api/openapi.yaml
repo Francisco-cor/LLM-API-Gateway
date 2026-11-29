@@ -128,6 +128,12 @@ paths:
               $ref: '#/components/headers/X-Cache'
             Idempotent-Replayed:
               $ref: '#/components/headers/Idempotent-Replayed'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+            X-RateLimit-Reset:
+              $ref: '#/components/headers/X-RateLimit-Reset'
           content:
             application/json:
               schema:
@@ -199,6 +205,12 @@ paths:
               $ref: '#/components/headers/X-Cache'
             Idempotent-Replayed:
               $ref: '#/components/headers/Idempotent-Replayed'
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+            X-RateLimit-Reset:
+              $ref: '#/components/headers/X-RateLimit-Reset'
           content:
             application/json:
               schema:
@@ -235,6 +247,13 @@ paths:
       responses:
         '200':
           description: Model list.
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/X-RateLimit-Limit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/X-RateLimit-Remaining'
+            X-RateLimit-Reset:
+              $ref: '#/components/headers/X-RateLimit-Reset'
           content:
             application/json:
               schema:
@@ -528,13 +547,25 @@ components:
         type: integer
         minimum: 1
     X-RateLimit-Limit:
-      description: Request-per-minute limit for this bucket (only present on 429 from the request limiter).
+      description: |
+        Effective request-per-minute limit for this bucket. Present on every
+        response that passes through the request limiter while rate limiting is
+        enabled, including 200 and 429.
       schema:
         type: integer
     X-RateLimit-Remaining:
-      description: Remaining requests (always `0` on this 429 path).
+      description: |
+        Whole requests left in the bucket after this request. Present alongside
+        `X-RateLimit-Limit`; `0` on a rejection.
       schema:
         type: integer
+    X-RateLimit-Reset:
+      description: |
+        Seconds until one request can be admitted again, rounded up. `0` when
+        the bucket still has capacity. Header names are case-insensitive.
+      schema:
+        type: integer
+        minimum: 0
 
   parameters:
     IdempotencyKey:
@@ -674,8 +705,9 @@ components:
         `rate_limit_exceeded` (local request/token bucket), `insufficient_quota`
         (monthly budget), or an upstream 429 after fallbacks are exhausted.
         `Retry-After` is set for the limiter path and for an upstream 429
-        (rounded up to a whole second, minimum 1); `X-RateLimit-*` headers are
-        set only by the request limiter.
+        (rounded up to a whole second, minimum 1). `X-RateLimit-*` headers are
+        set by the request limiter on both successful and rejected responses;
+        token-budget rejections keep the request-bucket headers.
       headers:
         Retry-After:
           $ref: '#/components/headers/Retry-After'
@@ -683,6 +715,8 @@ components:
           $ref: '#/components/headers/X-RateLimit-Limit'
         X-RateLimit-Remaining:
           $ref: '#/components/headers/X-RateLimit-Remaining'
+        X-RateLimit-Reset:
+          $ref: '#/components/headers/X-RateLimit-Reset'
       content:
         application/json:
           schema:
