@@ -189,8 +189,8 @@ degrading.
 ## Limitations
 
 - Native Anthropic/Gemini adapters translate the OpenAI pivot; they do not
-  implement every OpenAI field. See the field matrix in
-  [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) and the honest list in the README.
+  implement every OpenAI field. See the per-adapter limitations in the README
+  and the translation tests under `internal/translate/`.
 - A generic provider is passed through verbatim: the gateway validates the
   capability gate but does not rewrite provider-specific fields.
 - Provider configuration is operator input, not tenant input. It is loaded from
