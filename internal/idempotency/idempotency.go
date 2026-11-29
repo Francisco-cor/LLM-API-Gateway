@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -42,10 +43,14 @@ const (
 
 // Config controls the manager. Zero values are replaced by defaults.
 type Config struct {
-	Enabled       bool
-	TTL           time.Duration
-	MaxEntries    int
-	MaxBytes      int64
+	Enabled    bool
+	TTL        time.Duration
+	MaxEntries int
+	MaxBytes   int64
+	// EntryMaxBytes bounds the raw response body retained for replay. The
+	// serialized entry is allowed to grow by the base64 envelope and a small
+	// header reserve, so every body accepted by the capture path can be
+	// replayed instead of being silently dropped after encoding.
 	EntryMaxBytes int64
 	WaitTimeout   time.Duration
 	LockTTL       time.Duration
@@ -304,16 +309,39 @@ func (r *Reservation) Complete(ctx context.Context, entry Entry) {
 		entry.CreatedAt = r.manager.now().UTC()
 		if data, err := json.Marshal(entry); err == nil {
 			cfg := r.manager.Config()
-			if int64(len(data)) <= cfg.EntryMaxBytes {
+			rawFits := int64(len(entry.Body)) <= cfg.EntryMaxBytes
+			encodedFits := int64(len(data)) <= maxEncodedEntryBytes(cfg.EntryMaxBytes)
+			if rawFits && encodedFits {
 				r.manager.mu.RLock()
 				local := r.manager.local
 				r.manager.mu.RUnlock()
 				local.Set(r.key, data, cfg.TTL)
 				r.manager.redisSet(ctx, r.key, data, cfg.TTL)
+			} else {
+				// A body above the configured limit, or headers larger than the
+				// envelope reserve, would otherwise be dropped silently.
+				recordOversize()
 			}
 		}
 		r.release(ctx)
 	})
+}
+
+// entryEncodingOverhead reserves room for JSON keys, headers and timestamps
+// around a base64-encoded body.
+const entryEncodingOverhead = 64 << 10
+
+// maxEncodedEntryBytes converts a raw-body limit into the serialized entry
+// budget. []byte marshals as base64 (four bytes per three), so the previous
+// check against EntryMaxBytes rejected bodies between 3/4 and 1x of the limit.
+func maxEncodedEntryBytes(entryMax int64) int64 {
+	if entryMax <= 0 {
+		return 0
+	}
+	if entryMax > math.MaxInt64/2 {
+		return math.MaxInt64
+	}
+	return 4*((entryMax+2)/3) + entryEncodingOverhead
 }
 
 // Abort releases the reservation without storing anything.
