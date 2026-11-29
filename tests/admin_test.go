@@ -920,3 +920,103 @@ func TestAdmin_TrustedProxyKeepsOperatorBucketsSeparate(t *testing.T) {
 		t.Fatalf("operator B behind the same proxy got %d, want 200 (proxy-wide lockout)", got.Code)
 	}
 }
+
+func TestAdmin_BearerSchemeIsCaseInsensitive(t *testing.T) {
+	cfg, err := config.Load(writeTempConfig(t, minimalValidConfig()))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, nil, nil, nil)
+	h := srv.Handler()
+
+	for _, header := range []string{"Bearer secret123", "bearer secret123", "BEARER secret123", "Bearer   secret123"} {
+		req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+		req.Header.Set("Authorization", header)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Errorf("Authorization %q got %d, want 200", header, w.Code)
+		}
+	}
+
+	// A non-Bearer scheme must not fall back to the secondary header.
+	req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+	req.Header.Set("Authorization", "Basic secret123")
+	req.Header.Set("X-Admin-API-Key", "secret123")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("Basic scheme with X-Admin-API-Key got %d, want 401", w.Code)
+	}
+}
+
+func TestAdmin_ResponsesAreNotCacheable(t *testing.T) {
+	cfg, err := config.Load(writeTempConfig(t, minimalValidConfig()))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, nil, nil, nil)
+	h := srv.Handler()
+
+	check := func(name string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s Cache-Control = %q, want no-store", name, got)
+		}
+		if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("%s X-Content-Type-Options = %q, want nosniff", name, got)
+		}
+	}
+
+	okReq := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+	okReq.Header.Set("Authorization", "Bearer secret123")
+	ok := httptest.NewRecorder()
+	h.ServeHTTP(ok, okReq)
+	check("200", ok)
+
+	denied := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+	deniedRec := httptest.NewRecorder()
+	h.ServeHTTP(deniedRec, denied)
+	check("401", deniedRec)
+
+	reload := httptest.NewRequest(http.MethodPost, "/admin/reload", nil)
+	reload.Header.Set("Authorization", "Bearer secret123")
+	reloadRec := httptest.NewRecorder()
+	h.ServeHTTP(reloadRec, reload)
+	check("reload", reloadRec)
+}
+
+func TestAdmin_IfMatchAcceptsList(t *testing.T) {
+	cfg, err := config.Load(writeTempConfig(t, minimalValidConfig()))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, nil, nil, nil)
+	h := srv.Handler()
+
+	getETag := func() string {
+		req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+		req.Header.Set("Authorization", "Bearer secret123")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w.Header().Get("ETag")
+	}
+	patch := func(ifMatch string, burst int) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{"rate_limit": map[string]any{"burst": burst}})
+		req := httptest.NewRequest(http.MethodPatch, "/admin/config", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer secret123")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("If-Match", ifMatch)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	etag := getETag()
+	if got := patch(`"stale", `+etag, 75); got.Code != http.StatusOK {
+		t.Fatalf("If-Match list with current tag got %d, want 200 body %s", got.Code, got.Body.String())
+	}
+	if got := patch(`"stale", "older"`, 76); got.Code != http.StatusConflict {
+		t.Fatalf("If-Match list without current tag got %d, want 409", got.Code)
+	}
+}

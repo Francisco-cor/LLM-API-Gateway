@@ -166,8 +166,45 @@ func (s *Server) Handler() http.Handler {
 		mux.Handle("GET /debug/pprof/mutex", pprof.Handler("mutex"))
 	}
 	// Always install the auth wrapper: the key may be set or rotated by a
-	// reload, and the wrapper reads it per request.
-	return s.authMiddleware(mux)
+	// reload, and the wrapper reads it per request. Security headers wrap
+	// everything, including 401/503 responses and pprof routes.
+	return adminSecurityHeaders(s.authMiddleware(mux))
+}
+
+// adminSecurityHeaders marks every control-plane response as uncacheable and
+// non-sniffable. Admin responses contain redacted configuration, provider
+// identifiers and audit-visible metadata that must not be stored by browsers
+// or intermediaries.
+func adminSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// bearerToken extracts a Bearer credential. The scheme is case-insensitive
+// per RFC 9110; a non-Bearer Authorization header yields no token so callers
+// do not silently fall back to another header.
+func bearerToken(authz string) (string, bool) {
+	fields := strings.Fields(authz)
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "Bearer") {
+		return "", false
+	}
+	return fields[1], true
+}
+
+// ifMatchAllows evaluates If-Match per RFC 9110: "*" matches any current
+// representation, otherwise the header is a comma-separated list and any
+// strong entity-tag may match. Empty input means "no precondition".
+func ifMatchAllows(header, currentETag string) bool {
+	for _, candidate := range strings.Split(header, ",") {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "*" || candidate == currentETag {
+			return true
+		}
+	}
+	return false
 }
 
 func isUnresolvedPlaceholder(v string) bool {
@@ -207,11 +244,13 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		token = strings.TrimSpace(token)
-		if token == "" {
-			// also allow X-Admin-API-Key header
-			token = strings.TrimSpace(r.Header.Get("X-Admin-API-Key"))
+		token, hasBearer := bearerToken(r.Header.Get("Authorization"))
+		if !hasBearer {
+			// also allow X-Admin-API-Key header when no Bearer credential was
+			// presented (a malformed Authorization is not a fallback trigger).
+			if r.Header.Get("Authorization") == "" {
+				token = strings.TrimSpace(r.Header.Get("X-Admin-API-Key"))
+			}
 		}
 		if subtle.ConstantTimeCompare([]byte(token), []byte(apiKey)) != 1 {
 			if s.failures != nil {
@@ -231,6 +270,10 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// handleGetConfig returns the effective (redacted) config as an inspection
+// view. It intentionally uses the config struct's Go field names and
+// nanosecond durations: PATCH takes the snake_case partial schema with
+// duration strings, so GET output is not a round-trip PATCH document.
 func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 	s.mu.RLock()
 	cfgCopy := s.cfg.Clone()
@@ -420,7 +463,7 @@ func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 	oldCfg := s.cfg.Clone()
 	currentETag := cfgETag(s.cfg)
 	s.mu.RUnlock()
-	if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" && ifMatch != "*" && ifMatch != currentETag {
+	if ifMatch := strings.TrimSpace(r.Header.Get("If-Match")); ifMatch != "" && !ifMatchAllows(ifMatch, currentETag) {
 		s.audit(r, "patch_conflict", actorFromRequest(r), "etag mismatch")
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "config version does not match If-Match; reload and retry", "etag": currentETag})
 		return
