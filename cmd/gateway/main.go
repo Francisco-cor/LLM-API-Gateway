@@ -99,10 +99,18 @@ func main() {
 	// Redis is shared by rate-limit, budget, and cache. Its manager can swap
 	// connections during a config reload while waiting for active operations.
 	redisStore := redisstore.New()
+	// appliedRedisURL tracks the last URL that actually connected. Comparing
+	// against it (rather than the previous config) makes a failed replacement
+	// retry on every later reload instead of being forgotten because the
+	// in-memory config already carries the new URL.
+	appliedRedisURL := ""
 	if err := redisStore.ReplaceURL(cfg.RateLimit.RedisURL); err != nil {
 		log.Warn("redis backend unavailable, using local fallbacks", "error", err)
-	} else if redisStore.URL() != "" {
-		log.Info("redis backend enabled")
+	} else {
+		appliedRedisURL = cfg.RateLimit.RedisURL
+		if redisStore.URL() != "" {
+			log.Info("redis backend enabled")
+		}
 	}
 	limiter := ratelimit.NewRedisWithStore(redisStore, cfg.RateLimit.RequestsPerMinute, cfg.RateLimit.Burst)
 	defer func() { _ = limiter.Close() }()
@@ -193,7 +201,15 @@ func main() {
 	handler = proxy.RateLimitWithEnabled(limiter, overrideStore, rateLimitEnabled, handler)
 	// Auth and CORS wrappers are always installed and read their flags/policy
 	// atomically. Enabling them via SIGHUP/admin now takes effect immediately.
-	handler = auth.MiddlewareWithEnabled(authEnabled, authStore, handler)
+	trustedProxies := &config.TrustedProxySet{}
+	if err := trustedProxies.Set(cfg.Server.TrustedProxies); err != nil {
+		log.Error("invalid server.trusted_proxies", "error", err)
+		os.Exit(1)
+	}
+	handler = auth.MiddlewareWithOptions(authStore, handler, auth.Options{
+		Enabled:        authEnabled,
+		TrustedProxies: trustedProxies,
+	})
 	handler = cors.Wrap(handler)
 	if cfg.Auth.Enabled {
 		log.Info("auth enabled", "keys", len(cfg.Auth.Keys), "pepper", cfg.Auth.KeyPepper != "")
@@ -248,6 +264,18 @@ func main() {
 		cfgMu.RLock()
 		oldCfg := currentCfg
 		cfgMu.RUnlock()
+		// A snapshot loaded before the live one finished loading (slow SIGHUP
+		// racing the watcher) must not roll the process back. The watcher
+		// reports "already applied" instead of retrying.
+		if newCfg.IsOlderThan(oldCfg) {
+			log.Warn("skipping stale config snapshot; a newer config is already applied")
+			return config.ErrStaleConfig
+		}
+		// Restart-only fields cannot be applied, but they must not block the
+		// rest of the file: keep the running values and warn per field.
+		for _, warning := range newCfg.ApplyReloadable(oldCfg) {
+			log.Warn("config change requires restart; applied the remaining fields", "warning", warning)
+		}
 		if err := newCfg.ValidateReload(oldCfg); err != nil {
 			return err
 		}
@@ -263,13 +291,16 @@ func main() {
 			return fmt.Errorf("pricing setup failed: %w", err)
 		}
 
-		// Redis: only touch the connection when the URL actually changed (or
-		// when an earlier attempt left it inactive). A transient Redis outage
-		// must not block key rotation or any other reload step; keep the
-		// previous backend and let the budget fail closed if configured to.
-		if newCfg.RateLimit.RedisURL != oldCfg.RateLimit.RedisURL || (newCfg.RateLimit.RedisURL != "" && !redisStore.Active()) {
+		// Redis: only touch the connection when the desired URL was not the
+		// one that actually connected (or when an earlier attempt left it
+		// inactive). A transient Redis outage must not block key rotation or
+		// any other reload step; keep the previous backend and retry on the
+		// next reload/restart.
+		if newCfg.RateLimit.RedisURL != appliedRedisURL || (newCfg.RateLimit.RedisURL != "" && !redisStore.Active()) {
 			if err := redisStore.ReplaceURL(newCfg.RateLimit.RedisURL); err != nil {
-				log.Warn("redis backend update failed; keeping previous backend", "error", err)
+				log.Warn("redis backend update failed; keeping previous backend and retrying on the next reload", "error", err)
+			} else {
+				appliedRedisURL = newCfg.RateLimit.RedisURL
 			}
 		}
 
@@ -306,6 +337,9 @@ func main() {
 
 		// CORS policy
 		cors.Set(newCfg.CORS.AllowedOrigins)
+		if err := trustedProxies.Set(newCfg.Server.TrustedProxies); err != nil {
+			return fmt.Errorf("server.trusted_proxies: %w", err)
+		}
 
 		// Logging: level is reloadable, format is not. Rejecting the format
 		// change with a warning keeps the current handler and the reload.
@@ -314,6 +348,9 @@ func main() {
 		}
 		if err := logCtl.SetFormat(newCfg.Logging.Format); err != nil {
 			log.Warn("logging.format change ignored; restart required", "error", err, "current", oldCfg.Logging.Format, "requested", newCfg.Logging.Format)
+			// Do not store a format the handler did not adopt: GET/PATCH and
+			// the next reload must keep seeing the effective value.
+			newCfg.Logging.Format = oldCfg.Logging.Format
 		}
 
 		healthOptions = buildHealthOptions(newCfg)
@@ -371,6 +408,7 @@ func main() {
 		if adminSrv != nil {
 			adminSrv.SetAPIKey(adminAPIKey(newCfg))
 			adminSrv.SetRequireAuth(!newCfg.Admin.AllowInsecure)
+			adminSrv.SetTrustedProxies(newCfg.Server.TrustedProxies)
 			adminSrv.SetConfig(newCfg.Clone())
 		}
 
@@ -429,6 +467,10 @@ func main() {
 		if err := config.WatchWithErrorHandler(watchCtx, *configPath, time.Second, func(newCfg *config.Config) error {
 			log.Info("file watcher detected change, reloading")
 			if err := applyConfig(newCfg); err != nil {
+				if errors.Is(err, config.ErrStaleConfig) {
+					log.Info("watch reload skipped: a newer config is already applied")
+					return err
+				}
 				log.Error("watch reload failed, keeping old config", "error", err)
 				return err
 			}
@@ -452,6 +494,10 @@ func main() {
 				continue
 			}
 			if err := applyConfig(newCfg); err != nil {
+				if errors.Is(err, config.ErrStaleConfig) {
+					log.Info("SIGHUP reload skipped: a newer config is already applied")
+					continue
+				}
 				log.Error("SIGHUP apply failed", "error", err)
 				continue
 			}

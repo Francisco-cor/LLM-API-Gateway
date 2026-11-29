@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 )
 
@@ -36,6 +36,10 @@ type Options struct {
 	FailureWindow time.Duration
 	// Now is an optional clock for tests.
 	Now func() time.Time
+	// TrustedProxies resolves the client IP from X-Forwarded-For when the
+	// socket peer is a configured proxy. nil trusts no proxy, so the socket
+	// address is always used.
+	TrustedProxies *config.TrustedProxySet
 }
 
 // Middleware enforces Bearer auth on /v1/* paths, allowing /health* passthrough.
@@ -87,7 +91,7 @@ func MiddlewareWithOptions(store *Store, next http.Handler, opts Options) http.H
 			writeForbiddenRoute(w, r.URL.Path)
 			return
 		}
-		ip := clientIP(r)
+		ip := clientIP(r, opts.TrustedProxies)
 		if blocked, retryAfter := failures.blocked(ip); blocked {
 			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds()+0.5)))
 			writeJSONError(w, http.StatusTooManyRequests, "too_many_authentication_failures", "invalid_api_key", "too many failed authentication attempts, retry later")
@@ -169,12 +173,15 @@ func requiredScope(r *http.Request) (string, bool) {
 	}
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+// clientIP resolves the per-client throttle bucket. Forwarding headers are
+// only believed when the request arrived from a configured trusted proxy;
+// otherwise an arbitrary client could rotate its bucket (or poison another
+// client's) with a header.
+func clientIP(r *http.Request, trusted *config.TrustedProxySet) string {
+	if trusted == nil {
+		return (config.TrustedProxies{}).Resolve(r.RemoteAddr, "")
 	}
-	return host
+	return trusted.Resolve(r.RemoteAddr, r.Header.Get("X-Forwarded-For"))
 }
 
 // failureLimiter is a small per-IP counter for 401s. It is process-local on

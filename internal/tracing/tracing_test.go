@@ -2,7 +2,10 @@ package tracing
 
 import (
 	"context"
+	"strings"
 	"testing"
+
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 func TestNormalizeEndpoint(t *testing.T) {
@@ -46,5 +49,58 @@ func TestInitWithoutExporterStillProvidesShutdown(t *testing.T) {
 	defer cancel()
 	if err := shutdown(ctx); err != nil {
 		t.Fatalf("shutdown returned error: %v", err)
+	}
+}
+
+func TestBuildSamplerDefaultsToParentBasedRatio(t *testing.T) {
+	t.Setenv("OTEL_TRACES_SAMPLER", "")
+	t.Setenv("OTEL_TRACES_SAMPLER_ARG", "")
+	sampler := buildSampler()
+	desc := sampler.Description()
+	if !strings.Contains(desc, "ParentBased") || !strings.Contains(desc, "0.1") {
+		t.Fatalf("default sampler = %q, want parent-based 0.1 ratio", desc)
+	}
+}
+
+func TestBuildSamplerHonorsStandardEnv(t *testing.T) {
+	t.Setenv("OTEL_TRACES_SAMPLER", "traceidratio")
+	t.Setenv("OTEL_TRACES_SAMPLER_ARG", "0.25")
+	if desc := buildSampler().Description(); !strings.Contains(desc, "0.25") {
+		t.Fatalf("traceidratio sampler = %q, want ratio 0.25", desc)
+	}
+
+	t.Setenv("OTEL_TRACES_SAMPLER", "always_off")
+	if got := buildSampler().ShouldSample(sdktrace.SamplingParameters{}); got.Decision != sdktrace.Drop {
+		t.Fatalf("always_off decision = %v, want Drop", got.Decision)
+	}
+
+	t.Setenv("OTEL_TRACES_SAMPLER", "always_on")
+	if got := buildSampler().ShouldSample(sdktrace.SamplingParameters{}); got.Decision != sdktrace.RecordAndSample {
+		t.Fatalf("always_on decision = %v, want RecordAndSample", got.Decision)
+	}
+
+	// An unknown value must not disable tracing; it falls back to the default.
+	t.Setenv("OTEL_TRACES_SAMPLER", "not-a-sampler")
+	if desc := buildSampler().Description(); !strings.Contains(desc, "ParentBased") {
+		t.Fatalf("unknown sampler = %q, want the default fallback", desc)
+	}
+}
+
+func TestBuildResourceIncludesServiceAndEnvAttributes(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "team=platform")
+	t.Setenv("GATEWAY_ENV", "")
+	res, err := buildResource("gateway-test")
+	if err != nil {
+		t.Fatalf("buildResource: %v", err)
+	}
+	attrs := map[string]string{}
+	for _, kv := range res.Attributes() {
+		attrs[string(kv.Key)] = kv.Value.Emit()
+	}
+	if attrs["service.name"] != "gateway-test" {
+		t.Errorf("service.name = %q, want gateway-test", attrs["service.name"])
+	}
+	if attrs["team"] != "platform" {
+		t.Errorf("team = %q, want OTEL_RESOURCE_ATTRIBUTES to be honored", attrs["team"])
 	}
 }

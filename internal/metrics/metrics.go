@@ -12,9 +12,12 @@ var (
 	}, []string{"method", "path", "status", "provider"})
 
 	RequestDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
-		Name:    "gateway_request_duration_seconds",
-		Help:    "Histogram of request latency",
-		Buckets: prometheus.DefBuckets,
+		Name: "gateway_request_duration_seconds",
+		Help: "Histogram of request latency",
+		// Non-streaming completions routinely exceed the 10s Prometheus
+		// default ceiling; buckets up to 300s keep p95/p99 meaningful instead
+		// of collapsing into +Inf.
+		Buckets: []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300},
 	}, []string{"method", "path", "provider"})
 
 	TokensTotal = promauto.NewCounterVec(prometheus.CounterOpts{

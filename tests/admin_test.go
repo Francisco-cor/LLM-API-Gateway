@@ -50,7 +50,7 @@ providers:
 fallback_chain: [openai]
 admin:
   port: 8081
-  api_key: secret123
+  api_key: admin_secret_0123456789abcdef01234567
 logging:
   level: info
   format: json
@@ -65,7 +65,7 @@ func TestAdmin_Auth(t *testing.T) {
 	registry := proxy.NewRegistry([]provider.Provider{
 		&mockProvider{name: "openai", models: []string{"gpt-4o"}},
 	})
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, registry, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, registry, nil, nil)
 	h := srv.Handler()
 
 	// no auth => 401
@@ -85,7 +85,7 @@ func TestAdmin_Auth(t *testing.T) {
 	}
 	// correct Bearer => 200
 	req = httptest.NewRequest(http.MethodGet, "/admin/config", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -93,7 +93,7 @@ func TestAdmin_Auth(t *testing.T) {
 	}
 	// X-Admin-API-Key header => 200
 	req = httptest.NewRequest(http.MethodGet, "/admin/config", nil)
-	req.Header.Set("X-Admin-API-Key", "secret123")
+	req.Header.Set("X-Admin-API-Key", "admin_secret_0123456789abcdef01234567")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -114,10 +114,10 @@ func TestAdmin_GetConfigRedacted(t *testing.T) {
 	cfg, _ := config.Load(writeTempConfig(t, minimalValidConfig()))
 	cfg.RateLimit.RedisURL = "redis://:supersecret@redis:6379/0"
 	registry := proxy.NewRegistry([]provider.Provider{&mockProvider{name: "openai", models: []string{"gpt-4o"}}})
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, registry, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, registry, nil, nil)
 	h := srv.Handler()
 	req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -169,7 +169,7 @@ providers:
 fallback_chain: [openai]
 admin:
   port: 8081
-  api_key: secret123
+  api_key: admin_secret_0123456789abcdef01234567
 logging:
   level: info
   format: json
@@ -181,11 +181,11 @@ logging:
 		&mockProvider{name: "openai", models: []string{"gpt-4o"}},
 		&mockProvider{name: "custom", models: []string{"custom-model"}},
 	})
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, registry, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, registry, nil, nil)
 	h := srv.Handler()
 
 	req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -245,7 +245,7 @@ logging:
 
 	// /admin/providers must stay a provider list, without leaking config.
 	req = httptest.NewRequest(http.MethodGet, "/admin/providers", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -274,7 +274,7 @@ func TestAdmin_ReloadRollback(t *testing.T) {
 		// simulate live apply: update registry if needed (for test, just succeed)
 		return nil
 	}
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", path, cfg, registry, apply, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", path, cfg, registry, apply, nil)
 	h := srv.Handler()
 
 	// invalid config: server.port out of range
@@ -290,14 +290,14 @@ providers:
 fallback_chain: [openai]
 admin:
   port: 8081
-  api_key: secret123
+  api_key: admin_secret_0123456789abcdef01234567
 `
 	if err := os.WriteFile(path, []byte(invalid), 0644); err != nil {
 		t.Fatalf("write invalid: %v", err)
 	}
 	// POST reload should fail 400
 	req := httptest.NewRequest(http.MethodPost, "/admin/reload", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -305,7 +305,7 @@ admin:
 	}
 	// GET config should still be old valid (port 8080)
 	req = httptest.NewRequest(http.MethodGet, "/admin/config", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	var got map[string]any
@@ -320,7 +320,7 @@ admin:
 	}
 	// need to wait a tiny for file to settle? POST will Load directly, not watch.
 	req = httptest.NewRequest(http.MethodPost, "/admin/reload", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -347,7 +347,7 @@ func TestAdmin_PatchRuntime(t *testing.T) {
 		mu.Unlock()
 		return nil
 	}
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, registry, apply, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, registry, apply, nil)
 	h := srv.Handler()
 
 	// valid patch: change rate_limit burst and cache ttl
@@ -358,7 +358,7 @@ func TestAdmin_PatchRuntime(t *testing.T) {
 	}
 	body, _ := json.Marshal(patch)
 	req := httptest.NewRequest(http.MethodPatch, "/admin/config", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
@@ -382,7 +382,7 @@ func TestAdmin_PatchRuntime(t *testing.T) {
 
 	// GET should reflect new values
 	req = httptest.NewRequest(http.MethodGet, "/admin/config", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	var got map[string]any
@@ -396,7 +396,7 @@ func TestAdmin_PatchRuntime(t *testing.T) {
 	patch2 := map[string]any{"cache": map[string]any{"ttl": "not-a-duration"}}
 	body, _ = json.Marshal(patch2)
 	req = httptest.NewRequest(http.MethodPatch, "/admin/config", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -404,7 +404,7 @@ func TestAdmin_PatchRuntime(t *testing.T) {
 	}
 	// config should remain previous valid (burst 99)
 	req = httptest.NewRequest(http.MethodGet, "/admin/config", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	_ = json.Unmarshal(w.Body.Bytes(), &got)
@@ -417,7 +417,7 @@ func TestAdmin_PatchRuntime(t *testing.T) {
 	patch3 := map[string]any{"rate_limit": map[string]any{"burst": -1}}
 	body, _ = json.Marshal(patch3)
 	req = httptest.NewRequest(http.MethodPatch, "/admin/config", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
@@ -438,7 +438,7 @@ func TestAdmin_ConcurrentReloadSafety(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		return nil
 	}
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, registry, apply, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, registry, apply, nil)
 	h := srv.Handler()
 
 	var wg sync.WaitGroup
@@ -450,7 +450,7 @@ func TestAdmin_ConcurrentReloadSafety(t *testing.T) {
 			patch := map[string]any{"rate_limit": map[string]any{"burst": 10 + idx}}
 			body, _ := json.Marshal(patch)
 			req := httptest.NewRequest(http.MethodPatch, "/admin/config", bytes.NewReader(body))
-			req.Header.Set("Authorization", "Bearer secret123")
+			req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, req)
 			errs[idx] = w.Code
@@ -464,7 +464,7 @@ func TestAdmin_ConcurrentReloadSafety(t *testing.T) {
 	}
 	// final GET should be valid
 	req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -484,10 +484,10 @@ func TestAdmin_GetProviders(t *testing.T) {
 		&mockProvider{name: "openai", models: []string{"gpt-4o", "text-embedding-3-small"}},
 		&mockProvider{name: "gemini", models: []string{"gemini-2.5-flash"}},
 	})
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, registry, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, registry, nil, nil)
 	h := srv.Handler()
 	req := httptest.NewRequest(http.MethodGet, "/admin/providers", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -516,10 +516,10 @@ func TestAdmin_GetProvidersIncludesCapabilities(t *testing.T) {
 		nil,
 		map[string]capability.Table{"openai": capability.NewTable("openai", "", nil)},
 	)
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, registry, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, registry, nil, nil)
 	h := srv.Handler()
 	req := httptest.NewRequest(http.MethodGet, "/admin/providers", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -577,7 +577,7 @@ providers:
 fallback_chain: [openai]
 admin:
   port: 8081
-  api_key: secret123
+  api_key: admin_secret_0123456789abcdef01234567
 `
 	if err := os.WriteFile(path, []byte(modified), 0644); err != nil {
 		t.Fatalf("write modified: %v", err)
@@ -626,12 +626,12 @@ func TestAdmin_PatchIfMatchETag(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	registry := proxy.NewRegistry([]provider.Provider{&mockProvider{name: "openai", models: []string{"gpt-4o"}}})
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, registry, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, registry, nil, nil)
 	h := srv.Handler()
 
 	get := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
-		req.Header.Set("Authorization", "Bearer secret123")
+		req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		return w
@@ -639,7 +639,7 @@ func TestAdmin_PatchIfMatchETag(t *testing.T) {
 	patch := func(ifMatch string, burst int) *httptest.ResponseRecorder {
 		body, _ := json.Marshal(map[string]any{"rate_limit": map[string]any{"burst": burst}})
 		req := httptest.NewRequest(http.MethodPatch, "/admin/config", bytes.NewReader(body))
-		req.Header.Set("Authorization", "Bearer secret123")
+		req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 		req.Header.Set("Content-Type", "application/json")
 		if ifMatch != "" {
 			req.Header.Set("If-Match", ifMatch)
@@ -682,9 +682,9 @@ func TestAdmin_RedactsProviderURLSecrets(t *testing.T) {
 	cfg.Auth.KeyPepper = "super-secret-pepper"
 
 	registry := proxy.NewRegistry([]provider.Provider{&mockProvider{name: "openai", models: []string{"gpt-4o"}}})
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, registry, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, registry, nil, nil)
 	req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -707,7 +707,7 @@ func TestAdmin_AuditRecordsAuthAndPatch(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	var logs bytes.Buffer
-	srv := admin.New(slog.New(slog.NewTextHandler(&logs, nil)), "secret123", "", cfg, nil, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(&logs, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, nil, nil, nil)
 	h := srv.Handler()
 
 	// Failed auth.
@@ -719,7 +719,7 @@ func TestAdmin_AuditRecordsAuthAndPatch(t *testing.T) {
 	// Authenticated patch.
 	body, _ := json.Marshal(map[string]any{"rate_limit": map[string]any{"burst": 42}})
 	req = httptest.NewRequest(http.MethodPatch, "/admin/config", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	req.Header.Set("X-Request-ID", "req-audit-2")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -741,7 +741,7 @@ func TestAdmin_AuditRecordsAuthAndPatch(t *testing.T) {
 			t.Fatalf("audit log missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "wrong-key") || strings.Contains(out, "secret123") {
+	if strings.Contains(out, "wrong-key") || strings.Contains(out, "admin_secret_0123456789abcdef01234567") {
 		t.Fatalf("audit log leaked a credential:\n%s", out)
 	}
 }
@@ -779,7 +779,7 @@ func TestAdmin_FailedAuthIsRateLimited(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, nil, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, nil, nil, nil)
 	h := srv.Handler()
 
 	do := func(remoteAddr, key string) *httptest.ResponseRecorder {
@@ -798,14 +798,14 @@ func TestAdmin_FailedAuthIsRateLimited(t *testing.T) {
 			t.Fatalf("attempt %d got %d, want 401", i, last.Code)
 		}
 	}
-	blocked := do("203.0.113.50:1235", "secret123")
+	blocked := do("203.0.113.50:1235", "admin_secret_0123456789abcdef01234567")
 	if blocked.Code != http.StatusTooManyRequests {
 		t.Fatalf("blocked admin IP with valid key got %d, want 429", blocked.Code)
 	}
 	if blocked.Header().Get("Retry-After") == "" {
 		t.Fatal("429 response is missing Retry-After")
 	}
-	if got := do("198.51.100.60:9999", "secret123"); got.Code != http.StatusOK {
+	if got := do("198.51.100.60:9999", "admin_secret_0123456789abcdef01234567"); got.Code != http.StatusOK {
 		t.Fatalf("different IP got %d, want 200", got.Code)
 	}
 }
@@ -820,11 +820,11 @@ func TestAdmin_PatchDoesNotRewriteConfigFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", path, cfg, nil, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", path, cfg, nil, nil, nil)
 
 	body, _ := json.Marshal(map[string]any{"cache": map[string]any{"ttl": "7m", "max_bytes": 4096}})
 	req := httptest.NewRequest(http.MethodPatch, "/admin/config", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -847,7 +847,7 @@ func TestAdmin_PatchRejectsOutOfRangeLimits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, nil, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, nil, nil, nil)
 	h := srv.Handler()
 
 	cases := []map[string]any{
@@ -860,7 +860,7 @@ func TestAdmin_PatchRejectsOutOfRangeLimits(t *testing.T) {
 	for _, patch := range cases {
 		body, _ := json.Marshal(patch)
 		req := httptest.NewRequest(http.MethodPatch, "/admin/config", bytes.NewReader(body))
-		req.Header.Set("Authorization", "Bearer secret123")
+		req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		if w.Code != http.StatusBadRequest {
@@ -874,15 +874,149 @@ func TestAdmin_PatchBodyLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, nil, nil, nil)
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, nil, nil, nil)
 
 	// One byte over the 1 MiB admin body limit.
 	body := bytes.Repeat([]byte("a"), (1<<20)+1)
 	req := httptest.NewRequest(http.MethodPatch, "/admin/config", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer secret123")
+	req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
 	w := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("oversized admin body got %d, want 400", w.Code)
+	}
+}
+
+// TestAdmin_TrustedProxyKeepsOperatorBucketsSeparate ensures the admin
+// throttle uses the same forwarded-client resolution as the data plane.
+func TestAdmin_TrustedProxyKeepsOperatorBucketsSeparate(t *testing.T) {
+	cfg, err := config.Load(writeTempConfig(t, minimalValidConfig()))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, nil, nil, nil)
+	srv.SetTrustedProxies([]string{"10.0.0.10/32"})
+	h := srv.Handler()
+
+	do := func(xff, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+		req.RemoteAddr = "10.0.0.10:4000"
+		req.Header.Set("X-Forwarded-For", xff)
+		req.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	for i := 0; i < 20; i++ {
+		if got := do("203.0.113.20", "bad"); got.Code != http.StatusUnauthorized {
+			t.Fatalf("operator A attempt %d got %d, want 401", i, got.Code)
+		}
+	}
+	if got := do("203.0.113.20", "admin_secret_0123456789abcdef01234567"); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("blocked operator A got %d, want 429", got.Code)
+	}
+	if got := do("203.0.113.21", "admin_secret_0123456789abcdef01234567"); got.Code != http.StatusOK {
+		t.Fatalf("operator B behind the same proxy got %d, want 200 (proxy-wide lockout)", got.Code)
+	}
+}
+
+func TestAdmin_BearerSchemeIsCaseInsensitive(t *testing.T) {
+	cfg, err := config.Load(writeTempConfig(t, minimalValidConfig()))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, nil, nil, nil)
+	h := srv.Handler()
+
+	for _, header := range []string{"Bearer admin_secret_0123456789abcdef01234567", "bearer admin_secret_0123456789abcdef01234567", "BEARER admin_secret_0123456789abcdef01234567", "Bearer   admin_secret_0123456789abcdef01234567"} {
+		req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+		req.Header.Set("Authorization", header)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Errorf("Authorization %q got %d, want 200", header, w.Code)
+		}
+	}
+
+	// A non-Bearer scheme must not fall back to the secondary header.
+	req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+	req.Header.Set("Authorization", "Basic admin_secret_0123456789abcdef01234567")
+	req.Header.Set("X-Admin-API-Key", "admin_secret_0123456789abcdef01234567")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Errorf("Basic scheme with X-Admin-API-Key got %d, want 401", w.Code)
+	}
+}
+
+func TestAdmin_ResponsesAreNotCacheable(t *testing.T) {
+	cfg, err := config.Load(writeTempConfig(t, minimalValidConfig()))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, nil, nil, nil)
+	h := srv.Handler()
+
+	check := func(name string, w *httptest.ResponseRecorder) {
+		t.Helper()
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s Cache-Control = %q, want no-store", name, got)
+		}
+		if got := w.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("%s X-Content-Type-Options = %q, want nosniff", name, got)
+		}
+	}
+
+	okReq := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+	okReq.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
+	ok := httptest.NewRecorder()
+	h.ServeHTTP(ok, okReq)
+	check("200", ok)
+
+	denied := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+	deniedRec := httptest.NewRecorder()
+	h.ServeHTTP(deniedRec, denied)
+	check("401", deniedRec)
+
+	reload := httptest.NewRequest(http.MethodPost, "/admin/reload", nil)
+	reload.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
+	reloadRec := httptest.NewRecorder()
+	h.ServeHTTP(reloadRec, reload)
+	check("reload", reloadRec)
+}
+
+func TestAdmin_IfMatchAcceptsList(t *testing.T) {
+	cfg, err := config.Load(writeTempConfig(t, minimalValidConfig()))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, nil, nil, nil)
+	h := srv.Handler()
+
+	getETag := func() string {
+		req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+		req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w.Header().Get("ETag")
+	}
+	patch := func(ifMatch string, burst int) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{"rate_limit": map[string]any{"burst": burst}})
+		req := httptest.NewRequest(http.MethodPatch, "/admin/config", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer admin_secret_0123456789abcdef01234567")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("If-Match", ifMatch)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	etag := getETag()
+	if got := patch(`"stale", `+etag, 75); got.Code != http.StatusOK {
+		t.Fatalf("If-Match list with current tag got %d, want 200 body %s", got.Code, got.Body.String())
+	}
+	if got := patch(`"stale", "older"`, 76); got.Code != http.StatusConflict {
+		t.Fatalf("If-Match list without current tag got %d, want 409", got.Code)
 	}
 }

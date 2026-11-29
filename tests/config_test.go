@@ -65,7 +65,7 @@ providers:
 fallback_chain: [openai]
 admin:
   port: 8081
-  api_key: admin-test-key
+  api_key: admin-test-key-0123456789abcdef0123
   allow_insecure: false
 logging:
   level: info
@@ -146,7 +146,7 @@ logging:`, 1)
 
 func TestConfig_AdminKeyRequiredUnlessInsecure(t *testing.T) {
 	t.Setenv("ADMIN_API_KEY", "")
-	content := strings.Replace(baseConfigYAML(""), "  api_key: admin-test-key\n", "", 1)
+	content := strings.Replace(baseConfigYAML(""), "  api_key: admin-test-key-0123456789abcdef0123\n", "", 1)
 	if _, err := loadConfig(t, content); err == nil {
 		t.Fatal("missing admin.api_key was accepted with allow_insecure=false")
 	}
@@ -218,7 +218,7 @@ admin:
 
 func TestConfig_UnresolvedCriticalSecretsFail(t *testing.T) {
 	admin := strings.Replace(baseConfigYAML(""),
-		"api_key: admin-test-key", "api_key: ${GATEWAY_TEST_UNRESOLVED_ADMIN_9f3}", 1)
+		"api_key: admin-test-key-0123456789abcdef0123", "api_key: ${GATEWAY_TEST_UNRESOLVED_ADMIN_9f3}", 1)
 	if _, err := loadConfig(t, admin); err == nil {
 		t.Fatal("unresolved admin api_key was accepted")
 	}
@@ -682,5 +682,198 @@ func TestConfig_ShippedProfilesLoadUnchanged(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestConfig_TrustedProxiesValidation(t *testing.T) {
+	base := `
+server:
+  port: 8080
+  read_timeout: 5s
+  write_timeout: 5s
+  trusted_proxies:
+    - 10.0.0.0/8
+    - 192.0.2.7
+providers:
+  openai:
+    api_key: provider-test-key
+    base_url: https://api.openai.com/v1
+    timeout: 5s
+    models: [gpt-4o]
+admin:
+  api_key: admin-test-key-0123456789abcdef0123
+  allow_insecure: true
+`
+	cfg, err := loadConfig(t, base)
+	if err != nil {
+		t.Fatalf("valid trusted_proxies rejected: %v", err)
+	}
+	if len(cfg.Server.TrustedProxies) != 2 {
+		t.Fatalf("trusted_proxies = %v, want both entries", cfg.Server.TrustedProxies)
+	}
+
+	invalid := strings.Replace(base, "    - 10.0.0.0/8\n    - 192.0.2.7\n", "    - not-a-cidr\n", 1)
+	if _, err := loadConfig(t, invalid); err == nil || !strings.Contains(err.Error(), "trusted_proxies") {
+		t.Fatalf("invalid CIDR error = %v, want server.trusted_proxies failure", err)
+	}
+}
+
+func TestConfig_StaleSnapshotIsOlderThanApplied(t *testing.T) {
+	path := writeTempConfig(t, baseConfigYAML(""))
+	older := time.Now().Add(-2 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(path, older, older); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	first, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load first: %v", err)
+	}
+
+	if err := os.WriteFile(path, []byte(baseConfigYAML("\n# newer\n")), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	newer := older.Add(time.Minute)
+	if err := os.Chtimes(path, newer, newer); err != nil {
+		t.Fatalf("chtimes newer: %v", err)
+	}
+	second, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load second: %v", err)
+	}
+
+	if !first.IsOlderThan(second) {
+		t.Fatal("older snapshot is not reported as stale")
+	}
+	if second.IsOlderThan(first) {
+		t.Fatal("newer snapshot was reported as stale")
+	}
+	if second.IsOlderThan(second) {
+		t.Fatal("a snapshot is stale relative to itself")
+	}
+	if !first.Clone().IsOlderThan(second) {
+		t.Fatal("Clone dropped the source version")
+	}
+	// Fail-open for hand-built configs: they must stay applicable.
+	if (&config.Config{}).IsOlderThan(second) {
+		t.Fatal("zero-version config was treated as stale")
+	}
+}
+
+func TestConfig_ApplyReloadableDefersRestartOnlyFields(t *testing.T) {
+	prev, err := loadConfig(t, baseConfigYAML(""))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	next := prev.Clone()
+	next.Server.Port = 9090
+	next.Server.WriteTimeout = 7 * time.Second
+	next.Admin.PprofEnabled = true
+	next.Auth.Enabled = true
+	next.RateLimit.RequestsPerMinute = 120
+
+	warnings := next.ApplyReloadable(prev)
+	if len(warnings) != 3 {
+		t.Fatalf("warnings = %v, want 3 restart-only fields", warnings)
+	}
+	joined := strings.Join(warnings, "\n")
+	for _, field := range []string{"server.port", "server.write_timeout", "admin.pprof_enabled"} {
+		if !strings.Contains(joined, field) {
+			t.Errorf("warning does not name %s: %s", field, joined)
+		}
+	}
+	if next.Server.Port != prev.Server.Port || next.Server.WriteTimeout != prev.Server.WriteTimeout || next.Admin.PprofEnabled != prev.Admin.PprofEnabled {
+		t.Fatal("restart-only fields were not carried from the running config")
+	}
+	if !next.Auth.Enabled || next.RateLimit.RequestsPerMinute != 120 {
+		t.Fatal("reloadable fields were not preserved")
+	}
+	if err := next.ValidateReload(prev); err != nil {
+		t.Fatalf("deferred candidate still fails ValidateReload: %v", err)
+	}
+}
+
+func TestConfig_WatchTreatsStaleSnapshotAsApplied(t *testing.T) {
+	path := writeTempConfig(t, baseConfigYAML(""))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls, reported atomic.Int32
+	go func() {
+		_ = config.WatchWithErrorHandler(ctx, path, 50*time.Millisecond, func(*config.Config) error {
+			calls.Add(1)
+			return config.ErrStaleConfig
+		}, func(error) {
+			reported.Add(1)
+		})
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+	if err := os.WriteFile(path, []byte(baseConfigYAML("\n# stale test\n")), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	time.Sleep(700 * time.Millisecond)
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("apply calls = %d, want 1: a stale snapshot must not be retried", got)
+	}
+	if got := reported.Load(); got != 0 {
+		t.Fatalf("reported errors = %d, want 0 for a stale snapshot", got)
+	}
+}
+
+func TestConfig_CORSNormalizesOrigins(t *testing.T) {
+	cfg, err := loadConfig(t, baseConfigYAML(`
+cors:
+  allowed_origins:
+    - "HTTPS://App.Example.com/"
+    - "http://localhost:3000/"
+    - "https://app.example.com:443"
+`))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	want := []string{"https://app.example.com", "http://localhost:3000", "https://app.example.com"}
+	if len(cfg.CORS.AllowedOrigins) != len(want) {
+		t.Fatalf("origins = %v, want %v", cfg.CORS.AllowedOrigins, want)
+	}
+	for i := range want {
+		if cfg.CORS.AllowedOrigins[i] != want[i] {
+			t.Fatalf("origins = %v, want %v", cfg.CORS.AllowedOrigins, want)
+		}
+	}
+
+	invalid := baseConfigYAML(`
+cors:
+  allowed_origins: ["https://app.example.com/admin"]
+`)
+	if _, err := loadConfig(t, invalid); err == nil || !strings.Contains(err.Error(), "cors.allowed_origins") {
+		t.Fatalf("origin with a path error = %v, want cors.allowed_origins failure", err)
+	}
+}
+
+func TestConfig_AdminKeyEntropyAndSeparation(t *testing.T) {
+	short := strings.Replace(baseConfigYAML(""), "  api_key: admin-test-key-0123456789abcdef0123\n", "  api_key: short-admin-key\n", 1)
+	if _, err := loadConfig(t, short); err == nil || !strings.Contains(err.Error(), "at least 32 characters") {
+		t.Fatalf("short admin key error = %v, want entropy floor", err)
+	}
+
+	shared := strings.Repeat("s", 32)
+	content := strings.Replace(baseConfigYAML(""), "  api_key: admin-test-key-0123456789abcdef0123\n", "  api_key: "+shared+"\n", 1) + `
+auth:
+  enabled: true
+  keys:
+    - key: ` + shared + `
+      tenant: tenant-a
+      scopes: [chat:write]
+`
+	if _, err := loadConfig(t, content); err == nil || !strings.Contains(err.Error(), "must differ") {
+		t.Fatalf("admin key reused as tenant key error = %v, want separation failure", err)
+	}
+}
+
+func TestConfig_FallbackChainRejectsDuplicates(t *testing.T) {
+	content := strings.Replace(baseConfigYAML(""), "fallback_chain: [openai]", "fallback_chain: [openai, openai]", 1)
+	if _, err := loadConfig(t, content); err == nil || !strings.Contains(err.Error(), "duplicates") {
+		t.Fatalf("duplicate fallback error = %v, want duplicate rejection", err)
 	}
 }

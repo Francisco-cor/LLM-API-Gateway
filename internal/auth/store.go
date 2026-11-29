@@ -5,7 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
@@ -20,9 +20,14 @@ type Key struct {
 }
 
 // Store holds API keys hashed for constant-time comparison and supports
-// hot-reload.
+// hot-reload. Keys and pepper are published together as one immutable
+// snapshot: a rotation can never be observed with a hash table built by the
+// previous pepper, which would transiently reject valid credentials.
 type Store struct {
-	mu     sync.RWMutex
+	snapshot atomic.Pointer[storeSnapshot]
+}
+
+type storeSnapshot struct {
 	keys   map[string]*Key // hash -> Key
 	pepper string
 }
@@ -37,17 +42,18 @@ func New(keys []config.APIKeyConfig) *Store {
 // keeps the historical plain SHA-256 hash. Changing the pepper invalidates
 // existing hashes, which is fine because keys are re-hashed on every reload.
 func NewWithPepper(keys []config.APIKeyConfig, pepper string) *Store {
-	s := &Store{keys: make(map[string]*Key), pepper: pepper}
-	s.Reload(keys)
+	s := &Store{}
+	s.ReloadWithPepper(keys, pepper)
 	return s
 }
 
 // Reload atomically replaces keys (for SIGHUP / admin reload), preserving the
 // current pepper.
 func (s *Store) Reload(keys []config.APIKeyConfig) {
-	s.mu.RLock()
-	pepper := s.pepper
-	s.mu.RUnlock()
+	pepper := ""
+	if snap := s.snapshot.Load(); snap != nil {
+		pepper = snap.pepper
+	}
 	s.ReloadWithPepper(keys, pepper)
 }
 
@@ -67,25 +73,21 @@ func (s *Store) ReloadWithPepper(keys []config.APIKeyConfig, pepper string) {
 			hash:      h,
 		}
 	}
-	s.mu.Lock()
-	s.keys = m
-	s.pepper = pepper
-	s.mu.Unlock()
+	s.snapshot.Store(&storeSnapshot{keys: m, pepper: pepper})
 }
 
 // Authenticate checks if rawKey is valid, not expired, and returns its Key.
 func (s *Store) Authenticate(rawKey string) (*Key, bool) {
-	s.mu.RLock()
-	pepper := s.pepper
-	s.mu.RUnlock()
-	h := hashKey(rawKey, pepper)
-	s.mu.RLock()
-	k, ok := s.keys[h]
-	s.mu.RUnlock()
+	snap := s.snapshot.Load()
+	if snap == nil {
+		return nil, false
+	}
+	h := hashKey(rawKey, snap.pepper)
+	k, ok := snap.keys[h]
 	if !ok {
 		// constant-time miss to avoid timing side-channel on existence
 		// compare against dummy hash
-		dummy := hashKey("dummy", pepper)
+		dummy := hashKey("dummy", snap.pepper)
 		subtle.ConstantTimeCompare([]byte(h), []byte(dummy))
 		return nil, false
 	}

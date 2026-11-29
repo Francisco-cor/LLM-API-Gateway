@@ -20,7 +20,7 @@ providers:
 ` + providers + `
 admin:
   port: 8081
-  api_key: admin-test-key
+  api_key: admin-test-key-0123456789abcdef0123
   allow_insecure: false
 logging:
   level: info
