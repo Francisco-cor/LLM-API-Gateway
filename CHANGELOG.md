@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Postgres control plane (opt-in):** tenants and API keys with admin CRUD
+  (`/admin/tenants`, `/admin/tenants/{slug}/keys`), SHA-256 key hashes,
+  plaintext returned only on create/rotate, a persistent `audit_log`, and a
+  `control_plane_state.revision` counter that every replica polls. A mutation
+  refreshes the local auth snapshot immediately; other replicas converge within
+  `control_plane.reload_interval` (default 5s), so revocation no longer needs a
+  restart. Static YAML keys still merge for bootstrap/break-glass.
 - **Usage ledger (opt-in):** append-only `usage_events` in Postgres 15+ with a
   bounded asynchronous writer, batched idempotent inserts (`event_id` and
   tenant/`Idempotency-Key`), embedded migrations applied at startup under an
@@ -35,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `auth.enabled` may now have zero `auth.keys` when `control_plane.enabled` is
+  true; the database is the key source. Strict mode still requires auth and a
+  control-plane URL valid for Postgres.
 - Provider HTTP transports are per provider, so dial policy and stream idle
   timeouts do not leak between providers. Egress proxies are not used for
   provider calls because they would bypass the dial-time SSRF guard.
@@ -77,6 +87,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Tests:** fuzz seeds for message decoding and SSE parsing, cache-key
   completeness, budget settlement-once, idempotency lease, admin security,
   trusted-proxy throttling and real-server SSE tests.
+
+- **Capability registry and capability-aware fallback (R-15/R-16/R-17):**
+  `internal/capability` defines per-model `chat`, `stream`, `tools`,
+  `parallel_tools`, `vision`, `audio`, `json_object`, `json_schema` and
+  `embeddings`, with provider-kind defaults refined by
+  `providers.<name>.capabilities` (model name, glob or `default`).
+  `Registry.ResolveForChat` rejects an incompatible model with
+  `400 model_capability_mismatch` and an actionable `param` **before** any
+  provider call. Normal fallback, hedge and streaming fallback skip models that
+  would drop a required capability instead of degrading silently; skips are
+  logged and counted in `gateway_capability_mismatches_total`. Weighted routing
+  filters incompatible providers, and `GET /admin/providers` exposes the
+  effective set per model.
+- **Idempotency-Key (R-03):** non-streaming chat and embeddings requests can
+  carry `Idempotency-Key`. A successful response is stored for
+  `idempotency.ttl` (bounded LRU, optional Redis for replicas) and replayed
+  with `Idempotent-Replayed: true`; reusing the key with a different body
+  returns `409 idempotency_key_reuse`, and a duplicate that cannot wait for the
+  in-flight leader returns `409 idempotency_in_progress` with `Retry-After: 1`.
+  Concurrent duplicates are coalesced with a local lock plus a Redis `SET NX`
+  lock; Redis failures degrade to per-process dedupe. Streaming bypasses the
+  store. New metric: `gateway_idempotency_requests_total`.
+- **Official SDK conformance (R-02):** a new CI job builds the real gateway
+  and drives it with pinned `openai==3.51.0` (Python) and `openai@7.57.0`
+  (Node) against a stdlib fake upstream. It covers chat, streaming with usage,
+  tools, embeddings, `/v1/models`, 404 mapping and idempotency replay. Local
+  entry point: `make conformance`.
+- **OpenAPI contract gate in CI:** Redocly lints `api/openapi.yaml` with zero
+  warnings allowed, and `oasdiff breaking --fail-on ERR` compares the spec with
+  the PR base branch (or `HEAD^` on direct pushes). Breaking changes require the
+  explicit `[openapi-breaking-approved]` marker. Local equivalents:
+  `make openapi-lint` and `make openapi-breaking`.
+- **Spec fixes for the stricter lint:** health probes declare `security: []`,
+  tags have descriptions, the SSE schema references `StreamChunk`, and
+  `unsupported_parameter` is documented as a `BadRequest` example instead of an
+  unused response component.
+
 
 ### Changed
 
@@ -133,56 +180,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tenant behind ingress-nginx; untrusted `X-Forwarded-For` is ignored.
 - Compose no longer exposes an unauthenticated Redis or observability UIs on the
   LAN; Redis requires a password; release artifacts are signed/attested.
-- Known remaining work: dial-time DNS pinning/redirect allowlist for provider
-  SSRF, global `X-RateLimit-*` headers on every response, and full PII
-  redaction. These are tracked in `docs/ROADMAP.md` and the implementation plan.
-
-## [Unreleased]
-
-Nothing yet. The next milestone is the Postgres control plane and the usage
-ledger; see `docs/ROADMAP.md`.
-
-
-### Added
-
-- **Capability registry and capability-aware fallback (R-15/R-16/R-17):**
-  `internal/capability` defines per-model `chat`, `stream`, `tools`,
-  `parallel_tools`, `vision`, `audio`, `json_object`, `json_schema` and
-  `embeddings`, with provider-kind defaults refined by
-  `providers.<name>.capabilities` (model name, glob or `default`).
-  `Registry.ResolveForChat` rejects an incompatible model with
-  `400 model_capability_mismatch` and an actionable `param` **before** any
-  provider call. Normal fallback, hedge and streaming fallback skip models that
-  would drop a required capability instead of degrading silently; skips are
-  logged and counted in `gateway_capability_mismatches_total`. Weighted routing
-  filters incompatible providers, and `GET /admin/providers` exposes the
-  effective set per model.
-- **Idempotency-Key (R-03):** non-streaming chat and embeddings requests can
-  carry `Idempotency-Key`. A successful response is stored for
-  `idempotency.ttl` (bounded LRU, optional Redis for replicas) and replayed
-  with `Idempotent-Replayed: true`; reusing the key with a different body
-  returns `409 idempotency_key_reuse`, and a duplicate that cannot wait for the
-  in-flight leader returns `409 idempotency_in_progress` with `Retry-After: 1`.
-  Concurrent duplicates are coalesced with a local lock plus a Redis `SET NX`
-  lock; Redis failures degrade to per-process dedupe. Streaming bypasses the
-  store. New metric: `gateway_idempotency_requests_total`.
-- **Official SDK conformance (R-02):** a new CI job builds the real gateway
-  and drives it with pinned `openai==3.51.0` (Python) and `openai@7.57.0`
-  (Node) against a stdlib fake upstream. It covers chat, streaming with usage,
-  tools, embeddings, `/v1/models`, 404 mapping and idempotency replay. Local
-  entry point: `make conformance`.
-- **OpenAPI contract gate in CI:** Redocly lints `api/openapi.yaml` with zero
-  warnings allowed, and `oasdiff breaking --fail-on ERR` compares the spec with
-  the PR base branch (or `HEAD^` on direct pushes). Breaking changes require the
-  explicit `[openapi-breaking-approved]` marker. Local equivalents:
-  `make openapi-lint` and `make openapi-breaking`.
-- **Spec fixes for the stricter lint:** health probes declare `security: []`,
-  tags have descriptions, the SSE schema references `StreamChunk`, and
-  `unsupported_parameter` is documented as a `BadRequest` example instead of an
-  unused response component.
-
-Nothing else yet. The next milestone is the Postgres control plane and the usage
-ledger; see `docs/ROADMAP.md`.
+- Known remaining work at v1.2.0: full PII redaction and provider/route config
+  CRUD. Dial-time DNS pinning with redirect refusal, global `X-RateLimit-*`
+  headers and the Postgres control plane landed in the next unreleased round.
 
 ## [v1.1.1] - 2026-11-13
 

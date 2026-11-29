@@ -76,7 +76,7 @@ flowchart TB
 | Admin | `8081`, bind `127.0.0.1` by default | `internal/admin/server.go` | `/admin/*`; pprof routes only when `admin.pprof_enabled: true` |
 | pprof | **same admin listener** | `net/http/pprof` handlers mounted in the admin mux | No separate `:6060`; off by default; admin auth applies |
 | Redis | `6379` | `go-redis/v9` behind `internal/redisstore` | Optional; rate limit falls back local, budget fails closed, cache misses |
-| Postgres | — | `pgx/v5` behind `internal/ledger` | Optional; append-only usage ledger only, never read in the request path. Control-plane schema is roadmap phase 2 |
+| Postgres | — | `pgx/v5` behind `internal/controlplane` and `internal/ledger` | Optional; tenant/API-key control plane and append-only usage ledger. Replicas poll a revision counter; Postgres is never read in the request path |
 
 The Dockerfile exposes only `8080` (data plane) and `8081` (admin); nothing listens on `6060`.
 
@@ -164,7 +164,9 @@ flowchart LR
 | `internal/resilience` | Retry with jitter, circuit breaker, hedge | Hedge is non-streaming only |
 | `internal/ratelimit` | 16-shard token bucket, overrides, Redis Lua backend | The token estimate is `chars/4`, not a tokenizer |
 | `internal/budget` | Monthly quota, reservation leases, reconciliation, cached-token pricing | Counters, not an audit ledger; Redis or per-process |
+| `internal/controlplane` | Tenants, API keys, audit trail, revision counter and admin-facing service | Keys are stored as SHA-256 hashes; config/routes remain YAML |
 | `internal/ledger` | Append-only `usage_events`, bounded async writer, idempotent batched inserts, embedded migrations | Postgres only; events can be dropped when the queue is full (counted) |
+| `internal/migrate` | Embedded SQL runner with checksum and advisory lock | Shared by control plane and ledger; one schema for both |
 | `internal/pricing` | Per-million catalog, glob specificity, cache rates, fallback/reject policy | USD only |
 | `internal/cache` | Exact memory/Redis, byte and TTL bounds, semantic index, single-flight | No layered fallback; semantic index is per process |
 | `internal/auth` | Key hashes (SHA-256 or HMAC pepper), scopes, expiry, 401 throttle | Static config; no key CRUD |
@@ -319,6 +321,6 @@ No Helm, no Terraform, no migration job. The Dockerfile exposes only 8080/8081.
 - **`ServeMux` instead of a framework:** Go 1.22 patterns are enough; no Gin/Echo dependency.
 - **In-process state + Redis:** simple and fast, but per-replica semantics for local fallbacks, semantic cache and budget without Redis.
 - **YAML control plane:** excellent for a demo and single-node ops; insufficient for tenant CRUD, audit, multi-replica consistency and billing.
-- **Known gaps:** Postgres control plane (tenant/key CRUD, config versioning, multi-replica propagation), reconciliation and quotas against the ledger, cost/latency/tenant routing, native Bedrock/Vertex, secret manager, PII, SLOs/backpressure, Terraform, UI. The opt-in usage ledger, generic OpenAI-compatible providers, Helm chart and DNS-pinning/redirect-safe SSRF guard are implemented. Full plan and acceptance criteria: `docs/ROADMAP.md`.
+- **Known gaps:** provider/route/config CRUD and versioning, reconciliation and quotas against the ledger, cost/latency/tenant routing, native Bedrock/Vertex, secret manager, PII, SLOs/backpressure, Terraform, UI. Tenant/API-key CRUD with revision-based propagation, the opt-in usage ledger, generic OpenAI-compatible providers, Helm chart and DNS-pinning/redirect-safe SSRF guard are implemented. Full plan and acceptance criteria: `docs/ROADMAP.md`.
 
 Refs: `BENCH.md`, `config.yaml`, `config.dev.yaml`, `config.prod.yaml`, `deploy/`, `examples/`, `docs/adr/`, `docs/adr/ADR-005-fail-closed-auth-and-strict-mode.md`.

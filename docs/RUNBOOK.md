@@ -14,7 +14,7 @@
 | Admin API | `8081`, bind `127.0.0.1` por defecto | `/admin/*`, pprof opt-in | `internal/admin/server.go` |
 | pprof | **no tiene puerto propio** | Rutas `/debug/pprof/*` dentro del admin, solo si `admin.pprof_enabled: true` | `internal/admin/server.go` |
 | Redis | `6379` | rate limit distribuido, cache, budget | `internal/redisstore` |
-| Postgres | — | ledger de uso append-only opt-in; el control plane persistente sigue en el roadmap | `internal/ledger`, `migrations/` |
+| Postgres | — | control plane opt-in (tenants/API keys, auditoría, revisión) y ledger de uso append-only | `internal/controlplane`, `internal/ledger`, `migrations/` |
 
 **Gotcha de Docker Compose:** `docker-compose.yaml` publica `8081`, pero `config.yaml` no define `admin.port`/`admin.bind_address`; el default es `127.0.0.1:8081` **dentro del contenedor**. Desde el host no se alcanza. Para operar el admin en local usa `config.dev.yaml` o define `admin.bind_address: 0.0.0.0` en un perfil propio y protégelo con red/firewall. En Kubernetes, `deploy/k8s/configmap.yaml` fija `0.0.0.0` y el Service `llm-api-gateway-admin` es `ClusterIP`.
 
@@ -101,7 +101,7 @@ curl -sS -X POST http://127.0.0.1:8081/admin/reload \
   -H "Authorization: Bearer $ADMIN_API_KEY"
 ```
 
-**Importante:** `POST /admin/reload`, `SIGHUP` y el watcher **no** pueden cambiar `server.port`, `server.read_timeout`/`write_timeout`, `admin.port`, `admin.bind_address`, `admin.pprof_enabled`, `ledger.*` ni `logging.format`: se rechazan con un error claro (`... requires restart`). `logging.format` es la excepción: registra un warning y mantiene el handler actual. La **admin key sí se rota en caliente** (§4.6). También se recargan `auth.enabled`, la pepper, CORS, `logging.level`, rate limit (incluido token bucket), cache, resiliencia, rutas, health, budget, pricing y proveedores. `PATCH /admin/config` solo expone rate limit, cache, health, resiliencia, routing y logging; auth/CORS/proveedores se cambian editando el archivo y recargando. **El PATCH es solo en memoria**: no reescribe el YAML (evita filtrar secretos resueltos y funciona con ConfigMap read-only); para persistir, edita el archivo y recarga.
+**Importante:** `POST /admin/reload`, `SIGHUP` y el watcher **no** pueden cambiar `server.port`, `server.read_timeout`/`write_timeout`, `admin.port`, `admin.bind_address`, `admin.pprof_enabled`, `ledger.*`, `control_plane.*` ni `logging.format`: se rechazan con un error claro (`... requires restart`). `logging.format` es la excepción: registra un warning y mantiene el handler actual. La **admin key sí se rota en caliente** (§4.6). También se recargan `auth.enabled`, la pepper, CORS, `logging.level`, rate limit (incluido token bucket), cache, resiliencia, rutas, health, budget, pricing y proveedores. `PATCH /admin/config` solo expone rate limit, cache, health, resiliencia, routing y logging; auth/CORS/proveedores se cambian editando el archivo y recargando. **El PATCH es solo en memoria**: no reescribe el YAML (evita filtrar secretos resueltos y funciona con ConfigMap read-only); para persistir, edita el archivo y recarga.
 
 ### 3.1 Modo strict
 
@@ -411,6 +411,35 @@ kubectl -n <ns> logs deploy/llm-api-gateway --since=15m | grep -i ledger
 
 **No hagas:** `truncate usage_events` en producción (es el registro de facturación), ni reintentes inserts a mano sin `event_id`/`ON CONFLICT`: el writer ya es idempotente.
 
+### 4.13 Control plane Postgres: arranque, propagación de claves y tenants suspendidos
+
+**Síntomas:** el proceso no arranca con `control plane setup failed`/`ping control plane postgres`; un key recién creado por el admin devuelve 401; una key revocada sigue funcionando; logs `control plane revision poll failed` o `control plane credentials reloaded`.
+
+**Cómo funciona:** con `control_plane.enabled: true` el gateway carga al arrancar un snapshot de `api_keys` activas de tenants `active`. Cada mutación del admin (`tenant.create/update`, `api_key.create/revoke/rotate`) incrementa `control_plane_state.revision` en la misma transacción y refresca el snapshot local; las demás réplicas comparan la revisión cada `control_plane.reload_interval` (5s por defecto). El data plane **no** consulta Postgres por request.
+
+**Comprobar:**
+
+```bash
+# revisión actual y claves activas (nunca se muestra el hash completo en soporte)
+psql "$CONTROL_PLANE_POSTGRES_URL" -c "select revision, updated_at from control_plane_state;"
+psql "$CONTROL_PLANE_POSTGRES_URL" -c "select t.slug, k.id, k.key_prefix, k.scopes, k.revoked_at
+  from api_keys k join tenants t on t.id=k.tenant_id order by k.created_at desc limit 20;"
+psql "$CONTROL_PLANE_POSTGRES_URL" -c "select actor, action, target_id, created_at from audit_log order by id desc limit 20;"
+
+curl -s localhost:8080/metrics | grep gateway_control_plane_
+```
+
+**Interpretación y mitigación:**
+
+- **No arranca** si Postgres no responde o las migraciones fallan (fail-closed). Es deliberado: sin snapshot no hay claves. Restaura Postgres o desactiva temporalmente `control_plane.enabled` (requiere reinicio) y usa `auth.keys` de YAML como break-glass.
+- **Key nueva da 401 en otra réplica:** compara `gateway_control_plane_revision` de esa réplica con `control_plane_state.revision`. Si difieren, el poll está fallando (logs/red); revisa `control_plane.postgres_url` y el intervalo. La réplica que atendió el alta refresca de inmediato.
+- **Key revocada sigue funcionando:** la revocación se propaga en ≤ `reload_interval` (5s). Si pasados 30s sigue, revisa que la réplica vea la misma base y que el poll no esté bloqueado. Como mitigación inmediata, suspende el tenant (`PATCH /admin/tenants/{slug}` con `status: suspended`), que también lo excluye del snapshot; o reinicia la réplica.
+- **Tenant suspendido/closed:** sus claves salen del snapshot en el siguiente poll, pero las filas y la auditoría se conservan. Reactivar (`status: active`) las vuelve a habilitar.
+- **Rotación:** es atómica (revoca la vieja y crea la nueva). Guarda la nueva key antes de cerrar la respuesta: el plaintext no se puede recuperar. La vieja deja de autenticar en ≤ `reload_interval`.
+- **Postgres cae después del arranque:** el gateway sigue sirviendo con el último snapshot; las altas/revocaciones no se aplican hasta que vuelva y el poll converge. `/readyz` no refleja este estado todavía (gap conocido); alerta por `control plane revision poll failed` y por la diferencia de revisión.
+
+**No hagas:** editar `api_keys.key_hash` a mano (usa la API), borrar `audit_log` (es append-only), ni reutilizar un `slug` para otro tenant.
+
 ## 5. Diagnóstico rápido con métricas
 
 Métricas reales (`internal/metrics/metrics.go`):
@@ -434,6 +463,8 @@ Métricas reales (`internal/metrics/metrics.go`):
 | `gateway_ledger_write_errors_total` | counter | — | fallos de escritura (incluye reintentos) |
 | `gateway_ledger_write_seconds` | histogram | — | latencia de un intento de lote |
 | `gateway_ledger_batch_size` | histogram | — | eventos por lote escrito |
+| `gateway_control_plane_credentials` | gauge | — | claves activas cargadas del control plane |
+| `gateway_control_plane_revision` | gauge | — | última revisión observada por la réplica |
 
 Consultas útiles:
 
@@ -448,6 +479,9 @@ sum by (status) (rate(gateway_requests_total{status="429"}[5m]))
 # p95 total (incluye el proveedor)
 histogram_quantile(0.95,
   sum by (le) (rate(gateway_request_duration_seconds_bucket[5m])))
+
+# control plane: réplicas atrasadas respecto a la revisión actual
+max(gateway_control_plane_revision) - min(gateway_control_plane_revision)
 
 # ledger: eventos descartados por minuto
 sum(rate(gateway_ledger_events_total{result="dropped"}[5m]))

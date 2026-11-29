@@ -263,3 +263,14 @@ ledger:
   write_timeout: 5s
   max_attempts: 3
   retry_delay: 500ms
+
+control_plane:
+  # Postgres-backed tenants and API keys. When enabled, the data plane loads a
+  # credential snapshot at startup and polls `control_plane_state.revision`
+  # every reload_interval, so admin-created/revoked keys propagate without a
+  # restart. Requires auth.enabled: true. The YAML auth.keys list remains for
+  # bootstrap/break-glass keys and is merged with database keys.
+  # Enabling or changing this section requires a restart.
+  enabled: false
+  # postgres_url: ${CONTROL_PLANE_POSTGRES_URL}
+  reload_interval: 5s
