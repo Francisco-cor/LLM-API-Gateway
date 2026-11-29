@@ -684,3 +684,36 @@ func TestConfig_ShippedProfilesLoadUnchanged(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_TrustedProxiesValidation(t *testing.T) {
+	base := `
+server:
+  port: 8080
+  read_timeout: 5s
+  write_timeout: 5s
+  trusted_proxies:
+    - 10.0.0.0/8
+    - 192.0.2.7
+providers:
+  openai:
+    api_key: provider-test-key
+    base_url: https://api.openai.com/v1
+    timeout: 5s
+    models: [gpt-4o]
+admin:
+  api_key: admin-test-key
+  allow_insecure: true
+`
+	cfg, err := loadConfig(t, base)
+	if err != nil {
+		t.Fatalf("valid trusted_proxies rejected: %v", err)
+	}
+	if len(cfg.Server.TrustedProxies) != 2 {
+		t.Fatalf("trusted_proxies = %v, want both entries", cfg.Server.TrustedProxies)
+	}
+
+	invalid := strings.Replace(base, "    - 10.0.0.0/8\n    - 192.0.2.7\n", "    - not-a-cidr\n", 1)
+	if _, err := loadConfig(t, invalid); err == nil || !strings.Contains(err.Error(), "trusted_proxies") {
+		t.Fatalf("invalid CIDR error = %v, want server.trusted_proxies failure", err)
+	}
+}

@@ -197,3 +197,88 @@ func TestAuth_FailedAttemptsAreRateLimitedPerIP(t *testing.T) {
 		t.Fatalf("successful auth after reset got %d, want 204", got.Code)
 	}
 }
+
+// TestAuth_TrustedProxyKeepsClientBucketsSeparate reproduces the ingress
+// topology from the audit: many clients share one socket peer, so the throttle
+// must key on the forwarded client, not the proxy address.
+func TestAuth_TrustedProxyKeepsClientBucketsSeparate(t *testing.T) {
+	store := auth.New([]config.APIKeyConfig{{Key: "valid-key", Tenant: "a", Scopes: []string{"chat:write"}}})
+	trusted := &config.TrustedProxySet{}
+	if err := trusted.Set([]string{"10.0.0.10/32"}); err != nil {
+		t.Fatalf("parse trusted proxies: %v", err)
+	}
+	wrapped := auth.MiddlewareWithOptions(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), auth.Options{FailureLimit: 2, FailureWindow: time.Minute, TrustedProxies: trusted})
+
+	do := func(remoteAddr, xff, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req.RemoteAddr = remoteAddr
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		w := httptest.NewRecorder()
+		wrapped.ServeHTTP(w, req)
+		return w
+	}
+
+	// Client A spends its bucket through the trusted proxy.
+	if got := do("10.0.0.10:5555", "203.0.113.10", ""); got.Code != http.StatusUnauthorized {
+		t.Fatalf("client A first failure got %d, want 401", got.Code)
+	}
+	if got := do("10.0.0.10:5556", "203.0.113.10", "bad"); got.Code != http.StatusUnauthorized {
+		t.Fatalf("client A second failure got %d, want 401", got.Code)
+	}
+	if got := do("10.0.0.10:5557", "203.0.113.10", "valid-key"); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("blocked client A got %d, want 429", got.Code)
+	}
+	// Client B shares the proxy but not the bucket, so it must still work.
+	if got := do("10.0.0.10:5558", "203.0.113.11", "valid-key"); got.Code != http.StatusNoContent {
+		t.Fatalf("client B got %d, want 204 (proxy-wide lockout)", got.Code)
+	}
+	// A pre-existing client-supplied hop must not hide the real client either:
+	// the right-most untrusted hop is the one the proxy appended.
+	if got := do("10.0.0.10:5559", "198.51.100.99, 203.0.113.12", "valid-key"); got.Code != http.StatusNoContent {
+		t.Fatalf("client C through a preserved spoofed prefix got %d, want 204", got.Code)
+	}
+}
+
+// TestAuth_UntrustedPeerForwardedForIgnored guards against bucket evasion by
+// clients that connect directly and set X-Forwarded-For themselves.
+func TestAuth_UntrustedPeerForwardedForIgnored(t *testing.T) {
+	store := auth.New([]config.APIKeyConfig{{Key: "valid-key", Tenant: "a", Scopes: []string{"chat:write"}}})
+	trusted := &config.TrustedProxySet{}
+	if err := trusted.Set([]string{"10.0.0.10/32"}); err != nil {
+		t.Fatalf("parse trusted proxies: %v", err)
+	}
+	wrapped := auth.MiddlewareWithOptions(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), auth.Options{FailureLimit: 2, FailureWindow: time.Minute, TrustedProxies: trusted})
+
+	do := func(xff, key string) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req.RemoteAddr = "198.51.100.7:1234"
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		wrapped.ServeHTTP(w, req)
+		return w.Code
+	}
+
+	if got := do("203.0.113.1", "bad"); got != http.StatusUnauthorized {
+		t.Fatalf("first failure got %d, want 401", got)
+	}
+	if got := do("203.0.113.2", "bad"); got != http.StatusUnauthorized {
+		t.Fatalf("second failure got %d, want 401", got)
+	}
+	// Rotating the spoofed header must not create a fresh bucket for the same
+	// socket peer.
+	if got := do("203.0.113.3", "valid-key"); got != http.StatusTooManyRequests {
+		t.Fatalf("spoofed XFF bypassed the limiter: got %d, want 429", got)
+	}
+}

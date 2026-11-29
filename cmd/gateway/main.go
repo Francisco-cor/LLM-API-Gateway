@@ -193,7 +193,15 @@ func main() {
 	handler = proxy.RateLimitWithEnabled(limiter, overrideStore, rateLimitEnabled, handler)
 	// Auth and CORS wrappers are always installed and read their flags/policy
 	// atomically. Enabling them via SIGHUP/admin now takes effect immediately.
-	handler = auth.MiddlewareWithEnabled(authEnabled, authStore, handler)
+	trustedProxies := &config.TrustedProxySet{}
+	if err := trustedProxies.Set(cfg.Server.TrustedProxies); err != nil {
+		log.Error("invalid server.trusted_proxies", "error", err)
+		os.Exit(1)
+	}
+	handler = auth.MiddlewareWithOptions(authStore, handler, auth.Options{
+		Enabled:        authEnabled,
+		TrustedProxies: trustedProxies,
+	})
 	handler = cors.Wrap(handler)
 	if cfg.Auth.Enabled {
 		log.Info("auth enabled", "keys", len(cfg.Auth.Keys), "pepper", cfg.Auth.KeyPepper != "")
@@ -306,6 +314,9 @@ func main() {
 
 		// CORS policy
 		cors.Set(newCfg.CORS.AllowedOrigins)
+		if err := trustedProxies.Set(newCfg.Server.TrustedProxies); err != nil {
+			return fmt.Errorf("server.trusted_proxies: %w", err)
+		}
 
 		// Logging: level is reloadable, format is not. Rejecting the format
 		// change with a warning keeps the current handler and the reload.
@@ -371,6 +382,7 @@ func main() {
 		if adminSrv != nil {
 			adminSrv.SetAPIKey(adminAPIKey(newCfg))
 			adminSrv.SetRequireAuth(!newCfg.Admin.AllowInsecure)
+			adminSrv.SetTrustedProxies(newCfg.Server.TrustedProxies)
 			adminSrv.SetConfig(newCfg.Clone())
 		}
 

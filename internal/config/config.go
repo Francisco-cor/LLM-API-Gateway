@@ -87,6 +87,11 @@ type ServerConfig struct {
 	Port         int           `yaml:"port"`
 	ReadTimeout  time.Duration `yaml:"read_timeout"`
 	WriteTimeout time.Duration `yaml:"write_timeout"`
+	// TrustedProxies lists CIDRs of reverse proxies whose X-Forwarded-For
+	// header may be believed when keying per-client limits. Empty means the
+	// socket peer is always used, which is safe but collapses all clients
+	// behind a shared proxy into one bucket.
+	TrustedProxies []string `yaml:"trusted_proxies"`
 }
 
 type ProviderConfig struct {
@@ -355,6 +360,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.WriteTimeout <= 0 {
 		return fmt.Errorf("server.write_timeout must be > 0")
+	}
+	if _, err := ParseTrustedProxies(c.Server.TrustedProxies); err != nil {
+		return err
 	}
 	allowedLevels := map[string]bool{"debug": true, "info": true, "warn": true, "error": true}
 	if c.Logging.Level != "" && !allowedLevels[c.Logging.Level] {

@@ -886,3 +886,37 @@ func TestAdmin_PatchBodyLimit(t *testing.T) {
 		t.Fatalf("oversized admin body got %d, want 400", w.Code)
 	}
 }
+
+// TestAdmin_TrustedProxyKeepsOperatorBucketsSeparate ensures the admin
+// throttle uses the same forwarded-client resolution as the data plane.
+func TestAdmin_TrustedProxyKeepsOperatorBucketsSeparate(t *testing.T) {
+	cfg, err := config.Load(writeTempConfig(t, minimalValidConfig()))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, nil, nil, nil)
+	srv.SetTrustedProxies([]string{"10.0.0.10/32"})
+	h := srv.Handler()
+
+	do := func(xff, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+		req.RemoteAddr = "10.0.0.10:4000"
+		req.Header.Set("X-Forwarded-For", xff)
+		req.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	for i := 0; i < 20; i++ {
+		if got := do("203.0.113.20", "bad"); got.Code != http.StatusUnauthorized {
+			t.Fatalf("operator A attempt %d got %d, want 401", i, got.Code)
+		}
+	}
+	if got := do("203.0.113.20", "secret123"); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("blocked operator A got %d, want 429", got.Code)
+	}
+	if got := do("203.0.113.21", "secret123"); got.Code != http.StatusOK {
+		t.Fatalf("operator B behind the same proxy got %d, want 200 (proxy-wide lockout)", got.Code)
+	}
+}

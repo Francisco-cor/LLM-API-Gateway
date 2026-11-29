@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/pprof"
 	"net/url"
@@ -47,6 +46,9 @@ type Server struct {
 	patchMu sync.Mutex
 	// failures rate limits invalid admin credentials per remote IP.
 	failures *adminFailures
+	// trustedProxies resolves the throttle bucket behind a reverse proxy.
+	// nil (or empty) keys the limiter on the socket peer.
+	trustedProxies *config.TrustedProxySet
 
 	// apply is called after cfg has been validated and swapped under lock.
 	// It should apply live state (registry reload, limiter, breaker, etc.)
@@ -75,16 +77,39 @@ func New(log *slog.Logger, apiKey, configPath string, cfg *config.Config, regist
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	return &Server{
-		apiKey:       apiKey,
-		configPath:   configPath,
-		log:          log,
-		cfg:          cfg,
-		registry:     registry,
-		onApply:      onApply,
-		getProviders: getProviders,
-		failures:     newAdminFailures(20, time.Minute),
+	s := &Server{
+		apiKey:         apiKey,
+		configPath:     configPath,
+		log:            log,
+		cfg:            cfg,
+		registry:       registry,
+		onApply:        onApply,
+		getProviders:   getProviders,
+		failures:       newAdminFailures(20, time.Minute),
+		trustedProxies: &config.TrustedProxySet{},
 	}
+	_ = s.trustedProxies.Set(cfg.Server.TrustedProxies)
+	return s
+}
+
+// SetTrustedProxies replaces the proxy CIDRs used to resolve the throttle
+// bucket. It is called on reload so a new proxy list takes effect without a
+// restart. Invalid CIDRs are ignored (config validation rejects them first)
+// and the previous list is kept.
+func (s *Server) SetTrustedProxies(cidrs []string) {
+	if s.trustedProxies == nil {
+		s.trustedProxies = &config.TrustedProxySet{}
+	}
+	_ = s.trustedProxies.Set(cidrs)
+}
+
+// clientIP resolves the per-operator throttle bucket. Forwarding headers are
+// only read when the TCP peer is a configured trusted proxy.
+func (s *Server) clientIP(r *http.Request) string {
+	if s.trustedProxies == nil {
+		return (config.TrustedProxies{}).Resolve(r.RemoteAddr, "")
+	}
+	return s.trustedProxies.Resolve(r.RemoteAddr, r.Header.Get("X-Forwarded-For"))
 }
 
 // SetAPIKey updates the admin credential without restarting the server. A
@@ -169,7 +194,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		ip := adminClientIP(r)
+		ip := s.clientIP(r)
 		if s.failures != nil {
 			if blocked, retry := s.failures.blocked(ip); blocked {
 				s.audit(r, "auth_blocked", "", "too many failed admin authentication attempts")
@@ -796,7 +821,7 @@ func (s *Server) audit(r *http.Request, action, actor, detail string) {
 		"action", action,
 		"actor", actor,
 		"key_prefix", actor,
-		"remote_ip", adminClientIP(r),
+		"remote_ip", s.clientIP(r),
 		"method", r.Method,
 		"path", r.URL.Path,
 		"request_id", r.Header.Get("X-Request-ID"),
@@ -829,14 +854,6 @@ func actorFromRequest(r *http.Request) string {
 		token = strings.TrimSpace(r.Header.Get("X-Admin-API-Key"))
 	}
 	return actorFingerprint(token)
-}
-
-func adminClientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }
 
 // summarizePatch renders the requested changes for the audit trail. Values are
