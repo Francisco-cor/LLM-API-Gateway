@@ -17,6 +17,7 @@ type cacheKeyPayload struct {
 	MaxTokens           *int                     `json:"max_tokens,omitempty"`
 	MaxCompletionTokens *int                     `json:"max_completion_tokens,omitempty"`
 	TopP                *float64                 `json:"top_p,omitempty"`
+	TopK                *int                     `json:"top_k,omitempty"`
 	PresencePenalty     *float64                 `json:"presence_penalty,omitempty"`
 	FrequencyPenalty    *float64                 `json:"frequency_penalty,omitempty"`
 	Logprobs            *bool                    `json:"logprobs,omitempty"`
@@ -45,6 +46,7 @@ func BuildKey(req provider.ChatRequest) string {
 		MaxTokens:           req.MaxTokens,
 		MaxCompletionTokens: req.MaxCompletionTokens,
 		TopP:                req.TopP,
+		TopK:                req.TopK,
 		PresencePenalty:     req.PresencePenalty,
 		FrequencyPenalty:    req.FrequencyPenalty,
 		Logprobs:            req.Logprobs,
