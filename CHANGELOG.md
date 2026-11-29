@@ -5,7 +5,99 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.2.0] - 2026-11-29
+
+### Added
+
+- **Generic OpenAI-compatible providers:** `type: openai-compatible` accepts
+  any endpoint that speaks the OpenAI Chat Completions format. Per-provider
+  `preset`, `base_url`, `auth` (bearer/header/none), `headers`, `query` and
+  `paths` (with `{model}` templates) make Groq, DeepSeek, OpenRouter, Together,
+  Fireworks, Mistral, xAI, Ollama, vLLM, LM Studio, llama.cpp, Azure and custom
+  gateways configuration-only. Keyless local backends use `auth.type: none`.
+  See `docs/PROVIDERS.md`.
+- **Provider presets and examples:** 15 built-in presets, `examples/configs/`
+  for Groq/OpenRouter/Ollama/Azure, and a capability model keyed by provider
+  type/preset instead of the config map name.
+- **Tolerant upstream decoding:** provider responses may contain extra message
+  fields (`annotations`, `reasoning_content`, vendor-specific attributes)
+  without turning a valid 200 into a 502 or aborting an SSE stream.
+- **Build metadata:** `cmd/gateway -version` and the startup log expose the
+  version/commit injected with `-ldflags`; CI verifies `VERSION` against the tag.
+- **Deployment:** production-ready Helm chart (`deploy/helm/llm-api-gateway`),
+  Grafana dashboard, Prometheus recording/alerting rules, kubeconform/helm
+  validation, lowercase GHCR release references, signed checksums and SBOM
+  attestation.
+- **Community:** `CODE_OF_CONDUCT.md`, `GOVERNANCE.md`, `SUPPORT.md`,
+  `.editorconfig`, ADR index, config-only provider guide and contributor docs.
+- **Tests:** fuzz seeds for message decoding and SSE parsing, cache-key
+  completeness, budget settlement-once, idempotency lease, admin security,
+  trusted-proxy throttling and real-server SSE tests.
+
+### Changed
+
+- **Module path** is now `github.com/Francisco-cor/LLM-API-Gateway`, matching the
+  public repository (pre-2.0 breaking import path).
+- **`PATCH /admin/config` is in-memory only.** It no longer rewrites the config
+  file, so it cannot leak env-expanded secrets and works with a read-only
+  ConfigMap mount. Edit the YAML and reload to persist changes.
+- **Redis integration tests fail closed.** When `REDIS_URL` is set or
+  `REQUIRE_REDIS=1`, an unreachable/misconfigured Redis fails the suite instead
+  of skipping 11 tests; the CI coverage floor is now 65 %.
+- **`admin.allow_insecure`** requires a loopback bind and forbids pprof.
+- **Compose** requires a Redis password, keeps datastore/UIs on loopback, accepts
+  any subset of provider keys and mounts the shipped dashboards/rules.
+- **Tracing** honors `OTEL_TRACES_SAMPLER` (default 10 % parent-based) and
+  resource attributes; request-duration buckets extend to 300 s.
+
+### Fixed
+
+- **Cache correctness:** `top_k` is part of exact and semantic cache keys; the
+  single-flight provider call is detached from the leader's request context.
+- **Budget correctness:** the Redis settlement script is idempotent under retried
+  or timed-out commits; empty/unauthenticated tenants share one explicit
+  anonymous bucket instead of bypassing the quota.
+- **Idempotency correctness:** the Redis lease is renewed and rechecked after
+  `SETNX`; stored-entry limits account for base64 encoding; SETNX ambiguity is
+  probed instead of stranding a lock.
+- **Streaming:** first-chunk (60 s) and inter-chunk (120 s) timeouts emit
+  `event: error` without `[DONE]`; mid-stream failures settle the circuit
+  breaker; SSE sets `X-Accel-Buffering: no`; no implicit empty 200 on deadline
+  setup failures.
+- **Fallback:** embeddings choose a compatible fallback model, preserve the
+  primary retryable error (no more 503→404), and never send `encoding_format:
+  base64` to a float-only fallback. Stream billing injects usage when budgets
+  are enabled.
+- **Providers:** Gemini rejects `n>1` instead of silently dropping candidates;
+  Anthropic honors `disable_parallel_tool_use`; streamed tool indexes are
+  ordinals; Gemini maps cached tokens, IDs, finish reasons and safety blocks;
+  oversized SSE events after an `event:` line are rejected; discovery/health
+  bodies are bounded; `Retry-After` parsing handles decimals/dates.
+- **Control plane:** trusted-proxy-aware 401 throttles, atomic auth snapshot on
+  pepper rotation, stale-reload rejection, Redis-URL retry, restart-only reload
+  subset, case-insensitive admin Bearer and RFC 9110 `If-Match` lists, live CORS
+  allowlist for idempotency/cache headers.
+- **Readiness** is 503 when no provider is configured; coalesced single-flight
+  responses report `X-Cache: COALESCED`.
+
+### Security
+
+- Admin secrets are never persisted by PATCH; custom provider `headers`/`query`
+  credentials are redacted in `/admin/config`; admin responses set
+  `Cache-Control: no-store` and `nosniff`.
+- Trusted proxy CIDRs prevent one unauthenticated client from locking out every
+  tenant behind ingress-nginx; untrusted `X-Forwarded-For` is ignored.
+- Compose no longer exposes an unauthenticated Redis or observability UIs on the
+  LAN; Redis requires a password; release artifacts are signed/attested.
+- Known remaining work: dial-time DNS pinning/redirect allowlist for provider
+  SSRF, global `X-RateLimit-*` headers on every response, and full PII
+  redaction. These are tracked in `docs/ROADMAP.md` and the implementation plan.
+
 ## [Unreleased]
+
+Nothing yet. The next milestone is the Postgres control plane and the usage
+ledger; see `docs/ROADMAP.md`.
+
 
 ### Added
 
