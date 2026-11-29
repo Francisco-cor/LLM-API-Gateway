@@ -307,7 +307,7 @@ func TestAnthropicStreamStopReasonMapping(t *testing.T) {
 func TestGeminiStreamFixtures(t *testing.T) {
 	fixture := "" +
 		"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n" +
-		"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"lookup\"}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"thoughtsTokenCount\":4,\"totalTokenCount\":9}}\n\n"
+		"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"lookup\"}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"cachedContentTokenCount\":2,\"candidatesTokenCount\":2,\"thoughtsTokenCount\":4,\"totalTokenCount\":9}}\n\n"
 
 	srv, requests := captureProviderRequest(t, func(w http.ResponseWriter, _ *http.Request) {
 		writeSSE(w, fixture)
@@ -341,6 +341,12 @@ func TestGeminiStreamFixtures(t *testing.T) {
 	}
 	if usage.CompletionTokensDetails == nil || usage.CompletionTokensDetails.ReasoningTokens != 4 {
 		t.Errorf("reasoning tokens = %+v", usage.CompletionTokensDetails)
+	}
+	if usage.PromptTokensDetails == nil || usage.PromptTokensDetails.CachedTokens != 2 {
+		t.Errorf("cached tokens = %+v, want 2", usage.PromptTokensDetails)
+	}
+	if got[0].ID == "" || got[0].ID != got[2].ID {
+		t.Errorf("stream ids = %q/%q, want one non-empty id per request", got[0].ID, got[2].ID)
 	}
 	if got[2].Choices == nil {
 		t.Error("usage chunk choices must be an empty slice, not null")
@@ -376,9 +382,14 @@ func TestGeminiStreamSafetyErrorsAndTruncation(t *testing.T) {
 			wantErr: "backend down",
 		},
 		{
-			name:    "prompt feedback block",
-			body:    "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
-			wantErr: "SAFETY",
+			name:       "prompt feedback block",
+			body:       "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
+			wantFinish: "content_filter",
+		},
+		{
+			name:       "malformed function call",
+			body:       "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n",
+			wantFinish: "content_filter",
 		},
 		{
 			name:    "truncated without finishReason",

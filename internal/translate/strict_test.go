@@ -348,17 +348,27 @@ func TestGeminiResponseReasoningUsageAndFinishReasons(t *testing.T) {
 		FinishReason: "STOP",
 	})
 	resp.UsageMetadata = GeminiUsageMetadata{
-		PromptTokenCount:     10,
-		CandidatesTokenCount: 5,
-		ThoughtsTokenCount:   3,
-		TotalTokenCount:      18,
+		PromptTokenCount:        10,
+		CachedContentTokenCount: 8,
+		CandidatesTokenCount:    5,
+		ThoughtsTokenCount:      3,
+		TotalTokenCount:         18,
 	}
 	got := FromGemini(resp, "gemini-test")
+	if got.ID == "" {
+		t.Error("gemini response id must not be empty")
+	}
+	if got.Usage.PromptTokens != 10 {
+		t.Errorf("prompt tokens = %d, want promptTokenCount unchanged at 10", got.Usage.PromptTokens)
+	}
 	if got.Usage.CompletionTokens != 8 || got.Usage.TotalTokens != 18 {
 		t.Errorf("usage = %+v, want completion 8 total 18", got.Usage)
 	}
 	if got.Usage.CompletionTokensDetails == nil || got.Usage.CompletionTokensDetails.ReasoningTokens != 3 {
 		t.Errorf("reasoning tokens = %+v", got.Usage.CompletionTokensDetails)
+	}
+	if got.Usage.PromptTokensDetails == nil || got.Usage.PromptTokensDetails.CachedTokens != 8 {
+		t.Errorf("cached tokens = %+v, want 8", got.Usage.PromptTokensDetails)
 	}
 	if got.Choices[0].FinishReason != "tool_calls" {
 		t.Errorf("finish_reason = %q, want tool_calls", got.Choices[0].FinishReason)
@@ -371,10 +381,33 @@ func TestGeminiResponseReasoningUsageAndFinishReasons(t *testing.T) {
 		t.Errorf("arguments = %q, want {}", calls[0].Function.Arguments)
 	}
 
-	filters := []string{"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL"}
+	filters := []string{"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL", "IMAGE_SAFETY", "LANGUAGE", "OTHER"}
 	for _, reason := range filters {
 		if got := GeminiFinishReason(reason, false); got != "content_filter" {
 			t.Errorf("GeminiFinishReason(%q) = %q, want content_filter", reason, got)
 		}
+	}
+}
+
+func TestGeminiPromptBlockIsAContentFilter(t *testing.T) {
+	resp := GeminiResponse{}
+	resp.PromptFeedback.BlockReason = "SAFETY"
+	got := FromGemini(resp, "gemini-test")
+	if len(got.Choices) != 1 || got.Choices[0].FinishReason != "content_filter" {
+		t.Fatalf("choices = %+v, want one content_filter choice", got.Choices)
+	}
+	if got.Choices[0].Message.Content != "" {
+		t.Errorf("blocked prompt content = %q, want empty", got.Choices[0].Message.Content)
+	}
+	if got.ID == "" {
+		t.Error("blocked response id must not be empty")
+	}
+}
+
+func TestGeminiResponseIDIsUnique(t *testing.T) {
+	first := FromGemini(GeminiResponse{}, "gemini-test")
+	second := FromGemini(GeminiResponse{}, "gemini-test")
+	if first.ID == "" || second.ID == "" || first.ID == second.ID {
+		t.Fatalf("ids = %q and %q, want non-empty and distinct", first.ID, second.ID)
 	}
 }

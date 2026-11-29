@@ -124,20 +124,9 @@ func (g *Gemini) Send(ctx context.Context, req ChatRequest) (ChatResponse, error
 	if err := json.Unmarshal(data, &native); err != nil {
 		return ChatResponse{}, fmt.Errorf("parse response: %w", err)
 	}
-	if len(native.Candidates) == 0 && native.PromptFeedback.BlockReason != "" {
-		return ChatResponse{}, &ProviderError{
-			ProviderName: g.Name(),
-			Message:      "prompt blocked by gemini: " + native.PromptFeedback.BlockReason,
-			Retryable:    false,
-		}
-	}
-	if len(native.Candidates) > 0 && native.Candidates[0].FinishReason == "MALFORMED_FUNCTION_CALL" {
-		return ChatResponse{}, &ProviderError{
-			ProviderName: g.Name(),
-			Message:      "gemini returned a malformed function call",
-			Retryable:    false,
-		}
-	}
+	// Blocked prompts and malformed function calls are reported as a normal
+	// chat.completion with finish_reason=content_filter, matching OpenAI and
+	// Anthropic refusal semantics instead of a misleading 502.
 	result := translate.FromGemini(native, req.Model)
 	result.Model = req.Model
 	return result, nil
@@ -200,6 +189,7 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 		}
 
 		created := time.Now().Unix()
+		messageID := translate.NewResponseID("gemini")
 		includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
 		var lastUsage *Usage
 		toolCallCount := 0
@@ -222,7 +212,7 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 			usage := *lastUsage
 			lastUsage = nil
 			return emit(StreamChunk{
-				ID:      "chatcmpl-gemini",
+				ID:      messageID,
 				Object:  "chat.completion.chunk",
 				Created: created,
 				Model:   req.Model,
@@ -273,24 +263,22 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 			}
 			if len(native.Candidates) == 0 {
 				if native.PromptFeedback.BlockReason != "" {
-					errCh <- &ProviderError{
-						ProviderName: g.Name(),
-						Message:      "prompt blocked by gemini: " + native.PromptFeedback.BlockReason,
-						Retryable:    false,
+					finishReason := "content_filter"
+					if !emit(StreamChunk{
+						ID:      messageID,
+						Object:  "chat.completion.chunk",
+						Created: created,
+						Model:   req.Model,
+						Choices: []StreamChoice{{Index: 0, FinishReason: &finishReason}},
+					}) {
+						return
 					}
-					return
+					sawFinish = true
+					break
 				}
 				continue
 			}
 			candidate := native.Candidates[0]
-			if candidate.FinishReason == "MALFORMED_FUNCTION_CALL" {
-				errCh <- &ProviderError{
-					ProviderName: g.Name(),
-					Message:      "gemini returned a malformed function call",
-					Retryable:    false,
-				}
-				return
-			}
 			if sawFinish {
 				continue
 			}
@@ -327,7 +315,7 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 				continue
 			}
 			chunk := StreamChunk{
-				ID:      "chatcmpl-gemini",
+				ID:      messageID,
 				Object:  "chat.completion.chunk",
 				Created: created,
 				Model:   req.Model,
@@ -370,6 +358,11 @@ func geminiUsage(metadata translate.GeminiUsageMetadata) *Usage {
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
 		TotalTokens:      total,
+	}
+	if metadata.CachedContentTokenCount > 0 {
+		usage.PromptTokensDetails = &PromptTokensDetails{
+			CachedTokens: metadata.CachedContentTokenCount,
+		}
 	}
 	if metadata.ThoughtsTokenCount > 0 {
 		usage.CompletionTokensDetails = &CompletionTokensDetails{

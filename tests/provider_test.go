@@ -364,3 +364,88 @@ func TestGeminiRejectsMultipleCandidates(t *testing.T) {
 		t.Fatalf("n=1 requests = %d, want 2 (one per call)", requests)
 	}
 }
+
+// TestGeminiSafetyBlocksReturnContentFilter ensures policy refusals are a
+// normal 200 completion with finish_reason=content_filter, not a 502 that
+// looks like a gateway outage and triggers client retries.
+func TestGeminiSafetyBlocksReturnContentFilter(t *testing.T) {
+	cases := []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "blocked prompt",
+			body: map[string]any{"promptFeedback": map[string]any{"blockReason": "SAFETY"}},
+		},
+		{
+			name: "malformed function call",
+			body: map[string]any{"candidates": []map[string]any{{
+				"content":      map[string]any{"parts": []any{}},
+				"finishReason": "MALFORMED_FUNCTION_CALL",
+			}}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(tc.body)
+			}))
+			defer srv.Close()
+
+			p := provider.NewGemini("test-key", srv.URL, 5*time.Second, []string{"gemini-test"})
+			resp, err := p.Send(context.Background(), provider.ChatRequest{
+				Model:    "gemini-test",
+				Messages: []provider.ChatMessage{{Role: "user", Content: "hi"}},
+			})
+			if err != nil {
+				t.Fatalf("Send failed with %v, want a content_filter completion", err)
+			}
+			if len(resp.Choices) != 1 || resp.Choices[0].FinishReason != "content_filter" {
+				t.Fatalf("choices = %+v, want one content_filter choice", resp.Choices)
+			}
+			if resp.ID == "" {
+				t.Error("response id must not be empty")
+			}
+		})
+	}
+}
+
+// TestGeminiMapsCachedPromptTokens keeps usage parity with OpenAI/Anthropic so
+// cached input is billed and metered at the cache rate.
+func TestGeminiMapsCachedPromptTokens(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []map[string]any{{
+				"content":      map[string]any{"parts": []map[string]string{{"text": "ok"}}},
+				"finishReason": "STOP",
+			}},
+			"usageMetadata": map[string]int{
+				"promptTokenCount":        100,
+				"cachedContentTokenCount": 80,
+				"candidatesTokenCount":    5,
+				"totalTokenCount":         105,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	p := provider.NewGemini("test-key", srv.URL, 5*time.Second, []string{"gemini-test"})
+	resp, err := p.Send(context.Background(), provider.ChatRequest{
+		Model:    "gemini-test",
+		Messages: []provider.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+	if resp.ID == "" {
+		t.Error("response id must not be empty")
+	}
+	if resp.Usage.PromptTokens != 100 || resp.Usage.TotalTokens != 105 {
+		t.Errorf("usage = %+v, want prompt 100 total 105 unchanged", resp.Usage)
+	}
+	if resp.Usage.PromptTokensDetails == nil || resp.Usage.PromptTokensDetails.CachedTokens != 80 {
+		t.Fatalf("cached tokens = %+v, want 80", resp.Usage.PromptTokensDetails)
+	}
+}

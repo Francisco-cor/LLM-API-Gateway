@@ -2,8 +2,10 @@ package translate
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -95,6 +97,15 @@ func isHTTPURL(raw string) bool {
 
 func responseCreated() int64 {
 	return time.Now().Unix()
+}
+
+var responseIDCounter atomic.Uint64
+
+// NewResponseID builds a per-response id for adapters whose upstream does not
+// provide one. The atomic counter keeps concurrent responses distinct even if
+// their timestamps collide.
+func NewResponseID(kind string) string {
+	return fmt.Sprintf("chatcmpl-%s-%d-%d", kind, time.Now().UnixNano(), responseIDCounter.Add(1))
 }
 
 func jsonObject(text string) (map[string]any, bool) {
