@@ -93,6 +93,9 @@ func Middleware(m *Manager, next http.Handler) http.Handler {
 		metrics.IdempotencyRequests.WithLabelValues("miss").Inc()
 		cw := &captureWriter{w: w, max: m.Config().EntryMaxBytes}
 		next.ServeHTTP(cw, r)
+		if reservation != nil && cw.overflow && cw.statusCode() >= 200 && cw.statusCode() < 300 {
+			recordOversize()
+		}
 		if reservation != nil && cw.storable() {
 			// The client may disconnect right after reading the response;
 			// storing it must still succeed. Redis operations have their own
@@ -110,6 +113,13 @@ func Middleware(m *Manager, next http.Handler) http.Handler {
 
 func idempotentPath(path string) bool {
 	return path == "/v1/chat/completions" || path == "/v1/embeddings"
+}
+
+// recordOversize counts 2xx responses whose replay entry was not stored because
+// it did not fit the configured envelope. The result label is separate from
+// bypass so operators can alert on replay loss without guessing.
+func recordOversize() {
+	metrics.IdempotencyRequests.WithLabelValues("oversize").Inc()
 }
 
 func validKey(key string) bool {

@@ -240,3 +240,51 @@ func TestMiddlewareRestoresBody(t *testing.T) {
 		t.Fatalf("handler body = %s", got)
 	}
 }
+
+func TestMiddlewareOversizeResponseIsNotReplayed(t *testing.T) {
+	cfg := Defaults()
+	cfg.EntryMaxBytes = 1024
+	m := New(cfg, nil)
+	var calls atomic.Int64
+	payload := bytes.Repeat([]byte("y"), 4096)
+	h := Middleware(m, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+
+	post(t, h, "/v1/chat/completions", "too-big", "tenant-a", `{"model":"a"}`)
+	second := post(t, h, "/v1/chat/completions", "too-big", "tenant-a", `{"model":"a"}`)
+
+	if calls.Load() != 2 {
+		t.Fatalf("handler calls = %d, want 2 (oversize response must not replay)", calls.Load())
+	}
+	if second.Header().Get("Idempotent-Replayed") != "" {
+		t.Fatal("oversize response was replayed")
+	}
+}
+
+// 7 MiB is below EntryMaxBytes (8 MiB) but its base64 JSON envelope is above
+// it. The capture path accepted the body, so the store must replay it.
+func TestMiddlewareReplaysSevenMiBResponse(t *testing.T) {
+	payload := bytes.Repeat([]byte("z"), 7<<20)
+	var calls atomic.Int64
+	h := Middleware(New(Defaults(), nil), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+
+	first := post(t, h, "/v1/chat/completions", "large", "tenant-a", `{"model":"a"}`)
+	second := post(t, h, "/v1/chat/completions", "large", "tenant-a", `{"model":"a"}`)
+	if calls.Load() != 1 {
+		t.Fatalf("handler calls = %d, want 1 (7 MiB response must replay)", calls.Load())
+	}
+	if first.Body.Len() != len(payload) || second.Body.Len() != len(payload) {
+		t.Fatalf("body lengths = %d/%d, want %d", first.Body.Len(), second.Body.Len(), len(payload))
+	}
+	if second.Header().Get("Idempotent-Replayed") != "true" {
+		t.Fatal("missing replay header for 7 MiB response")
+	}
+}

@@ -1,6 +1,7 @@
 package idempotency
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"testing"
@@ -170,4 +171,41 @@ func TestConcurrentDifferentKeysDoNotBlock(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestMaxEncodedEntryBytesAccountsForBase64(t *testing.T) {
+	// 3 raw bytes become 4 base64 bytes; the envelope gets a small reserve.
+	if got := maxEncodedEntryBytes(3); got != 4+entryEncodingOverhead {
+		t.Fatalf("maxEncodedEntryBytes(3) = %d, want %d", got, 4+entryEncodingOverhead)
+	}
+	if got := maxEncodedEntryBytes(0); got != 0 {
+		t.Fatalf("maxEncodedEntryBytes(0) = %d, want 0", got)
+	}
+	// A body at exactly the raw limit must fit after encoding.
+	raw := int64(8 << 20)
+	if maxEncodedEntryBytes(raw) <= 4*((raw+2)/3) {
+		t.Fatal("encoded budget does not cover base64 growth of the raw limit")
+	}
+}
+
+// The default EntryMaxBytes is 8 MiB. A 7 MiB body encodes to ~9.3 MiB, which
+// the old check against the raw limit silently discarded.
+func TestCompleteStoresSevenMiBBody(t *testing.T) {
+	cfg := Defaults()
+	m := New(cfg, nil)
+	body := bytes.Repeat([]byte("x"), 7<<20)
+
+	reservation, outcome, _ := m.Begin(context.Background(), "large", "fp")
+	if outcome != Proceed {
+		t.Fatalf("begin = %v", outcome)
+	}
+	reservation.Complete(context.Background(), Entry{Status: 200, Body: body})
+
+	_, outcome, entry := m.Begin(context.Background(), "large", "fp")
+	if outcome != Replay {
+		t.Fatalf("outcome after 7 MiB complete = %v, want Replay", outcome)
+	}
+	if len(entry.Body) != len(body) {
+		t.Fatalf("replayed body length = %d, want %d", len(entry.Body), len(body))
+	}
 }
