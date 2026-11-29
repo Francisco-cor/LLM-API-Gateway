@@ -47,12 +47,12 @@ Niveles: **prototipo** (funciona en local, sin garantías), **beta** (usable con
 | Control plane | **beta** | YAML para proveedores/routing + Postgres opt-in para tenants/API keys con CRUD admin, hashes SHA-256, `audit_log` persistente y revisión que las réplicas sondean; validación, rollback, ETag/If-Match y rotación de admin key en caliente | CRUD/versionado de proveedores/rutas/config, UI de operador y coherencia de configuración (no solo claves) entre réplicas |
 | Ledger de uso | **beta** | `usage_events` append-only en Postgres 15+, writer asíncrono acotado, inserts por lote idempotentes (`event_id` y tenant+`Idempotency-Key`), migraciones al arrancar, métricas de cola/errores | Reconciliación contra budget, cuotas por tenant/modelo, exportación, FK al control plane, spool durable ante caída de Postgres |
 | Multi-tenancy | **beta** | API keys con scopes obligatorios/allowlist, expiración, pepper y throttle 401; tenants/keys en Postgres con CRUD admin, auditoría, revocación ≤ `reload_interval` y rotación atómica; `X-Tenant-ID` derivado de la key | Rotación con solape, cuotas por tenant/modelo, aislamiento verificable, límites de modelo por tenant |
-| Uso y coste | **prototipo** | budget mensual UTC con reservas-lease y reconciliación; catálogo por millón; cached tokens a tarifa de caché; `gateway_cost_usd_total`; ledger append-only opt-in en Postgres | Reconciliación automática contra ledger, cuotas por tenant/modelo, facturación, exportación, precio efectivo por fecha |
+| Uso y coste | **beta** | budget mensual UTC con reservas-lease; ledger append-only opt-in con reconciliación periódica ledger↔budget (ratio/USD/tokens), métrica y alerta `LedgerBudgetDrift`; catálogo por millón; cached tokens a tarifa de caché; `gateway_cost_usd_total` | Cuotas por tenant/modelo contra ledger, facturación, exportación, precio efectivo por fecha |
 | Caché | **beta** | exacta en memoria/Redis, `max_bytes`/`max_ttl`, single-flight, namespace por identidad y forma, semántica opt-in con un solo embedding, stats Redis reales | Índice semántico compartido entre réplicas, invalidación, TTL por tenant, métricas de ahorro |
 | Observabilidad | **beta** | Prometheus (10 métricas, incl. TTFT/duración de stream), OTLP/gRPC, `slog` con `request_id`; `/metrics` | SLOs, dashboards, alertas como código, latencia de upstream separada, métricas de budget/cola/Redis, auth de `/metrics` |
 | Seguridad | **beta** | auth Bearer con scopes fail-closed, admin fail-closed/ETag/audit/rotación, pprof opt-in, bind loopback, pepper, throttle 401, strict mode, validación de `base_url` y SSRF con validación DNS en dial, IP pinneada, redirects denegados y metadata siempre bloqueada | Secret manager, PII, mTLS, identidad de operador, `/metrics` auth |
 | Despliegue | **beta** | Dockerfile multi-stage, Helm chart de producción, manifiestos K8s, SBOM+cosign, perfil prod de Compose, migraciones embebidas del ledger | Terraform, e2e en kind, rollback probado |
-| Calidad | **beta** | tests unitarios/contrato, `-race` en CI, gate de cobertura 65 % (67.1 %), govulncheck, golangci-lint v2, integración Redis y Postgres reales, e2e con upstream falso y conformance con SDKs oficiales Python/Node | Pruebas de carga versionadas, caos de Redis/proveedor |
+| Calidad | **beta** | tests unitarios/contrato, `-race` en CI, gate de cobertura 65 % (66.8 %), govulncheck, golangci-lint v2, integración Redis y Postgres reales, e2e con upstream falso y conformance con SDKs oficiales Python/Node | Pruebas de carga versionadas, caos de Redis/proveedor |
 | Rendimiento | **prototipo** | microbenchmarks medidos (2026-11-13, hardware/comando publicados); sin load test e2e | Arnés de carga con upstream falso, presupuesto de latencia y resultados publicados |
 | Documentación | **beta** | README, arquitectura, ADRs 001–005, runbook, seguridad, OpenAPI 1.1.1, roadmap | Guías de migración, troubleshooting probado, doc de API generada desde el contrato |
 
@@ -238,19 +238,20 @@ Prioridad: **P0** bloquea adopción; **P1** necesaria para operar; **P2** mejora
 
 **Estado del backlog a 2026-11-29.** Solo se marcan como cerrados o parciales los items tocados hasta esta ronda; el resto sigue pendiente.
 
-**Actualización 2026-11-29 (control plane):** R-06 cerrado (CRUD de tenants/keys con auditoría persistente), R-07 parcial (revocación/rotación atómica y propagación ≤5 s; falta solape) y R-08 parcial (claves propagadas por revisión; la configuración sigue en YAML). R-05 sigue parcial: faltan proveedores, rutas, budgets y versionado de configuración.
+**Actualización 2026-11-29 (control plane y reconciliación):** R-06 cerrado (CRUD de tenants/keys con auditoría persistente), R-07 cerrado (rotación con solape configurable), R-08 parcial (claves propagadas por revisión; la configuración sigue en YAML) y R-12 cerrado (reconciliación periódica con métricas y alerta). R-05 sigue parcial: faltan proveedores, rutas, budgets y versionado de configuración.
 
 | ID | Estado | Evidencia / qué falta |
 |---|---|---|
 | R-01 | **Cerrado** | `redocly lint --max-problems 0` (OpenAPI 3.1, zero warnings) y `oasdiff breaking --fail-on ERR` contra la rama base del PR o el tip remoto anterior (`github.event.before`) en push directo, en el job `openapi` de CI. Los cambios incompatibles intencionados requieren el marcador `[openapi-breaking-approved]`. Local: `make openapi-lint` / `make openapi-breaking`. |
 | R-03 | **Cerrado** | `internal/idempotency`: `Idempotency-Key` por tenant+ruta, fingerprint del body, replay de 2xx con `Idempotent-Replayed`, 409 `idempotency_key_reuse`/`in_progress`, single-flight local + lock Redis `SET NX`; store LRU acotado + Redis. Tests unitarios, de middleware y de integración cross-réplica. |
 | R-02 | **Cerrado** | Job `conformance` de CI: gateway real + upstream falso stdlib, `openai==3.51.0` (Python) y `openai@7.57.0` (Node) cubriendo chat, streaming con usage, tools, embeddings, `/v1/models`, 404 e idempotencia. `make conformance` en local. |
-| R-04 | **Cerrado** | Gate de cobertura 65 % con `-coverpkg=<módulo>/...` (actual 67.1 %; `./...` instrumenta también la stdlib en Go 1.26), job de integración con Redis real que falla si no hay Redis (`REQUIRE_REDIS=1`, cero SKIPs) y conformance SDK. |
+| R-04 | **Cerrado** | Gate de cobertura 65 % con `-coverpkg=<módulo>/...` (actual 66.8 %; `./...` instrumenta también la stdlib en Go 1.26), job de integración con Redis real que falla si no hay Redis (`REQUIRE_REDIS=1`, cero SKIPs) y conformance SDK. |
 | R-05 | **Parcial** | Runner de migraciones embebidas con checksum y advisory lock; esquema `usage_events` más `tenants`, `api_keys`, `audit_log` y `control_plane_state`. Faltan proveedores/rutas/budgets y versionado de configuración. |
 | R-06 | **Cerrado** | Admin CRUD de tenants (`GET/POST /admin/tenants`, `GET/PATCH /admin/tenants/{slug}`) y API keys (list/create/revoke/rotate) sobre Postgres, con auditoría persistente y validación de scopes/slug. |
 | R-08 | **Parcial** | Propagación de claves entre réplicas por `control_plane_state.revision` (poll ≤ `control_plane.reload_interval`, 5s por defecto) y refresco inmediato en la réplica que atiende la mutación. La configuración de proveedores/routing sigue siendo YAML. |
-| R-10 | **Parcial** | `internal/ledger` + `migrations/0001_usage_events.sql`: writer asíncrono acotado, lotes idempotentes, métricas y test de integración Postgres. Faltan reconciliación, cuotas y un spool durable si Postgres cae tras el arranque. |
-| R-07 | **Parcial** | Revocación y rotación atómicas en Postgres, propagadas por revisión (≤ 5 s por defecto) y refresco inmediato local; falta el periodo de solape para clientes que aún usan la key vieja. |
+| R-10 | **Parcial** | `internal/ledger` + `migrations/0001_usage_events.sql`: writer asíncrono acotado, lotes idempotentes, métricas y test de integración Postgres. Faltan cuotas y un spool durable si Postgres cae tras el arranque. |
+| R-12 | **Cerrado** | `internal/ledger/reconcile.go` compara el mes UTC en curso contra `budget.UsageSnapshot` cada `ledger.reconcile_interval` (1h por defecto), exporta `gateway_ledger_reconciliation_drift_{usd,tokens,ratio}` y la alerta `LedgerBudgetDrift`; no repara contadores. |
+| R-07 | **Cerrado** | Revocación y rotación atómicas en Postgres, propagadas por revisión (≤ 5 s por defecto) y refresco inmediato local. `?overlap=` conserva la key vieja hasta 24 h para desplegar la nueva; `previous_key_retires_at` expone el corte. |
 | R-09 | **Parcial** | `audit_log` persistente para mutaciones de tenants/keys (actor fingerprint, acción, before/after redactado) y `admin_audit` en slog para el resto; `PATCH /admin/config` aún no escribe en la tabla y no hay identidad de operador real. |
 | R-13 | **Parcial** | Catálogo versionado y tarifas por millón con cache read/write; falta precio efectivo por fecha. |
 | R-15 | **Cerrado** | `internal/capability` define `Set`/`Overrides`/`Table` con defaults por proveedor y overrides por modelo/glob; `providers.<name>.capabilities` en YAML; `GET /admin/providers` expone el set efectivo. |
@@ -264,11 +265,11 @@ Prioridad: **P0** bloquea adopción; **P1** necesaria para operar; **P2** mejora
 | R-28 | **Parcial** | Dashboard Grafana y reglas Prometheus versionados; SLOs medidos y alertmanager siguen pendientes. |
 | R-29 | **Parcial** | Helm chart de producción (`deploy/helm/llm-api-gateway`); faltan Terraform y e2e en kind. |
 
-Todo lo demás (R-11, R-12, R-14, R-21, R-22, R-24, R-25, R-27, R-30) sigue **pendiente**.
+Todo lo demás (R-11, R-14, R-21, R-22, R-24, R-25, R-27, R-30) sigue **pendiente**.
 
 **Fuera de alcance hasta que lo pidan clientes:** operador de Kubernetes, plugins WASM, facturación con Stripe, multi-región activo-activo, fine-tuning, batches, realtime API.
 
-**Dependencias críticas:** R-05 sigue bloqueando el CRUD de proveedores/rutas y las cuotas (R-11). R-06/R-07/R-08 están cubiertos para tenants/keys. R-10 (parcial) bloquea R-12/R-14; R-11 depende de R-05+R-10. R-15 bloquea R-16/R-17. La secuencia original recomendaba R-05 antes que R-18; esta ronda priorizó R-18/R-19 por ser una barrera de adopción open source, aceptando que el control plane siga pendiente.
+**Dependencias críticas:** R-05 sigue bloqueando el CRUD de proveedores/rutas y las cuotas (R-11). R-06/R-07/R-08 están cubiertos para tenants/keys. R-10 (parcial) bloquea R-11/R-14; R-12 ya está cubierto. R-15 bloquea R-16/R-17. La secuencia original recomendaba R-05 antes que R-18; esta ronda priorizó R-18/R-19 por ser una barrera de adopción open source, aceptando que el control plane siga pendiente.
 
 ---
 
@@ -433,8 +434,8 @@ Un release se etiqueta solo si:
 
 ## 8. Qué haría primero (orden de ejecución real)
 
-1. **R-05 completo + R-11/R-12** (3–4 semanas): CRUD/versionado de proveedores y rutas, cuotas y reconciliación contra el ledger. R-06 está cerrado y R-07/R-08 cubiertos para claves; el siguiente bloque es el resto del control plane.
-2. **R-10/R-11/R-14** (2–3 semanas): ledger y cuotas. Es lo que convierte “gateway bonito” en “servicio facturable”.
+1. **R-05 completo + R-11** (3–4 semanas): CRUD/versionado de proveedores y rutas y cuotas contra el ledger. R-06 está cerrado y R-07/R-08 cubiertos para claves; el siguiente bloque es el resto del control plane.
+2. **R-11/R-14** (2–3 semanas): cuotas por tenant/modelo contra el ledger y burn rate. R-10 y R-12 ya están cubiertos; esto es lo que convierte “gateway bonito” en “servicio facturable”.
 3. **R-18/R-19** (2–3 semanas): proveedor genérico y presets. R-15/R-16/R-17 ya están cerrados; aquí el producto se vuelve útil fuera de OpenAI.
 4. **R-23/R-24/R-27/R-28** (2–3 semanas): seguridad y operación. Sin esto no pasa una revisión seria de compra.
 5. **R-29/R-30** (2 semanas): entrega instalable y consola mínima.

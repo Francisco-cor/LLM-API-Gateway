@@ -770,14 +770,26 @@ paths:
         schema:
           type: string
           format: uuid
+      - name: overlap
+        in: query
+        required: false
+        description: |
+          How long the old key keeps authenticating after the rotation, as a Go
+          duration (`30s`, `5m`, `1h`). Default `0` (immediate revocation),
+          maximum `24h`.
+        schema:
+          type: string
+          examples: ["5m"]
     post:
       tags: [Admin]
       operationId: rotateAdminAPIKey
       summary: Rotate an API key
       description: |
-        Atomically revokes `id` and creates a replacement with the same name,
-        scopes and expiry. The old key stops authenticating on the next poll;
-        both changes commit together.
+        Atomically schedules `id` to stop authenticating and creates a
+        replacement with the same name, scopes and expiry. With `overlap`, the
+        old key remains valid until `now + overlap`, giving clients time to
+        deploy the replacement; without it, the old key is revoked immediately.
+        Both changes commit together.
       servers:
         - url: http://localhost:8081
           description: Admin API
@@ -1747,6 +1759,9 @@ components:
         revoked_at:
           type: string
           format: date-time
+          description: |
+            Instant the key stops being accepted. A value in the future means
+            the key is in a rotation overlap window.
         created_at:
           type: string
           format: date-time
@@ -1784,6 +1799,12 @@ components:
             key:
               type: string
               description: Plaintext credential. The only response that contains it.
+            previous_key_retires_at:
+              type: string
+              format: date-time
+              description: |
+                Only on rotate with `overlap`: the instant the previous key
+                stops authenticating.
     AdminError:
       type: object
       required: [error]

@@ -263,6 +263,12 @@ ledger:
   write_timeout: 5s
   max_attempts: 3
   retry_delay: 500ms
+  # Periodic comparison of the ledger against the budget counters for the
+  # current UTC month. 0 keeps the 1h default when the ledger is enabled.
+  reconcile_interval: 1h
+  # Relative USD drift that logs a warning (0.005 = 0.5%).
+  reconcile_threshold: 0.005
+  # disable_reconciliation: true
 
 control_plane:
   # Postgres-backed tenants and API keys. When enabled, the data plane loads a

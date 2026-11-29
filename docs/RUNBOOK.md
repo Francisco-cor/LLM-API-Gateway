@@ -283,6 +283,8 @@ curl -sS http://localhost:8080/metrics | grep -E 'gateway_stream_(ttft|duration)
 4. Marca la vieja como `expires_at` pasada o elimínala y recarga.
 5. Verifica 401 con la vieja y 200 con la nueva.
 
+**Keys del control plane (Postgres):** `POST /admin/tenants/{slug}/keys/{id}/rotate?overlap=15m` crea la nueva key y programa la vieja para dejar de autenticar en `now + overlap` (máximo 24h). La respuesta trae `key` (solo una vez) y `previous_key_retires_at`. Despliega la nueva antes del corte; con `overlap=0` la vieja se revoca de inmediato. La propagación a réplicas es ≤ `control_plane.reload_interval` (5s por defecto). No necesitas `SIGHUP`.
+
 **Pepper (`auth.key_pepper` / `AUTH_KEY_PEPPER`):** se re-hashean las keys al recargar; cambiar la pepper no requiere migración en disco, pero invalida cualquier hash calculado con la anterior. Rota pepper y keys en la misma recarga para no dejar una ventana con hashes mixtos.
 
 **Admin key (`ADMIN_API_KEY`):** se **rota en caliente**. `applyConfig` llama a `adminSrv.SetAPIKey` y `SetRequireAuth`; no hace falta reiniciar ni hacer rolling por la key en sí. Procedimiento:
@@ -440,6 +442,35 @@ curl -s localhost:8080/metrics | grep gateway_control_plane_
 
 **No hagas:** editar `api_keys.key_hash` a mano (usa la API), borrar `audit_log` (es append-only), ni reutilizar un `slug` para otro tenant.
 
+### 4.14 Reconciliación ledger↔budget
+
+**Síntomas:** `gateway_ledger_reconciliation_drift_ratio{tenant}` por encima de `ledger.reconcile_threshold` (0.005 por defecto) durante 2h; logs `usage ledger and budget drifted` con `drift_usd`, `ledger_usd` y `budget_usd`; alerta `LedgerBudgetDrift`.
+
+**Qué compara:** cada `ledger.reconcile_interval` (1h por defecto) se suman los `usage_events` del mes UTC en curso y se comparan con el contador comprometido del budget (`UsageSnapshot`, sin reservas pendientes). No bloquea peticiones ni escribe nada: solo emite métricas y logs. Si el budget está deshabilitado, la reconciliación se omite con un warning al arrancar.
+
+**Comprobar:**
+
+```bash
+curl -s localhost:8080/metrics | grep gateway_ledger_reconciliation
+kubectl -n <ns> logs deploy/llm-api-gateway --since=2h | grep -Ei 'reconciliation|drifted'
+
+psql "$LEDGER_POSTGRES_URL" -c "
+  select tenant, sum(total_tokens), sum(cost_usd)::float8
+  from usage_events
+  where created_at >= date_trunc('month', now() at time zone 'utc')
+  group by tenant order by 3 desc;"
+```
+
+**Causas habituales:**
+
+- `dropped`/`failed` en `gateway_ledger_events_total`: faltan eventos en el ledger. Revisa la cola y Postgres (§4.12).
+- El ledger va por detrás por el `flush_interval` (1s por defecto): la alerta exige 2h, así que un pico puntual no debería dispararla.
+- Diferencias de precio: el budget y el ledger usan el mismo `chatCostUSD` en la misma petición; si cambiaste el catálogo entre el commit y el evento, el drift es temporal.
+- Streams sin bloque de usage: el budget commitea la estimación y el ledger registra el mismo importe; no debería divergir.
+- Cache hits: el ledger los registra con coste 0 y el budget no los cobra; coherente.
+
+**Mitigación:** no borres ni edites `usage_events` para “cuadrar” la métrica. Corrige la causa (cola, Postgres, precios), y si el umbral es demasiado estricto súbelo en config con reinicio. La reconciliación no repara contadores automáticamente; es una señal de auditoría.
+
 ## 5. Diagnóstico rápido con métricas
 
 Métricas reales (`internal/metrics/metrics.go`):
@@ -465,6 +496,10 @@ Métricas reales (`internal/metrics/metrics.go`):
 | `gateway_ledger_batch_size` | histogram | — | eventos por lote escrito |
 | `gateway_control_plane_credentials` | gauge | — | claves activas cargadas del control plane |
 | `gateway_control_plane_revision` | gauge | — | última revisión observada por la réplica |
+| `gateway_ledger_reconciliation_runs_total` | counter | `result` (`ok\|drift\|error`) | ejecuciones de reconciliación |
+| `gateway_ledger_reconciliation_drift_ratio` | gauge | `tenant` | desvío relativo USD ledger↔budget |
+| `gateway_ledger_reconciliation_drift_usd` | gauge | `tenant` | desvío absoluto USD |
+| `gateway_ledger_reconciliation_drift_tokens` | gauge | `tenant` | desvío absoluto de tokens |
 
 Consultas útiles:
 

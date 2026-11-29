@@ -16,13 +16,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refreshes the local auth snapshot immediately; other replicas converge within
   `control_plane.reload_interval` (default 5s), so revocation no longer needs a
   restart. Static YAML keys still merge for bootstrap/break-glass.
+- **API-key rotation overlap:** `POST /admin/tenants/{slug}/keys/{id}/rotate?overlap=5m`
+  keeps the old key valid until `now + overlap` (max 24h) while the replacement
+  is issued; without `overlap` the old key is revoked immediately. The
+  `previous_key_retires_at` field exposes the cutoff.
 - **Usage ledger (opt-in):** append-only `usage_events` in Postgres 15+ with a
   bounded asynchronous writer, batched idempotent inserts (`event_id` and
   tenant/`Idempotency-Key`), embedded migrations applied at startup under an
   advisory lock, and queue/write metrics. It records provider-billed chat,
   stream and embeddings calls plus zero-cost cache hits, never blocks a request,
-  and is never read in the hot path. Configure with `ledger.*`; see
-  `docs/RUNBOOK.md` §4.12.
+  and is never read in the hot path. A periodic reconciliation compares the
+  current UTC month with budget counters and exports drift USD/token/ratio
+  metrics; the chart rules alert on sustained drift. Configure with `ledger.*`;
+  see `docs/RUNBOOK.md` §4.12 and §4.14.
 - **Configurable stream idle timeout:** `providers.*.stream_idle_timeout`
   (default 90s, max 15m) bounds the gap between upstream SSE bytes per provider.
 - **`X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`** are
