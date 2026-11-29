@@ -63,6 +63,23 @@ providers:
       - text-embedding-004
       - embedding-001
       # Wildcard: "gemini-*" matches gemini-2.5-flash, gemini-2.5-pro, etc.
+  # Any OpenAI-compatible endpoint can be added without Go changes. Presets
+  # fill the base URL/auth/paths; explicit fields always win. See
+  # docs/PROVIDERS.md for the full field reference.
+  # groq:
+  #   preset: groq
+  #   api_key: ${GROQ_API_KEY}
+  #   models: [llama-3.3-70b-versatile]
+  # ollama:
+  #   preset: ollama
+  #   models: [qwen2.5-coder:7b]
+  # corp-gateway:
+  #   type: openai-compatible
+  #   base_url: https://llm.corp.example/v1
+  #   api_key: ${CORP_GATEWAY_KEY}
+  #   auth: {type: header, header: X-Api-Key, scheme: ""}
+  #   headers: {X-Org: platform}
+  #   models: [corp-chat-large]
 
 fallback_chain:
   - openai
