@@ -161,7 +161,7 @@ More runnable clients: [`examples/curl`](examples/curl), [`examples/openai-pytho
 | Idempotency | Yes | `Idempotency-Key` on non-streaming chat/embeddings; successful responses replayed, `409` on key reuse or in-flight duplicate; bounded local store, shared through Redis when configured |
 | Conformance | Yes | Official `openai` Python and Node SDKs against the real gateway + fake upstream: chat, streaming usage, tools, embeddings, models, 404 mapping, idempotency (`make conformance`) |
 | HTTP hardening | Yes | **8 MiB** request cap (vision/audio), 8 MiB upstream cap, trailing-JSON rejection, CORS allowlist, `nosniff`/`DENY`/`no-referrer`; config and admin stay strict on unknown fields |
-| Deployment | Manifests | Dockerfile (non-root, read-only root FS in K8s), Deployment/HPA/PDB/ServiceMonitor/NetworkPolicy/ServiceAccount/topology spread; multi-arch image, SBOM and cosign signing on tag. **No Helm/Terraform** |
+| Deployment | Helm + manifests | Dockerfile (non-root, read-only root FS), production Helm chart (`deploy/helm/llm-api-gateway`) with probes/HPA/PDB/ServiceMonitor/NetworkPolicy/ServiceAccount, raw K8s manifests as an example, Grafana dashboard and Prometheus alerts; multi-arch image, SBOM and cosign signing on tag. **No Terraform** |
 | Persistence / tenancy / billing | **No** | Static YAML, no CRUD, no usage ledger, no reconciliation. See roadmap |
 
 Not implemented: `/v1/responses`, audio transcription, files/batches, Realtime, fine-tuning, prompt guardrails, PII redaction, generic OpenAI-compatible provider, Azure/Bedrock/Vertex, UI, usage ledger, Postgres control plane.
@@ -195,6 +195,19 @@ flowchart LR
 - The registry resolves exact → weighted exact → weighted pattern → pattern; wildcard patterns are glob-to-regex.
 - The data plane holds state in memory plus Redis; there is no database.
 - Full C4, component map, sequence diagram and corrected operational caveats: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Decisions: [`docs/adr`](docs/adr).
+
+### Helm
+
+```bash
+helm install llm-gateway ./deploy/helm/llm-api-gateway \
+  --namespace llm-gateway --create-namespace \
+  --set existingSecret=llm-gateway-secrets
+```
+
+The chart mounts the config as a ConfigMap, keeps the admin Service internal by
+default and makes ServiceMonitor/NetworkPolicy/HPA opt-in. See
+[`deploy/helm/llm-api-gateway/values.yaml`](deploy/helm/llm-api-gateway/values.yaml)
+for every value and [`docs/RUNBOOK.md`](docs/RUNBOOK.md) for upgrade/rollback.
 
 ---
 
@@ -353,7 +366,7 @@ CI runs tests with `-race`, measures coverage with `-coverpkg=./...`, enforces a
 | Cache | Exact + opt-in semantic, single-flight | Exact + semantic + Redis | Yes |
 | Resilience | Retry, circuit, hedge (non-stream), fallback | Retry/fallback/routing | Retry/fallback/routing |
 | Observability | Prometheus + OTLP + structured logs | Prometheus/OTEL + integrations | Hosted analytics |
-| Ops packaging | Docker + raw K8s manifests (NetworkPolicy included) | Helm/compose | SaaS or Helm |
+| Ops packaging | Docker + Helm chart + Compose (dashboards/alerts included) | Helm/compose | SaaS or Helm |
 | Best fit | Go teams that want a small, inspectable data plane and are willing to build the control plane | Teams that want batteries-included tenancy today | Teams that want a vendor-managed platform |
 
 Choose this if you value a small Go codebase you can read end to end, want to own the routing/resilience logic, and are prepared to invest in persistence (roadmap phases 2–3). Do not choose it if you need tenant CRUD, invoicing, SSO, 20+ providers or compliance features this week.
