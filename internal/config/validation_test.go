@@ -1,0 +1,229 @@
+package config
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func unsetEnv(t *testing.T, key string) {
+	t.Helper()
+	prev, had := os.LookupEnv(key)
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatalf("unset %s: %v", key, err)
+	}
+	t.Cleanup(func() {
+		if had {
+			_ = os.Setenv(key, prev)
+		}
+	})
+}
+
+func TestProviderValidationUnknownTypeAndPreset(t *testing.T) {
+	cases := []struct {
+		name      string
+		providers string
+		want      []string
+	}{
+		{
+			name:      "unknown type",
+			providers: "  foo:\n    type: openai-compat\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n",
+			want:      []string{"openai-compat", "openai-compatible", "anthropic", "gemini"},
+		},
+		{
+			name:      "unknown preset",
+			providers: "  foo:\n    preset: groqq\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n",
+			want:      []string{"groqq", "ollama", "openai", "azure"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadConfigYAML(t, tc.providers)
+			if err == nil {
+				t.Fatal("invalid provider type/preset was accepted")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not list %q", err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestProviderAuthTypeValidation(t *testing.T) {
+	providers := "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n    auth:\n      type: apikey\n"
+	_, err := loadConfigYAML(t, providers)
+	if err == nil {
+		t.Fatal("unknown auth.type was accepted")
+	}
+	for _, want := range []string{"bearer", "header", "none"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not list auth type %q", err, want)
+		}
+	}
+}
+
+func TestProviderHeaderValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		auth string
+		want string
+	}{
+		{"space in auth header", "    auth:\n      type: header\n      header: \"Bad Header\"\n", "auth.header"},
+		{"colon in auth header", "    auth:\n      type: header\n      header: \"X:Key\"\n", "auth.header"},
+		{"space in custom header", "    headers:\n      \"Bad Header\": value\n", "headers"},
+		{"crlf in header value", "    headers:\n      X-Test: \"a\\r\\nInjected: x\"\n", "CR/LF"},
+		{"crlf in query value", "    query:\n      api-version: \"a\\r\\nInjected: x\"\n", "CR/LF"},
+		{"crlf in auth scheme", "    auth:\n      type: bearer\n      scheme: \"Bearer\\r\\nX-Injected: x\"\n", "CR/LF"},
+		{"auth header collision", "    auth:\n      type: bearer\n    headers:\n      Authorization: custom\n", "collides"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			providers := "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n" + tc.auth
+			_, err := loadConfigYAML(t, providers)
+			if err == nil {
+				t.Fatalf("invalid header/query was accepted: %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestProviderPathValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+	}{
+		{"missing leading slash", "chat/completions"},
+		{"parent traversal", "/v1/../admin"},
+		{"absolute URL", "https://evil.example/v1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			providers := "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n    paths:\n      chat: " + tc.path + "\n"
+			_, err := loadConfigYAML(t, providers)
+			if err == nil {
+				t.Fatalf("invalid path %q was accepted", tc.path)
+			}
+			if !strings.Contains(err.Error(), "paths.chat") {
+				t.Fatalf("error = %v, want a paths.chat error", err)
+			}
+		})
+	}
+
+	t.Run("model template allowed", func(t *testing.T) {
+		cfg, err := loadConfigYAML(t, "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n    paths:\n      chat: /deployments/{model}/chat/completions\n")
+		if err != nil {
+			t.Fatalf("literal {model} path rejected: %v", err)
+		}
+		if got := cfg.Providers["foo"].Paths.Chat; got != "/deployments/{model}/chat/completions" {
+			t.Fatalf("paths.chat = %q, the template must be preserved verbatim", got)
+		}
+	})
+}
+
+func TestProviderUnresolvedBaseURL(t *testing.T) {
+	const envVar = "GATEWAY_TEST_UNRESOLVED_BASE_URL_9f3"
+	unsetEnv(t, envVar)
+
+	providers := "  foo:\n    api_key: test-key\n    base_url: ${" + envVar + "}\n    models: [m]\n"
+	_, err := loadConfigYAML(t, providers)
+	if err == nil || !strings.Contains(err.Error(), "base_url") {
+		t.Fatalf("unresolved base_url error = %v, want a base_url error", err)
+	}
+
+	// ValidateStrict must reject it too when a config is mutated after Load.
+	cfg, err := loadConfigYAML(t, "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n")
+	if err != nil {
+		t.Fatalf("load valid: %v", err)
+	}
+	p := cfg.Providers["foo"]
+	p.BaseURL = "${" + envVar + "}"
+	cfg.Providers["foo"] = p
+	if err := cfg.ValidateStrict(); err == nil || !strings.Contains(err.Error(), "base_url") {
+		t.Fatalf("strict unresolved base_url error = %v, want a base_url error", err)
+	}
+}
+
+func TestProviderDiscoverValidation(t *testing.T) {
+	_, err := loadConfigYAML(t, "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n    discover: false\n")
+	if err == nil || !strings.Contains(err.Error(), "discover") {
+		t.Fatalf("discover=false with no models error = %v, want a discover error", err)
+	}
+
+	if _, err := loadConfigYAML(t, "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n    discover: false\n"); err != nil {
+		t.Fatalf("discover=false with models was rejected: %v", err)
+	}
+
+	cfg, err := loadConfigYAML(t, "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n")
+	if err != nil {
+		t.Fatalf("load discovery default: %v", err)
+	}
+	p := cfg.Providers["foo"]
+	if p.Discover == nil || !*p.Discover {
+		t.Fatalf("discover = %v, want true when models are empty and a models path is set", p.Discover)
+	}
+}
+
+func TestProviderAzureRequiredWiring(t *testing.T) {
+	const base = "  azure-prod:\n    preset: azure\n    api_key: test-key\n    models: [gpt-4o]\n"
+	cases := []struct {
+		name  string
+		extra string
+		want  string
+	}{
+		{"missing api-version", "    base_url: https://corp.openai.azure.com\n", "api-version"},
+		{"empty api-version", "    base_url: https://corp.openai.azure.com\n    query:\n      api-version: \"\"\n", "api-version"},
+		{"missing base_url", "    query:\n      api-version: \"2024-10-21\"\n", "base_url"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadConfigYAML(t, base+tc.extra)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("azure error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+
+	// A disabled Azure provider still needs its tenant endpoint: otherwise a
+	// later key rotation would resurrect an unusable provider.
+	disabled := "  azure-prod:\n    preset: azure\n    models: [gpt-4o]\n    query:\n      api-version: \"2024-10-21\"\n"
+	if _, err := loadConfigYAML(t, disabled); err == nil || !strings.Contains(err.Error(), "base_url") {
+		t.Fatalf("keyless azure without base_url error = %v, want a base_url error", err)
+	}
+
+	if _, err := loadConfigYAML(t, base+"    base_url: https://corp.openai.azure.com\n    query:\n      api-version: \"2024-10-21\"\n"); err != nil {
+		t.Fatalf("fully configured azure preset rejected: %v", err)
+	}
+
+	// The preset wiring error must surface even when no models are listed, so
+	// the operator fixes api-version instead of guessing at discovery.
+	if _, err := loadConfigYAML(t, "  azure-prod:\n    preset: azure\n    api_key: test-key\n    base_url: https://corp.openai.azure.com\n"); err == nil || !strings.Contains(err.Error(), "api-version") {
+		t.Fatalf("azure without models or api-version error = %v, want an api-version error", err)
+	}
+}
+
+func TestProviderAuthNoneAllowsEmptyKey(t *testing.T) {
+	cfg, err := loadConfigYAML(t, `
+  local:
+    type: openai-compatible
+    base_url: http://127.0.0.1:8000/v1
+    allow_private: true
+    auth:
+      type: none
+    models: [local-model]
+`)
+	if err != nil {
+		t.Fatalf("keyless auth.none provider rejected: %v", err)
+	}
+	p := cfg.Providers["local"]
+	if !p.Enabled() {
+		t.Fatal("auth.type none provider with no key must be enabled")
+	}
+	if p.APIKey != "" {
+		t.Fatalf("api_key = %q, want empty", p.APIKey)
+	}
+}

@@ -603,3 +603,40 @@ func TestConfig_ProductionProfilesLoad(t *testing.T) {
 		t.Fatal("config.dev.yaml must not satisfy strict production validation")
 	}
 }
+
+// TestConfig_ShippedProfilesLoadUnchanged guards backward compatibility: the
+// repository profiles must keep loading with the resolved provider wiring.
+func TestConfig_ShippedProfilesLoadUnchanged(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-test-openai")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-test-anthropic")
+	t.Setenv("GEMINI_API_KEY", "test-gemini")
+	t.Setenv("GATEWAY_API_KEY", "test-gateway-key-at-least-32-characters")
+	t.Setenv("ADMIN_API_KEY", "test-admin-key-at-least-32-characters")
+	t.Setenv("REDIS_URL", "redis://localhost:6379/0")
+
+	for _, profile := range []string{"../config.yaml", "../config.dev.yaml", "../config.prod.yaml"} {
+		profile := profile
+		t.Run(filepath.Base(profile), func(t *testing.T) {
+			if _, err := os.Stat(profile); err != nil {
+				t.Skipf("shipped profile not found: %v", err)
+			}
+			cfg, err := config.Load(profile)
+			if err != nil {
+				t.Fatalf("load %s: %v", profile, err)
+			}
+			for name, wantType := range map[string]string{
+				"openai":    "openai",
+				"anthropic": "anthropic",
+				"gemini":    "gemini",
+			} {
+				p, ok := cfg.Providers[name]
+				if !ok {
+					continue
+				}
+				if got := p.ResolvedType(); got != wantType {
+					t.Errorf("%s provider type = %q, want %q", name, got, wantType)
+				}
+			}
+		})
+	}
+}
