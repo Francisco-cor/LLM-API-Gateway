@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -281,4 +282,41 @@ func TestAuth_UntrustedPeerForwardedForIgnored(t *testing.T) {
 	if got := do("203.0.113.3", "valid-key"); got != http.StatusTooManyRequests {
 		t.Fatalf("spoofed XFF bypassed the limiter: got %d, want 429", got)
 	}
+}
+
+// TestAuth_PepperRotationIsAtomic alternates the pepper while readers
+// authenticate. Pepper and key table are published as one snapshot, so a
+// valid key must never be rejected mid-rotation.
+func TestAuth_PepperRotationIsAtomic(t *testing.T) {
+	keys := []config.APIKeyConfig{{Key: "rotating-valid-key", Tenant: "a", Scopes: []string{"chat:write"}}}
+	store := auth.NewWithPepper(keys, "pepper-a")
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			pepper := "pepper-a"
+			if i%2 == 1 {
+				pepper = "pepper-b"
+			}
+			store.ReloadWithPepper(keys, pepper)
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	}()
+
+	for i := 0; i < 20000; i++ {
+		if _, ok := store.Authenticate("rotating-valid-key"); !ok {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("valid key rejected during pepper rotation at iteration %d", i)
+		}
+	}
+	close(stop)
+	wg.Wait()
 }
