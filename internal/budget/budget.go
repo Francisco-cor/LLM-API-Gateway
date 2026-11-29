@@ -32,6 +32,20 @@ const (
 // turn a hard quota into unlimited spend.
 var ErrUnavailable = errors.New("budget backend unavailable")
 
+// AnonymousTenant is the single bucket for requests without an authenticated
+// tenant (auth-disabled deployments or hand-built requests). It makes the
+// empty-tenant case an explicit shared account instead of an unlimited one.
+//
+// Proxy call sites still pass the wire X-Tenant-ID header straight into
+// Check/Reserve/Adjust; switching them to auth.TenantFromContext is owned by
+// the proxy branch. Until that lands, a caller can select a tenant by header,
+// but a missing header is accounted under this bucket rather than bypassed.
+const AnonymousTenant = "anonymous"
+
+// maxTenantBytes bounds tenant identities kept verbatim in the in-process map
+// and Redis key derivation. Longer identities are hashed by normalizeTenant.
+const maxTenantBytes = 256
+
 // errCommitAmbiguous marks a commit error that may have been applied: the
 // command was dispatched but its reply was lost (read timeout, reset
 // connection). It is wrapped together with ErrUnavailable so callers keep
@@ -296,6 +310,21 @@ func monthKeyAt(t time.Time) string {
 	return t.UTC().Format("2006-01")
 }
 
+// normalizeTenant maps the unauthenticated identity to one shared bucket and
+// bounds the key length. Hashing keeps distinct long identities distinct while
+// preventing unbounded map keys.
+func normalizeTenant(tenant string) string {
+	tenant = strings.TrimSpace(tenant)
+	if tenant == "" {
+		return AnonymousTenant
+	}
+	if len(tenant) > maxTenantBytes {
+		sum := sha256.Sum256([]byte(tenant))
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	return tenant
+}
+
 // CostForTokens returns the configured fallback USD estimate.
 func (m *Manager) CostForTokens(tokens int) float64 {
 	if tokens <= 0 {
@@ -360,9 +389,10 @@ func (m *Manager) limitsSnapshot() (bool, int, float64) {
 // requests are accounted for before they call a provider.
 func (m *Manager) Check(tenant string) error {
 	enabled, tokenLimit, usdLimit := m.limitsSnapshot()
-	if !enabled || tenant == "" {
+	if !enabled {
 		return nil
 	}
+	tenant = normalizeTenant(tenant)
 	now := m.clock()
 	store, shared, err := m.sharedStore()
 	if err != nil {
@@ -378,9 +408,10 @@ func (m *Manager) Check(tenant string) error {
 // The reservation must be committed with actual usage or cancelled on failure.
 func (m *Manager) Reserve(tenant string, tokens int, usd float64) (*Reservation, error) {
 	enabled, tokenLimit, usdLimit := m.limitsSnapshot()
-	if !enabled || tenant == "" {
+	if !enabled {
 		return nil, nil
 	}
+	tenant = normalizeTenant(tenant)
 	if tokens < 0 {
 		tokens = 0
 	}
@@ -490,9 +521,10 @@ func (r *Reservation) Cancel() {
 // ErrUnavailable should call Adjust directly.
 func (m *Manager) Adjust(tenant string, tokens int, usd float64) error {
 	enabled, _, _ := m.limitsSnapshot()
-	if !enabled || tenant == "" {
+	if !enabled {
 		return nil
 	}
+	tenant = normalizeTenant(tenant)
 	now := m.clock()
 	month := monthKeyAt(now)
 	store, shared, err := m.sharedStore()
@@ -525,9 +557,10 @@ type ReconcileResult struct {
 func (m *Manager) Reconcile(tenant string) (ReconcileResult, error) {
 	var result ReconcileResult
 	enabled, _, _ := m.limitsSnapshot()
-	if !enabled || tenant == "" {
+	if !enabled {
 		return result, nil
 	}
+	tenant = normalizeTenant(tenant)
 	now := m.clock()
 	month := monthKeyAt(now)
 	store, shared, err := m.sharedStore()
