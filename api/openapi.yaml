@@ -266,14 +266,17 @@ paths:
       summary: Per-provider health fan-out
       description: |
         Checks providers in parallel with `health.provider_timeout` and an
-        overall `health.check_timeout`. Returns 200 even when `overall` is
-        `degraded`. With `health.skip_expensive_checks`, Anthropic is reported
-        as `skipped`; this still degrades the aggregate because the aggregate
-        requires every status to be `healthy`.
+        overall `health.check_timeout`. Returns 200 when every checked provider
+        is healthy, and 503 when any provider is unhealthy. `overall` is
+        `degraded` in that case. `?strict=1` also returns 503 when providers are
+        skipped. With `health.skip_expensive_checks`, Anthropic is reported as
+        `skipped` and counted as healthy unless strict mode is requested.
       security: []
       responses:
         '200':
           description: Map of provider name to status, plus optional `overall`.
+        '503':
+          description: At least one checked provider is unhealthy. Body has the same shape as 200.
           content:
             application/json:
               schema:
@@ -384,6 +387,16 @@ paths:
       security:
         - adminBearer: []
         - adminHeader: []
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: |
+            ETag from a previous GET/PATCH. When it does not match, the request
+            is rejected with 409 instead of overwriting a concurrent change.
+            `*` matches any current version.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -392,7 +405,10 @@ paths:
               $ref: '#/components/schemas/AdminPatch'
       responses:
         '200':
-          description: Patch applied.
+          description: Patch applied in memory. Edit the YAML file to persist it.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
           content:
             application/json:
               schema:
@@ -401,6 +417,12 @@ paths:
           $ref: '#/components/responses/AdminBadRequest'
         '401':
           $ref: '#/components/responses/AdminUnauthorized'
+        '409':
+          description: If-Match did not match the current config version.
+        '429':
+          description: Too many failed admin authentication attempts.
+        '500':
+          description: Internal error while applying the patch.
         '503':
           $ref: '#/components/responses/AdminDisabled'
   /admin/reload:
@@ -472,6 +494,10 @@ components:
       description: Alternative to the Bearer header for the admin API.
 
   headers:
+    ETag:
+      description: Opaque version of the effective admin config.
+      schema:
+        type: string
     X-Request-ID:
       description: Request identifier (echoed or generated).
       schema:
@@ -481,10 +507,13 @@ components:
       schema:
         type: string
     X-Cache:
-      description: Cache result. Omitted when caching is disabled or for streams.
+      description: |
+        Cache result. Omitted when caching is disabled or for streams.
+        `COALESCED` means the request joined another in-flight miss and shared
+        its provider response.
       schema:
         type: string
-        enum: [HIT, MISS]
+        enum: [HIT, MISS, COALESCED]
     Idempotent-Replayed:
       description: Present and `true` when this response was replayed from the Idempotency-Key store.
       schema:
@@ -635,7 +664,7 @@ components:
             error:
               message: request body too large (max 8MiB)
               type: invalid_request_error
-              code: invalid_request_error
+              code: request_too_large
     RateLimited:
       description: |
         `rate_limit_exceeded` (local request/token bucket), `insufficient_quota`
@@ -691,11 +720,19 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
-          example:
-            error:
-              message: '[openai] upstream overloaded (HTTP 503)'
-              type: provider_error
-              code: provider_error
+          examples:
+            upstream:
+              value:
+                error:
+                  message: '[openai] upstream overloaded (HTTP 503)'
+                  type: provider_error
+                  code: provider_error
+            auth:
+              value:
+                error:
+                  message: provider rejected the configured credentials
+                  type: provider_auth_error
+                  code: provider_auth_error
     ServiceUnavailable:
       description: |
         Budget backend unavailable (`budget_unavailable` when
@@ -736,7 +773,7 @@ components:
             error:
               message: request timed out
               type: provider_error
-              code: provider_error
+              code: request_timeout
     AdminUnauthorized:
       description: Missing or invalid admin key.
       content:
@@ -790,6 +827,9 @@ components:
           description: Takes precedence over `max_tokens` when both are set.
         top_p:
           type: number
+        top_k:
+          type: integer
+          description: Forwarded to Anthropic/Gemini; ignored by OpenAI-compatible backends that do not support it.
         presence_penalty:
           type: number
         frequency_penalty:
@@ -1139,7 +1179,7 @@ components:
     EmbeddingRequest:
       type: object
       required: [model, input]
-      additionalProperties: false
+      additionalProperties: true
       properties:
         model:
           type: string
@@ -1153,7 +1193,10 @@ components:
                 type: string
         encoding_format:
           type: string
-          description: Forwarded to the provider; not validated by the gateway.
+          description: |
+            `float` (default) or `base64`. Forwarded to OpenAI-compatible
+            backends; Gemini/Anthropic return float vectors and reject `base64`
+            with `400 unsupported_parameter`. Other values are rejected.
         dimensions:
           type: integer
           description: Forwarded to the provider; not validated by the gateway.
