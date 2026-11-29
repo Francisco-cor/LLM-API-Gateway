@@ -561,3 +561,16 @@ func TestGeminiDiscoverModelsPaginates(t *testing.T) {
 		t.Errorf("queries = %q %q", first.query, second.query)
 	}
 }
+
+// TestSSEReaderOversizedEventAfterEventField is the regression for a frame
+// with a preceding event: line: readLine returned errSSEEventTooLarge with a
+// nil line, Next treated it as a blank-line terminator and returned the
+// partial event with no error.
+func TestSSEReaderOversizedEventAfterEventField(t *testing.T) {
+	oversized := strings.Repeat("y", maxSSEEventSize+1)
+	reader := newSSEReader(strings.NewReader("event: content_block_delta\ndata: " + oversized + "\n\n"))
+	event, err := reader.Next()
+	if !errors.Is(err, errSSEEventTooLarge) {
+		t.Fatalf("error = %v, want errSSEEventTooLarge (event=%+v)", err, event)
+	}
+}
