@@ -42,7 +42,17 @@ type Config struct {
 	// and presets must not overwrite an explicit empty path or
 	// allow_private: false.
 	providerExplicit map[string]map[string]bool
+	// sourceVersion is the file mtime observed by Load. Reload callers use it
+	// to reject an older snapshot that finished loading after a newer one was
+	// already applied (for example a slow SIGHUP racing the file watcher).
+	// Clones preserve it.
+	sourceVersion time.Time
 }
+
+// ErrStaleConfig means the candidate snapshot is older than the live one. The
+// file watcher treats it as an already-applied change; admin/SIGHUP callers
+// surface it to the operator.
+var ErrStaleConfig = errors.New("stale config snapshot")
 
 type AdminConfig struct {
 	Port          int    `yaml:"port"`
@@ -302,6 +312,13 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
+	var sourceVersion time.Time
+	if st, err := os.Stat(path); err == nil && st.Size() == int64(len(data)) {
+		// Size match makes it unlikely that the mtime belongs to a write that
+		// happened between ReadFile and Stat; on mismatch leave it zero so the
+		// snapshot is never treated as stale.
+		sourceVersion = st.ModTime()
+	}
 	expanded, missing := expandEnvTracked(data)
 	var cfg Config
 	decoder := yaml.NewDecoder(bytes.NewReader([]byte(expanded)))
@@ -318,6 +335,7 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.unresolved = missing
 	cfg.providerExplicit = providerExplicitFields(expanded)
+	cfg.sourceVersion = sourceVersion
 	setDefaults(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -1103,12 +1121,80 @@ func setDefaults(cfg *Config) {
 	}
 }
 
-// Clone returns a deep copy via YAML round-trip (used for atomic swap + rollback).
+// Clone returns a deep copy via YAML round-trip (used for atomic swap +
+// rollback). Provenance fields that YAML cannot carry are copied explicitly so
+// a clone still participates in stale-snapshot rejection.
 func (c *Config) Clone() *Config {
 	data, _ := yaml.Marshal(c)
 	var out Config
 	_ = yaml.Unmarshal(data, &out)
+	out.unresolved = append([]string(nil), c.unresolved...)
+	out.sourceVersion = c.sourceVersion
 	return &out
+}
+
+// IsOlderThan reports whether c was read from the config file before the
+// applied snapshot. Zero versions (hand-built configs) are never considered
+// stale.
+func (c *Config) IsOlderThan(applied *Config) bool {
+	if c == nil || applied == nil {
+		return false
+	}
+	if c.sourceVersion.IsZero() || applied.sourceVersion.IsZero() {
+		return false
+	}
+	return c.sourceVersion.Before(applied.sourceVersion)
+}
+
+// DeferredRestartFields lists restart-only fields that differ from prev. They
+// are reported instead of failing the whole reload, so an unrelated key
+// rotation or limit change still takes effect while the file contains a port
+// edit that needs a restart.
+func (c *Config) DeferredRestartFields(prev *Config) []string {
+	if prev == nil {
+		return nil
+	}
+	var out []string
+	add := func(field string, running, requested any) {
+		out = append(out, fmt.Sprintf("%s change to %v requires a restart; running value %v is unchanged", field, requested, running))
+	}
+	if c.Server.Port != prev.Server.Port {
+		add("server.port", prev.Server.Port, c.Server.Port)
+	}
+	if c.Server.ReadTimeout != prev.Server.ReadTimeout {
+		add("server.read_timeout", prev.Server.ReadTimeout, c.Server.ReadTimeout)
+	}
+	if c.Server.WriteTimeout != prev.Server.WriteTimeout {
+		add("server.write_timeout", prev.Server.WriteTimeout, c.Server.WriteTimeout)
+	}
+	if c.Admin.Port != prev.Admin.Port {
+		add("admin.port", prev.Admin.Port, c.Admin.Port)
+	}
+	if c.Admin.BindAddress != prev.Admin.BindAddress {
+		add("admin.bind_address", prev.Admin.BindAddress, c.Admin.BindAddress)
+	}
+	if c.Admin.PprofEnabled != prev.Admin.PprofEnabled {
+		add("admin.pprof_enabled", prev.Admin.PprofEnabled, c.Admin.PprofEnabled)
+	}
+	return out
+}
+
+// ApplyReloadable copies restart-only fields from prev (the running config) so
+// the rest of the candidate can be applied live. It returns one warning per
+// deferred field. Callers should log or return the warnings explicitly rather
+// than silently ignoring the edit.
+func (c *Config) ApplyReloadable(prev *Config) []string {
+	warnings := c.DeferredRestartFields(prev)
+	if prev == nil {
+		return warnings
+	}
+	c.Server.Port = prev.Server.Port
+	c.Server.ReadTimeout = prev.Server.ReadTimeout
+	c.Server.WriteTimeout = prev.Server.WriteTimeout
+	c.Admin.Port = prev.Admin.Port
+	c.Admin.BindAddress = prev.Admin.BindAddress
+	c.Admin.PprofEnabled = prev.Admin.PprofEnabled
+	return warnings
 }
 
 // Watch polls the config file for changes and calls onChange with the new
@@ -1197,6 +1283,14 @@ func WatchWithErrorHandler(ctx context.Context, path string, interval time.Durat
 				continue
 			}
 			if err := onChange(cfg); err != nil {
+				if errors.Is(err, ErrStaleConfig) {
+					// A newer snapshot was applied while this load was in
+					// flight. The file already converged; do not retry.
+					lastMod = candidate
+					candidate = time.Time{}
+					backoff = 0
+					continue
+				}
 				report(fmt.Errorf("watcher: apply %s: %w", path, err))
 				backoff = nextBackoff(backoff, interval)
 				schedule(backoff)

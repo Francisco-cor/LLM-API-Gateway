@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -256,9 +257,18 @@ func (s *Server) handlePostReload(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 		return
 	}
+	s.mu.RLock()
+	liveCfg := s.cfg
+	s.mu.RUnlock()
+	warnings := newCfg.DeferredRestartFields(liveCfg)
 	// if onApply is set, delegate full apply (including cfg swap) to it
 	if s.onApply != nil {
 		if err := s.onApply(newCfg); err != nil {
+			if errors.Is(err, config.ErrStaleConfig) {
+				s.audit(r, "reload_conflict", actorFromRequest(r), err.Error())
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "a newer config is already applied; retry the reload"})
+				return
+			}
 			s.log.Error("admin reload apply failed", "error", err)
 			s.audit(r, "reload_apply_failure", actorFromRequest(r), err.Error())
 			w.Header().Set("Content-Type", "application/json")
@@ -273,7 +283,12 @@ func (s *Server) handlePostReload(w http.ResponseWriter, r *http.Request) {
 		s.log.Info("admin reload succeeded")
 		s.audit(r, "reload", actorFromRequest(r), "")
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "reloaded"})
+		body := map[string]any{"status": "reloaded"}
+		if len(warnings) > 0 {
+			// The reloadable subset was applied; these edits need a restart.
+			body["warnings"] = warnings
+		}
+		_ = json.NewEncoder(w).Encode(body)
 		return
 	}
 	// standalone mode (tests): swap internally
@@ -423,6 +438,11 @@ func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 
 	if s.onApply != nil {
 		if err := s.onApply(base); err != nil {
+			if errors.Is(err, config.ErrStaleConfig) {
+				s.audit(r, "patch_conflict", actorFromRequest(r), "stale snapshot")
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "config changed while applying the patch; reload and retry", "etag": currentETag})
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
