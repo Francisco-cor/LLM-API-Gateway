@@ -1128,3 +1128,73 @@ func TestEmbeddings_PrimaryRetryableErrorSurvivesFallback404(t *testing.T) {
 		t.Fatalf("fallback received model %q", got)
 	}
 }
+
+// conditionalUsageProvider reports usage only when the upstream request asks
+// for it, matching OpenAI's stream_options.include_usage contract.
+type conditionalUsageProvider struct {
+	name       string
+	models     []string
+	calls      atomic.Int32
+	includeReq atomic.Bool
+}
+
+func (p *conditionalUsageProvider) Name() string                      { return p.name }
+func (p *conditionalUsageProvider) Models() []string                  { return p.models }
+func (p *conditionalUsageProvider) HealthCheck(context.Context) error { return nil }
+
+func (p *conditionalUsageProvider) Send(context.Context, provider.ChatRequest) (provider.ChatResponse, error) {
+	return provider.ChatResponse{}, errors.New("chat not supported")
+}
+
+func (p *conditionalUsageProvider) SendStream(_ context.Context, req provider.ChatRequest) (<-chan provider.StreamChunk, <-chan error) {
+	p.calls.Add(1)
+	include := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
+	p.includeReq.Store(include)
+	finish := "stop"
+	chunk := provider.StreamChunk{
+		ID:      "chatcmpl-billing",
+		Object:  "chat.completion.chunk",
+		Model:   "gpt-4o",
+		Choices: []provider.StreamChoice{{Index: 0, FinishReason: &finish}},
+	}
+	if include {
+		chunk.Usage = &provider.Usage{PromptTokens: 5, CompletionTokens: 20, TotalTokens: 25}
+	}
+	ch := make(chan provider.StreamChunk, 1)
+	ch <- chunk
+	close(ch)
+	errCh := make(chan error)
+	close(errCh)
+	return ch, errCh
+}
+
+// A budgeted stream must settle with provider-reported completion tokens. The
+// provider here reports usage only when include_usage is requested, so a
+// max_tokens-based commit is visible in the remaining budget.
+func TestHandler_StreamBudgetRequestsProviderUsage(t *testing.T) {
+	p := &conditionalUsageProvider{name: "openai", models: []string{"gpt-4o"}}
+	manager := budget.New(4200, 0, nil)
+	handler := proxy.NewHandlerWithBudget(proxy.NewRegistry([]provider.Provider{p}), []string{"openai"}, discardLogger(), manager)
+
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":4096}`)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	req.Header.Set("X-Tenant-ID", "tenant-usage")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if !p.includeReq.Load() {
+		t.Fatal("upstream stream did not request include_usage while budget is enabled")
+	}
+	if got := w.Body.String(); !strings.Contains(got, "\"total_tokens\":25") {
+		t.Fatalf("provider usage chunk missing from stream: %s", got)
+	}
+	// 4200 - 4097 estimate leaves 103 tokens; a real 25-token commit leaves
+	// plenty. Only the estimate-based commit makes this 500-token reservation
+	// fail.
+	if _, err := manager.Reserve("tenant-usage", 500, 0); err != nil {
+		t.Fatalf("stream was billed on max_tokens instead of provider usage: %v", err)
+	}
+}

@@ -717,6 +717,19 @@ func (h *Handler) chatCostUSD(providerName, model string, usage provider.Usage) 
 	return estimate.USD, estimate.Known
 }
 
+// withStreamUsage forces stream_options.include_usage on the upstream request
+// without mutating a caller-owned option struct.
+func withStreamUsage(req provider.ChatRequest) provider.ChatRequest {
+	if req.StreamOptions == nil {
+		req.StreamOptions = &provider.StreamOptions{IncludeUsage: true}
+		return req
+	}
+	options := *req.StreamOptions
+	options.IncludeUsage = true
+	req.StreamOptions = &options
+	return req
+}
+
 func chatPromptTokens(req provider.ChatRequest) int {
 	chars := 0
 	for _, message := range req.Messages {
@@ -758,6 +771,14 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "server_error", "streaming not supported")
 		return false, usage, effectiveModel
+	}
+
+	// Billing needs the provider's real completion count. Without an explicit
+	// usage request OpenAI streams no usage block, so the budget would settle
+	// on the prompt + max_tokens estimate (or prompt-only) instead of what the
+	// model generated. Ask upstream; clients see the normal usage chunk.
+	if h.budgetMgr != nil {
+		req = withStreamUsage(req)
 	}
 
 	session, err := h.openStream(ctx, req, primary, requestID)
