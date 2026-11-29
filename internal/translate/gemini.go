@@ -199,9 +199,13 @@ func ToGeminiStrict(req types.ChatRequest) (GeminiRequest, error) {
 		config.ThinkingConfig = &GeminiThinkingConfig{ThinkingBudget: budget}
 	}
 
+	tools, err := toGeminiTools(req.Tools)
+	if err != nil {
+		return GeminiRequest{}, err
+	}
 	native := GeminiRequest{
 		GenerationConfig: config,
-		Tools:            toGeminiTools(req.Tools),
+		Tools:            tools,
 		ToolConfig:       toGeminiToolConfig(req.ToolChoice),
 	}
 
@@ -356,19 +360,43 @@ func audioMimeType(format string) string {
 	return "audio/" + format
 }
 
-func toGeminiTools(tools []types.Tool) []GeminiTool {
+func toGeminiTools(tools []types.Tool) ([]GeminiTool, error) {
 	if len(tools) == 0 {
-		return nil
+		return nil, nil
 	}
 	declarations := make([]GeminiFunctionDeclaration, 0, len(tools))
-	for _, tool := range tools {
+	for i, tool := range tools {
+		name := strings.TrimSpace(tool.Function.Name)
+		if !validGeminiFunctionName(name) {
+			return nil, invalidRequest("tools[%d].function.name %q must start with a letter or underscore, contain only letters, digits, '_', '.', '-' and be at most 64 characters", i, tool.Function.Name)
+		}
+		parameters, err := sanitizeGeminiSchema(tool.Function.Parameters)
+		if err != nil {
+			return nil, invalidRequest("tools[%d] (%s) has a parameters schema gemini cannot express: %v", i, name, err)
+		}
 		declarations = append(declarations, GeminiFunctionDeclaration{
-			Name:        tool.Function.Name,
+			Name:        name,
 			Description: tool.Function.Description,
-			Parameters:  tool.Function.Parameters,
+			Parameters:  parameters,
 		})
 	}
-	return []GeminiTool{{FunctionDeclarations: declarations}}
+	return []GeminiTool{{FunctionDeclarations: declarations}}, nil
+}
+
+func validGeminiFunctionName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case i > 0 && (c >= '0' && c <= '9' || c == '.' || c == '-'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func toGeminiToolConfig(choice any) *GeminiToolConfig {

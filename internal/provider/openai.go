@@ -28,6 +28,7 @@ type OpenAI struct {
 	models       []string
 	client       *http.Client
 	streamClient *http.Client
+	streamIdle   time.Duration
 	authType     string
 	authHeader   string
 	authScheme   string
@@ -63,6 +64,10 @@ type OpenAICompatibleOptions struct {
 	ModelsPath     string
 	HealthPath     string
 	Discover       bool
+	// AllowPrivate and StreamIdleTimeout harden the upstream transport; see
+	// HTTPOptions.
+	AllowPrivate      bool
+	StreamIdleTimeout time.Duration
 }
 
 func NewOpenAI(apiKey, baseURL string, timeout time.Duration, models []string) *OpenAI {
@@ -85,14 +90,16 @@ func NewOpenAI(apiKey, baseURL string, timeout time.Duration, models []string) *
 
 func NewOpenAICompatible(opts OpenAICompatibleOptions) *OpenAI {
 	base, baseErr := parseOpenAIBaseURL(opts.BaseURL)
+	httpOpts := HTTPOptions{AllowPrivate: opts.AllowPrivate, StreamIdleTimeout: opts.StreamIdleTimeout}
 	o := &OpenAI{
 		name:         opts.Name,
 		apiKey:       opts.APIKey,
 		base:         base,
 		baseErr:      baseErr,
 		models:       opts.Models,
-		client:       newHTTPClient(opts.Timeout),
-		streamClient: newStreamHTTPClient(),
+		client:       newHTTPClient(opts.Timeout, httpOpts),
+		streamClient: newStreamHTTPClient(httpOpts),
+		streamIdle:   httpOpts.streamIdle(),
 		headers:      cloneStringMap(opts.Headers),
 		query:        cloneStringMap(opts.Query),
 		chatPath:     opts.ChatPath,
@@ -152,11 +159,7 @@ func (o *OpenAI) Send(ctx context.Context, req ChatRequest) (ChatResponse, error
 
 	resp, err := o.client.Do(httpReq)
 	if err != nil {
-		return ChatResponse{}, &ProviderError{
-			ProviderName: o.Name(),
-			Message:      err.Error(),
-			Retryable:    true,
-		}
+		return ChatResponse{}, newTransportError(o.Name(), err)
 	}
 	defer resp.Body.Close()
 
@@ -208,7 +211,7 @@ func (o *OpenAI) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 
 		resp, err := o.streamClient.Do(httpReq)
 		if err != nil {
-			errCh <- &ProviderError{ProviderName: o.Name(), Message: err.Error(), Retryable: true}
+			errCh <- newTransportError(o.Name(), err)
 			return
 		}
 		defer resp.Body.Close()
@@ -225,7 +228,7 @@ func (o *OpenAI) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 			return
 		}
 
-		streamBody := newStreamBody(resp.Body)
+		streamBody := newStreamBody(resp.Body, o.streamIdle)
 		defer streamBody.Close()
 		reader := newSSEReader(streamBody)
 		sawDone := false
@@ -329,7 +332,7 @@ func (o *OpenAI) Embed(ctx context.Context, req EmbeddingRequest) (EmbeddingResp
 	}
 	resp, err := o.client.Do(httpReq)
 	if err != nil {
-		return EmbeddingResponse{}, &ProviderError{ProviderName: o.Name(), Message: err.Error(), Retryable: true}
+		return EmbeddingResponse{}, newTransportError(o.Name(), err)
 	}
 	defer resp.Body.Close()
 	data, err := readProviderResponse(resp.Body)

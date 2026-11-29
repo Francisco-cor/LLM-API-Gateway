@@ -32,6 +32,7 @@ type Config struct {
 	Routing       RoutingConfig             `yaml:"routing"`
 	Admin         AdminConfig               `yaml:"admin"`
 	Idempotency   IdempotencyConfig         `yaml:"idempotency"`
+	Ledger        LedgerConfig              `yaml:"ledger"`
 
 	// unresolved lists environment variables referenced by ${VAR} that were
 	// not set while loading. Validate uses it to fail on critical secrets
@@ -74,6 +75,20 @@ type IdempotencyConfig struct {
 	LockTTL       time.Duration `yaml:"lock_ttl"`
 }
 
+// LedgerConfig configures the append-only usage ledger. The writer batches
+// provider-billed events into Postgres off the request path; if the queue is
+// full events are dropped and counted instead of blocking a completion.
+type LedgerConfig struct {
+	Enabled       bool          `yaml:"enabled"`
+	PostgresURL   string        `yaml:"postgres_url"`
+	QueueSize     int           `yaml:"queue_size"`
+	BatchSize     int           `yaml:"batch_size"`
+	FlushInterval time.Duration `yaml:"flush_interval"`
+	WriteTimeout  time.Duration `yaml:"write_timeout"`
+	MaxAttempts   int           `yaml:"max_attempts"`
+	RetryDelay    time.Duration `yaml:"retry_delay"`
+}
+
 type RoutingConfig struct {
 	// Weighted routing per model: model -> list of provider weights.
 	// Example: gpt-4o: [{provider: openai, weight: 90}, {provider: anthropic, weight: 10}]
@@ -91,6 +106,41 @@ func (w WeightedEntry) ProviderName() string {
 		return w.Provider
 	}
 	return w.Name
+}
+
+func (l LedgerConfig) validate() error {
+	if l.QueueSize < 1 || l.QueueSize > maxLedgerQueueSize {
+		return fmt.Errorf("ledger.queue_size must be between 1 and %d, got %d", maxLedgerQueueSize, l.QueueSize)
+	}
+	if l.BatchSize < 1 || l.BatchSize > l.QueueSize {
+		return fmt.Errorf("ledger.batch_size must be between 1 and queue_size (%d), got %d", l.QueueSize, l.BatchSize)
+	}
+	if l.FlushInterval <= 0 || l.FlushInterval > maxLedgerFlushInterval {
+		return fmt.Errorf("ledger.flush_interval must be > 0 and <= %s", maxLedgerFlushInterval)
+	}
+	if l.WriteTimeout <= 0 || l.WriteTimeout > maxLedgerWriteTimeout {
+		return fmt.Errorf("ledger.write_timeout must be > 0 and <= %s", maxLedgerWriteTimeout)
+	}
+	if l.MaxAttempts < 1 || l.MaxAttempts > maxLedgerAttempts {
+		return fmt.Errorf("ledger.max_attempts must be between 1 and %d, got %d", maxLedgerAttempts, l.MaxAttempts)
+	}
+	if l.RetryDelay < 0 || l.RetryDelay > maxLedgerRetryDelay {
+		return fmt.Errorf("ledger.retry_delay must be >= 0 and <= %s", maxLedgerRetryDelay)
+	}
+	if l.PostgresURL == "" {
+		if l.Enabled {
+			return fmt.Errorf("ledger.postgres_url is required when the ledger is enabled")
+		}
+		return nil
+	}
+	if isUnresolvedPlaceholder(l.PostgresURL) {
+		return fmt.Errorf("ledger.postgres_url references an unset environment variable (%s)", l.PostgresURL)
+	}
+	u, err := url.Parse(l.PostgresURL)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
+		return fmt.Errorf("ledger.postgres_url must be a postgres:// or postgresql:// URL")
+	}
+	return nil
 }
 
 type ServerConfig struct {
@@ -117,7 +167,11 @@ type ProviderConfig struct {
 	// BaseURL must not contain an unresolved ${VAR} placeholder.
 	BaseURL string        `yaml:"base_url"`
 	Timeout time.Duration `yaml:"timeout"`
-	Models  []string      `yaml:"models"`
+	// StreamIdleTimeout bounds the gap between bytes of a streaming response.
+	// Zero keeps the built-in 90s guard; it is independent from Timeout, which
+	// cannot cover streams because it also caps the whole generation.
+	StreamIdleTimeout time.Duration `yaml:"stream_idle_timeout"`
+	Models            []string      `yaml:"models"`
 	// AllowPrivate permits a private/loopback/link-local base_url. It exists so
 	// local gateways (Ollama, vLLM) remain usable while strict production
 	// validation rejects SSRF-shaped provider endpoints by default.
@@ -688,6 +742,9 @@ func (c *Config) Validate() error {
 	if c.Idempotency.EntryMaxBytes > c.Idempotency.MaxBytes {
 		return fmt.Errorf("idempotency.entry_max_bytes must be <= idempotency.max_bytes")
 	}
+	if err := c.Ledger.validate(); err != nil {
+		return err
+	}
 	for model, entries := range c.Routing.Weighted {
 		if model == "" {
 			return fmt.Errorf("routing.weighted key must be non-empty")
@@ -797,6 +854,12 @@ func validateProviderConfig(name string, p ProviderConfig) error {
 	}
 	if p.Timeout <= 0 {
 		return fmt.Errorf("%s.timeout must be > 0", prefix)
+	}
+	if p.StreamIdleTimeout < 0 {
+		return fmt.Errorf("%s.stream_idle_timeout must be >= 0 (zero keeps the 90s default)", prefix)
+	}
+	if p.StreamIdleTimeout > maxProviderStreamIdleTimeout {
+		return fmt.Errorf("%s.stream_idle_timeout must be <= %s", prefix, maxProviderStreamIdleTimeout)
 	}
 	switch p.Auth.Type {
 	case "bearer", "header", "none":
@@ -909,6 +972,18 @@ const (
 	maxCacheEntries      = 1_000_000
 	maxCacheBytes        = int64(1) << 34 // 16 GiB
 	maxCacheTTL          = 24 * time.Hour
+
+	// maxProviderStreamIdleTimeout bounds providers.*.stream_idle_timeout so a
+	// patch cannot disable the stall guard for a very long time.
+	maxProviderStreamIdleTimeout = 15 * time.Minute
+
+	// Ledger bounds keep a typo from turning the async writer into either an
+	// unbounded buffer or a retry loop that outlives shutdown.
+	maxLedgerQueueSize     = 1_000_000
+	maxLedgerFlushInterval = time.Minute
+	maxLedgerWriteTimeout  = 5 * time.Minute
+	maxLedgerAttempts      = 10
+	maxLedgerRetryDelay    = time.Minute
 )
 
 // allowedScope implements the scope allowlist. Unknown scopes are rejected so
@@ -1180,6 +1255,24 @@ func setDefaults(cfg *Config) {
 	if cfg.Idempotency.LockTTL == 0 {
 		cfg.Idempotency.LockTTL = 2 * time.Minute
 	}
+	if cfg.Ledger.QueueSize == 0 {
+		cfg.Ledger.QueueSize = 8192
+	}
+	if cfg.Ledger.BatchSize == 0 {
+		cfg.Ledger.BatchSize = 200
+	}
+	if cfg.Ledger.FlushInterval == 0 {
+		cfg.Ledger.FlushInterval = time.Second
+	}
+	if cfg.Ledger.WriteTimeout == 0 {
+		cfg.Ledger.WriteTimeout = 5 * time.Second
+	}
+	if cfg.Ledger.MaxAttempts == 0 {
+		cfg.Ledger.MaxAttempts = 3
+	}
+	if cfg.Ledger.RetryDelay == 0 {
+		cfg.Ledger.RetryDelay = 500 * time.Millisecond
+	}
 	if cfg.Auth.KeyPepper == "" {
 		// Optional HMAC pepper for API key hashes at rest. Changing it
 		// invalidates existing hashes; keys are re-hashed on reload, so no
@@ -1243,6 +1336,9 @@ func (c *Config) DeferredRestartFields(prev *Config) []string {
 	if c.Admin.PprofEnabled != prev.Admin.PprofEnabled {
 		add("admin.pprof_enabled", prev.Admin.PprofEnabled, c.Admin.PprofEnabled)
 	}
+	if c.Ledger != prev.Ledger {
+		add("ledger", prev.Ledger, c.Ledger)
+	}
 	return out
 }
 
@@ -1261,6 +1357,7 @@ func (c *Config) ApplyReloadable(prev *Config) []string {
 	c.Admin.Port = prev.Admin.Port
 	c.Admin.BindAddress = prev.Admin.BindAddress
 	c.Admin.PprofEnabled = prev.Admin.PprofEnabled
+	c.Ledger = prev.Ledger
 	return warnings
 }
 

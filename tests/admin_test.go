@@ -113,6 +113,7 @@ func TestAdmin_Auth(t *testing.T) {
 func TestAdmin_GetConfigRedacted(t *testing.T) {
 	cfg, _ := config.Load(writeTempConfig(t, minimalValidConfig()))
 	cfg.RateLimit.RedisURL = "redis://:supersecret@redis:6379/0"
+	cfg.Ledger.PostgresURL = "postgres://gateway:supersecret@db:5432/gateway?sslmode=require"
 	registry := proxy.NewRegistry([]provider.Provider{&mockProvider{name: "openai", models: []string{"gpt-4o"}}})
 	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, registry, nil, nil)
 	h := srv.Handler()
@@ -139,6 +140,9 @@ func TestAdmin_GetConfigRedacted(t *testing.T) {
 	}
 	if rateLimit, ok := body["RateLimit"].(map[string]any); !ok || rateLimit["RedisURL"] != "***" {
 		t.Errorf("RedisURL not redacted: %v", body["RateLimit"])
+	}
+	if ledger, ok := body["Ledger"].(map[string]any); !ok || ledger["PostgresURL"] != "***" {
+		t.Errorf("PostgresURL not redacted: %v", body["Ledger"])
 	}
 }
 

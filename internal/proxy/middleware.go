@@ -300,7 +300,7 @@ func RateLimitWithEnabled(limiter ratelimit.Backend, overrides *ratelimit.Overri
 			return
 		}
 		key := clientRateLimitKey(r)
-		rpm, burst := 0, 0
+		rpm, burst := limiter.GetLimits()
 		scope := ""
 		if overrides != nil && r.Method == http.MethodPost && (r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/embeddings") {
 			// Read the body with the same limit as the data plane. The previous
@@ -324,35 +324,45 @@ func RateLimitWithEnabled(limiter ratelimit.Backend, overrides *ratelimit.Overri
 						// model with a high RPM limit would refill the shared bucket
 						// and silently raise the limit of every other model.
 						scope = ":model:" + meta.Model
+					} else {
+						rpm, burst = limiter.GetLimits()
 					}
 				}
 			}
 		}
 		key += scope
 
-		var allowed bool
-		var retryAfter time.Duration
+		allowed, remaining, wait := limiter.AllowWithLimitsInfo(key, 1, rpm, burst)
 		if rpm > 0 && burst > 0 {
-			allowed = limiter.AllowWithLimits(key, 1, rpm, burst)
-			retryAfter = limiter.RetryAfterWithLimits(key, rpm, burst)
-		} else {
-			allowed = limiter.Allow(key)
-			retryAfter = limiter.RetryAfter(key)
+			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(rpm))
+			w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(ceilSeconds(wait), 10))
 		}
 		if !allowed {
-			seconds := int64(retryAfter / time.Second)
+			seconds := ceilSeconds(wait)
 			if seconds < 1 {
 				seconds = 1
 			}
 			w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
-			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(rpm))
-			w.Header().Set("X-RateLimit-Remaining", "0")
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "rate limit exceeded, retry later")
 			return
 		}
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+// ceilSeconds converts a wait hint to whole seconds rounded up, matching the
+// documented Retry-After contract.
+func ceilSeconds(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	seconds := int64((d + time.Second - 1) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	return seconds
 }
 
 // metricPath bounds the path label. Unknown paths are grouped together so a

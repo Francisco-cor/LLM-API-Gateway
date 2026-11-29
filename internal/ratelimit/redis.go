@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,7 +57,7 @@ end
 redis.call("HMSET", key, "tokens", tokens, "last_refill", now)
 redis.call("EXPIRE", key, ttl)
 
-return {allowed, tokens}
+return {allowed, tostring(tokens)}
 `)
 
 // NewRedis creates a RedisLimiter. redisURL e.g. "redis://localhost:6379/0".
@@ -98,11 +99,19 @@ func (r *RedisLimiter) AllowN(key string, n int) bool {
 // AllowWithLimits performs one atomic Redis operation for the requested token
 // count, unlike the old sequential AllowN implementation.
 func (r *RedisLimiter) AllowWithLimits(key string, n, requestsPerMinute, burst int) bool {
+	allowed, _, _ := r.AllowWithLimitsInfo(key, n, requestsPerMinute, burst)
+	return allowed
+}
+
+// AllowWithLimitsInfo is AllowWithLimits with the bucket state returned by the
+// Lua script. The script returns the fractional token count so the reset hint
+// does not need a second round trip.
+func (r *RedisLimiter) AllowWithLimitsInfo(key string, n, requestsPerMinute, burst int) (bool, int, time.Duration) {
 	if n <= 0 {
 		n = 1
 	}
 	if requestsPerMinute <= 0 || burst <= 0 || len(key) > MaxIdentityBytes {
-		return false
+		return false, 0, time.Second
 	}
 	rate := float64(requestsPerMinute) / 60.0
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -122,16 +131,53 @@ func (r *RedisLimiter) AllowWithLimits(key string, n, requestsPerMinute, burst i
 		// Preserve availability while retaining local protection during a Redis
 		// outage. The next successful Redis operation leaves degraded mode.
 		r.degraded.Store(true)
-		return r.fallback.AllowWithLimits(key, n, requestsPerMinute, burst)
+		return r.fallback.AllowWithLimitsInfo(key, n, requestsPerMinute, burst)
 	}
 	r.degraded.Store(false)
-	if arr, ok := res.([]interface{}); ok && len(arr) >= 1 {
-		if v, ok := arr[0].(int64); ok {
-			return v == 1
+	if arr, ok := res.([]interface{}); ok && len(arr) >= 2 {
+		allowed, ok := luaInt(arr[0])
+		if !ok {
+			r.degraded.Store(true)
+			return r.fallback.AllowWithLimitsInfo(key, n, requestsPerMinute, burst)
 		}
+		tokens, _ := luaFloat(arr[1])
+		return allowed == 1, int(math.Floor(tokens)), waitForToken(tokens, rate)
 	}
 	r.degraded.Store(true)
-	return r.fallback.AllowWithLimits(key, n, requestsPerMinute, burst)
+	return r.fallback.AllowWithLimitsInfo(key, n, requestsPerMinute, burst)
+}
+
+func luaInt(value interface{}) (int64, bool) {
+	switch v := value.(type) {
+	case int64:
+		return v, true
+	case string:
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		return parsed, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func luaFloat(value interface{}) (float64, bool) {
+	switch v := value.(type) {
+	case int64:
+		return float64(v), true
+	case string:
+		parsed, err := strconv.ParseFloat(v, 64)
+		return parsed, err == nil
+	case float64:
+		return v, true
+	default:
+		return 0, false
+	}
+}
+
+// GetLimits returns the default bucket limits, which hot reload keeps current.
+func (r *RedisLimiter) GetLimits() (int, int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return int(math.Round(r.rate * 60)), int(math.Round(r.burst))
 }
 
 // NewRedisWithStore creates a Redis limiter using a shared, replaceable Redis

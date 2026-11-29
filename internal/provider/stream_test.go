@@ -592,18 +592,27 @@ func TestSSEReaderOversizedEventAfterEventField(t *testing.T) {
 // TestStreamIdleTimeoutUnblocksHeadersThenStall proves a provider that sends
 // response headers and then stalls cannot pin a stream handler forever.
 func TestStreamIdleTimeoutUnblocksHeadersThenStall(t *testing.T) {
-	previous := streamIdleTimeout
-	streamIdleTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { streamIdleTimeout = previous })
-
 	cases := []struct {
 		name  string
 		model string
 		build func(baseURL string) Provider
 	}{
-		{"openai", "gpt-test", func(baseURL string) Provider { return NewOpenAI("secret", baseURL, time.Second, nil) }},
-		{"anthropic", "claude-test", func(baseURL string) Provider { return NewAnthropic("secret", baseURL, time.Second, nil) }},
-		{"gemini", "gemini-test", func(baseURL string) Provider { return NewGemini("secret", baseURL, time.Second, nil) }},
+		{"openai", "gpt-test", func(baseURL string) Provider {
+			return NewOpenAICompatible(OpenAICompatibleOptions{
+				Name:              "openai",
+				APIKey:            "secret",
+				BaseURL:           baseURL,
+				Timeout:           time.Second,
+				ChatPath:          "/chat/completions",
+				StreamIdleTimeout: 200 * time.Millisecond,
+			})
+		}},
+		{"anthropic", "claude-test", func(baseURL string) Provider {
+			return NewAnthropicWithOptions("secret", baseURL, time.Second, nil, HTTPOptions{StreamIdleTimeout: 200 * time.Millisecond})
+		}},
+		{"gemini", "gemini-test", func(baseURL string) Provider {
+			return NewGeminiWithOptions("secret", baseURL, time.Second, nil, HTTPOptions{StreamIdleTimeout: 200 * time.Millisecond})
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

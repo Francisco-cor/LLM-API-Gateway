@@ -2,6 +2,7 @@ package provider
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,30 +31,180 @@ var sharedTransport = &http.Transport{
 	ForceAttemptHTTP2:     true,
 }
 
-// sharedStreamTransport has no overall client timeout: http.Client.Timeout
-// includes body reads, which would cut long generations mid-stream. Header
-// timeouts still fail fast, and the per-request context carries cancellation.
-var sharedStreamTransport = func() *http.Transport {
-	transport := sharedTransport.Clone()
-	transport.ResponseHeaderTimeout = 15 * time.Second
-	return transport
-}()
+// HTTPOptions hardens the upstream transport for one provider.
+type HTTPOptions struct {
+	// AllowPrivate permits DNS names that resolve to loopback or private
+	// addresses. Literal IPs are checked at config load because the operator
+	// typed them; resolving a hostname at dial time is where rebinding is
+	// possible, so that is where the strict check applies.
+	AllowPrivate bool
+	// StreamIdleTimeout bounds the gap between upstream stream bytes. Zero
+	// keeps defaultStreamIdleTimeout.
+	StreamIdleTimeout time.Duration
+}
 
-func newHTTPClient(timeout time.Duration) *http.Client {
+func (o HTTPOptions) streamIdle() time.Duration {
+	if o.StreamIdleTimeout > 0 {
+		return o.StreamIdleTimeout
+	}
+	return defaultStreamIdleTimeout
+}
+
+// newHTTPClient builds a non-streaming client with the provider's dial policy.
+func newHTTPClient(timeout time.Duration, opts HTTPOptions) *http.Client {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
 	return &http.Client{
-		Timeout:   timeout,
-		Transport: sharedTransport,
+		Timeout:       timeout,
+		Transport:     newProviderTransport(opts),
+		CheckRedirect: refuseProviderRedirect,
 	}
 }
 
-func newStreamHTTPClient() *http.Client {
+// newStreamHTTPClient has no overall client timeout: http.Client.Timeout
+// includes body reads, which would cut long generations mid-stream. Header
+// timeouts still fail fast, and the per-request context carries cancellation.
+func newStreamHTTPClient(opts HTTPOptions) *http.Client {
+	transport := newProviderTransport(opts)
+	transport.ResponseHeaderTimeout = 15 * time.Second
 	return &http.Client{
-		Timeout:   0,
-		Transport: sharedStreamTransport,
+		Timeout:       0,
+		Transport:     transport,
+		CheckRedirect: refuseProviderRedirect,
 	}
+}
+
+// newProviderTransport clones the tuned transport and replaces the dialer with
+// the SSRF guard. Proxies are deliberately not used: an HTTP proxy resolves the
+// target itself, so dial-time pinning would no longer protect anyone. Route
+// provider egress with network policy instead.
+func newProviderTransport(opts HTTPOptions) *http.Transport {
+	transport := sharedTransport.Clone()
+	transport.Proxy = nil
+	transport.DialContext = guardedDialContext(opts.AllowPrivate)
+	return transport
+}
+
+// ErrBlockedEndpoint reports a provider endpoint that resolves to an address
+// the gateway refuses to dial (metadata, loopback/private without
+// allow_private, link-local, multicast).
+var ErrBlockedEndpoint = errors.New("provider endpoint resolves to a blocked address")
+
+// ErrRedirectNotAllowed reports a provider redirect. Following it would replay
+// the request (and its Authorization header) to an address that was never
+// validated, so the gateway fails the call instead.
+var ErrRedirectNotAllowed = errors.New("provider redirects are not followed")
+
+// providerLookupIP is replaceable in tests to simulate DNS rebinding.
+var providerLookupIP = net.DefaultResolver.LookupIPAddr
+
+func refuseProviderRedirect(*http.Request, []*http.Request) error {
+	return ErrRedirectNotAllowed
+}
+
+// newTransportError wraps a transport failure. Blocked endpoints and refused
+// redirects are permanent: retrying the same provider would choose the same
+// address again.
+func newTransportError(name string, err error) *ProviderError {
+	return &ProviderError{
+		ProviderName: name,
+		Message:      err.Error(),
+		Retryable:    !isBlockedTransportError(err),
+		Cause:        err,
+	}
+}
+
+func isBlockedTransportError(err error) bool {
+	return errors.Is(err, ErrBlockedEndpoint) || errors.Is(err, ErrRedirectNotAllowed)
+}
+
+// guardedDialContext resolves the host, validates every resolved address, and
+// dials a pinned literal IP. Pinning defeats DNS rebinding between validation
+// and the connection.
+func guardedDialContext(allowPrivate bool) func(context.Context, string, string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ips, literal, err := resolveDialIPs(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		allowed := make([]net.IP, 0, len(ips))
+		for _, ip := range ips {
+			if isMetadataDialIP(ip) {
+				return nil, fmt.Errorf("%w: %s is a cloud metadata address", ErrBlockedEndpoint, host)
+			}
+			// Literal addresses were validated at config load; a DNS name that
+			// now maps to a private address is the rebinding attack this guard
+			// exists for.
+			if !literal && !allowPrivate && isBlockedDialIP(ip) {
+				return nil, fmt.Errorf("%w: %s resolves to %s", ErrBlockedEndpoint, host, ip)
+			}
+			if network == "tcp4" && ip.To4() == nil {
+				continue
+			}
+			if network == "tcp6" && ip.To4() != nil {
+				continue
+			}
+			allowed = append(allowed, ip)
+		}
+		if len(allowed) == 0 {
+			return nil, fmt.Errorf("%w: %s has no address for %s", ErrBlockedEndpoint, host, network)
+		}
+		var lastErr error
+		for _, ip := range allowed {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			if ctx.Err() != nil {
+				return nil, err
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+}
+
+func resolveDialIPs(ctx context.Context, host string) ([]net.IP, bool, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}, true, nil
+	}
+	addrs, err := providerLookupIP(ctx, host)
+	if err != nil {
+		return nil, false, err
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, addr := range addrs {
+		ips = append(ips, addr.IP)
+	}
+	if len(ips) == 0 {
+		return nil, false, fmt.Errorf("provider host %q resolved to no addresses", host)
+	}
+	return ips, false, nil
+}
+
+func isBlockedDialIP(ip net.IP) bool {
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+func isMetadataDialIP(ip net.IP) bool {
+	for _, raw := range []string{"169.254.169.254", "100.100.100.200", "fd00:ec2::254"} {
+		if ip.Equal(net.ParseIP(raw)) {
+			return true
+		}
+	}
+	return false
 }
 
 // ErrStreamIdle reports an upstream stream that stopped sending bytes. It is
@@ -67,13 +218,13 @@ var ErrStreamIdle = errors.New("upstream stream idle timeout")
 // (half-open TCP, overloaded backend) that would otherwise pin the handler.
 const defaultStreamIdleTimeout = 90 * time.Second
 
-// streamIdleTimeout is a variable so tests can shorten it; production always
-// uses defaultStreamIdleTimeout.
-var streamIdleTimeout = defaultStreamIdleTimeout
-
-// newStreamBody applies the idle guard to an SSE response body.
-func newStreamBody(body io.ReadCloser) io.ReadCloser {
-	return newIdleTimeoutBody(body, streamIdleTimeout)
+// newStreamBody applies the idle guard to an SSE response body. A non-positive
+// timeout keeps the default.
+func newStreamBody(body io.ReadCloser, timeout time.Duration) io.ReadCloser {
+	if timeout <= 0 {
+		timeout = defaultStreamIdleTimeout
+	}
+	return newIdleTimeoutBody(body, timeout)
 }
 
 // idleTimeoutBody closes the underlying stream when no bytes arrive within

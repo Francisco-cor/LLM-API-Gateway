@@ -45,6 +45,11 @@ type Backend interface {
 	Allow(key string) bool
 	AllowN(key string, n int) bool
 	AllowWithLimits(key string, n, requestsPerMinute, burst int) bool
+	// AllowWithLimitsInfo is AllowWithLimits plus the token bucket state needed
+	// for X-RateLimit-* headers: remaining whole requests and the wait until
+	// one request can be admitted (zero when the bucket has capacity).
+	AllowWithLimitsInfo(key string, n, requestsPerMinute, burst int) (allowed bool, remaining int, retryAfter time.Duration)
+	GetLimits() (requestsPerMinute, burst int)
 	RetryAfter(key string) time.Duration
 	RetryAfterWithLimits(key string, requestsPerMinute, burst int) time.Duration
 	UpdateLimits(requestsPerMinute, burst int)
@@ -101,11 +106,18 @@ func (l *Limiter) AllowN(key string, n int) bool {
 // evaluated at request time so hot-reloaded tenant/model limits take effect
 // without creating a second limiter per tenant.
 func (l *Limiter) AllowWithLimits(key string, n, requestsPerMinute, burst int) bool {
+	allowed, _, _ := l.AllowWithLimitsInfo(key, n, requestsPerMinute, burst)
+	return allowed
+}
+
+// AllowWithLimitsInfo is AllowWithLimits with the state used for response
+// headers.
+func (l *Limiter) AllowWithLimitsInfo(key string, n, requestsPerMinute, burst int) (bool, int, time.Duration) {
 	if n <= 0 {
 		n = 1
 	}
 	if requestsPerMinute <= 0 || burst <= 0 || len(key) > MaxIdentityBytes {
-		return false
+		return false, 0, time.Second
 	}
 	rate := float64(requestsPerMinute) / 60.0
 	maxTokens := float64(burst)
@@ -116,10 +128,22 @@ func (l *Limiter) AllowWithLimits(key string, n, requestsPerMinute, burst int) b
 
 	b := l.refillLocked(sh, key, rate, maxTokens)
 	if b.tokens < float64(n) {
-		return false
+		return false, int(math.Floor(b.tokens)), waitForToken(b.tokens, rate)
 	}
 	b.tokens -= float64(n)
-	return true
+	return true, int(math.Floor(b.tokens)), waitForToken(b.tokens, rate)
+}
+
+// waitForToken is zero when at least one request is available and otherwise
+// the time until the bucket refills to one token.
+func waitForToken(tokens, rate float64) time.Duration {
+	if tokens >= 1 {
+		return 0
+	}
+	if rate <= 0 {
+		return time.Second
+	}
+	return time.Duration((1 - tokens) / rate * float64(time.Second))
 }
 
 // UpdateLimits atomically updates rate and burst (for hot-reload via admin).

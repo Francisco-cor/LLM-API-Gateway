@@ -14,6 +14,7 @@ import (
 
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/ledger"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
@@ -46,6 +47,7 @@ type EmbeddingsHandler struct {
 	cache         cache.Cache
 	cacheTTL      time.Duration
 	cacheMaxTTL   time.Duration
+	ledger        *ledger.Writer
 }
 
 func NewEmbeddingsHandler(registry *Registry, fallbackChain []string, log *slog.Logger) *EmbeddingsHandler {
@@ -95,6 +97,19 @@ func (h *EmbeddingsHandler) SetCacheMaxTTL(max time.Duration) {
 	h.mu.Lock()
 	h.cacheMaxTTL = max
 	h.mu.Unlock()
+}
+
+// SetLedger installs the append-only usage ledger. A nil writer disables it.
+func (h *EmbeddingsHandler) SetLedger(writer *ledger.Writer) {
+	h.mu.Lock()
+	h.ledger = writer
+	h.mu.Unlock()
+}
+
+func (h *EmbeddingsHandler) ledgerWriter() *ledger.Writer {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.ledger
 }
 
 func (h *EmbeddingsHandler) getCache() (cache.Cache, time.Duration, time.Duration) {
@@ -191,6 +206,7 @@ func (h *EmbeddingsHandler) breakerFor(name string) *resilience.Breaker {
 }
 
 func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	startedAt := time.Now()
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
@@ -256,6 +272,13 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Gateway-Provider", "cache")
 			metrics.CacheHits.WithLabelValues("hit").Inc()
 			metrics.CacheSize.Set(float64(cached.Stats().Size))
+			if writer := h.ledgerWriter(); writer != nil {
+				event := newUsageEvent(r, startedAt)
+				event.Provider = "cache"
+				event.Model = req.Model
+				event.CacheHit = true
+				writer.Record(event)
+			}
 			_, _ = w.Write(data)
 			return
 		}
@@ -337,12 +360,14 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	metrics.ObserveTokens(provName, actualTokens, 0)
 	metrics.CircuitState.WithLabelValues(provName).Set(float64(h.breakerFor(provName).StateReadOnly()))
 
+	costUSD := 0.0
 	if h.budgetMgr != nil {
 		estimate, estimateErr := h.budgetMgr.CostForEmbedding(provName, req.Model, actualTokens)
 		if estimateErr != nil {
 			h.log.Warn("embedding price unavailable after dispatch; using fallback estimate", "provider", provName, "model", req.Model, "error", estimateErr)
 			estimate.USD = h.budgetMgr.CostForTokens(actualTokens)
 		}
+		costUSD = estimate.USD
 		metrics.ObserveCost(provName, req.Model, estimate.USD, estimate.Known)
 		if budgetReservation != nil {
 			if err := budgetReservation.CommitWithRetry(actualTokens, estimate.USD, 3); err != nil {
@@ -350,6 +375,15 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			budgetCommitted = true
 		}
+	}
+	if writer := h.ledgerWriter(); writer != nil {
+		event := newUsageEvent(r, startedAt)
+		event.Provider = provName
+		event.Model = req.Model
+		event.PromptTokens = actualTokens
+		event.TotalTokens = actualTokens
+		event.CostUSD = costUSD
+		writer.Record(event)
 	}
 	h.log.Info("embeddings", "model", req.Model, "provider", provName, "request_id", requestID, "input_count", len(resp.Data))
 

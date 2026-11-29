@@ -55,3 +55,57 @@ func TestRateLimitWithEnabledCanToggle(t *testing.T) {
 		t.Fatalf("re-disabled limiter: status=%d nextCalls=%d", w.Code, nextCalls)
 	}
 }
+
+func TestRateLimitHeadersOnAllowedAndRejected(t *testing.T) {
+	limiter := ratelimit.New(60, 2)
+	defer limiter.Close()
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	h := RateLimitWithEnabled(limiter, nil, nil, next)
+
+	request := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+		return rec
+	}
+
+	first := request()
+	if first.Code != http.StatusNoContent {
+		t.Fatalf("first status = %d", first.Code)
+	}
+	if got := first.Header().Get("X-RateLimit-Limit"); got != "60" {
+		t.Fatalf("X-RateLimit-Limit = %q, want 60", got)
+	}
+	if got := first.Header().Get("X-RateLimit-Remaining"); got != "1" {
+		t.Fatalf("first X-RateLimit-Remaining = %q, want 1", got)
+	}
+	if got := first.Header().Get("X-RateLimit-Reset"); got != "0" {
+		t.Fatalf("first X-RateLimit-Reset = %q, want 0", got)
+	}
+
+	second := request()
+	if second.Code != http.StatusNoContent {
+		t.Fatalf("second status = %d", second.Code)
+	}
+	if got := second.Header().Get("X-RateLimit-Remaining"); got != "0" {
+		t.Fatalf("second X-RateLimit-Remaining = %q, want 0", got)
+	}
+
+	third := request()
+	if third.Code != http.StatusTooManyRequests {
+		t.Fatalf("third status = %d, want 429", third.Code)
+	}
+	if got := third.Header().Get("X-RateLimit-Limit"); got != "60" {
+		t.Fatalf("rejection X-RateLimit-Limit = %q, want 60", got)
+	}
+	if got := third.Header().Get("X-RateLimit-Remaining"); got != "0" {
+		t.Fatalf("rejection X-RateLimit-Remaining = %q, want 0", got)
+	}
+	if got := third.Header().Get("X-RateLimit-Reset"); got != "1" {
+		t.Fatalf("rejection X-RateLimit-Reset = %q, want 1", got)
+	}
+	if got := third.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("Retry-After = %q, want 1", got)
+	}
+}

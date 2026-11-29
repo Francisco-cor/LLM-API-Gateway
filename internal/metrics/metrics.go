@@ -80,6 +80,35 @@ var (
 		Help:    "Duration of streamed responses",
 		Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300},
 	}, []string{"provider"})
+
+	// LedgerEvents follows the append-only usage ledger: queued, written,
+	// dropped (queue full), rejected (writer closed), failed (sink gave up).
+	LedgerEvents = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "gateway_ledger_events_total",
+		Help: "Usage ledger events by outcome",
+	}, []string{"result"})
+
+	LedgerQueueDepth = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "gateway_ledger_queue_depth",
+		Help: "Usage ledger events waiting in the bounded queue",
+	})
+
+	LedgerWriteErrors = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "gateway_ledger_write_errors_total",
+		Help: "Failed usage ledger batch writes (including retries)",
+	})
+
+	LedgerWriteDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "gateway_ledger_write_seconds",
+		Help:    "Latency of one usage ledger batch write attempt",
+		Buckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5},
+	})
+
+	LedgerBatchSize = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "gateway_ledger_batch_size",
+		Help:    "Events per successfully written usage ledger batch",
+		Buckets: []float64{1, 5, 10, 25, 50, 100, 200, 500, 1000},
+	})
 )
 
 func ObserveTokens(provider string, prompt, completion int) {

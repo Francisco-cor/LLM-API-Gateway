@@ -35,17 +35,25 @@ type Anthropic struct {
 	models       []string
 	client       *http.Client
 	streamClient *http.Client
+	streamIdle   time.Duration
 }
 
 func NewAnthropic(apiKey, baseURL string, timeout time.Duration, models []string) *Anthropic {
+	return NewAnthropicWithOptions(apiKey, baseURL, timeout, models, HTTPOptions{})
+}
+
+// NewAnthropicWithOptions builds the adapter with an explicit dial policy and
+// stream idle timeout.
+func NewAnthropicWithOptions(apiKey, baseURL string, timeout time.Duration, models []string, opts HTTPOptions) *Anthropic {
 	base, baseErr := normalizeBaseURL(baseURL)
 	return &Anthropic{
 		apiKey:       apiKey,
 		baseURL:      base,
 		baseErr:      baseErr,
 		models:       models,
-		client:       newHTTPClient(timeout),
-		streamClient: newStreamHTTPClient(),
+		client:       newHTTPClient(timeout, opts),
+		streamClient: newStreamHTTPClient(opts),
+		streamIdle:   opts.streamIdle(),
 	}
 }
 
@@ -86,11 +94,7 @@ func (a *Anthropic) Send(ctx context.Context, req ChatRequest) (ChatResponse, er
 
 	resp, err := a.client.Do(httpReq)
 	if err != nil {
-		return ChatResponse{}, &ProviderError{
-			ProviderName: a.Name(),
-			Message:      err.Error(),
-			Retryable:    true,
-		}
+		return ChatResponse{}, newTransportError(a.Name(), err)
 	}
 	defer resp.Body.Close()
 
@@ -158,7 +162,7 @@ func (a *Anthropic) SendStream(ctx context.Context, req ChatRequest) (<-chan Str
 
 		resp, err := a.streamClient.Do(httpReq)
 		if err != nil {
-			errCh <- &ProviderError{ProviderName: a.Name(), Message: err.Error(), Retryable: true}
+			errCh <- newTransportError(a.Name(), err)
 			return
 		}
 		defer resp.Body.Close()
@@ -217,7 +221,7 @@ func (a *Anthropic) SendStream(ctx context.Context, req ChatRequest) (<-chan Str
 			})
 		}
 
-		streamBody := newStreamBody(resp.Body)
+		streamBody := newStreamBody(resp.Body, a.streamIdle)
 		defer streamBody.Close()
 		reader := newSSEReader(streamBody)
 		sawStop := false

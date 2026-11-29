@@ -25,6 +25,7 @@ import (
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/idempotency"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/ledger"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/logger"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/pricing"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
@@ -75,6 +76,40 @@ func main() {
 			defer cancel()
 			_ = shutdownTracing(ctx)
 		}()
+	}
+
+	// Usage ledger (append-only, asynchronous). It is wired before handlers so
+	// the first request can already be recorded. Setup failure is fatal: a
+	// money/audit path must not silently run without its store.
+	var ledgerWriter *ledger.Writer
+	if cfg.Ledger.Enabled {
+		ledgerCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ledgerSink, ledgerErr := ledger.OpenPostgres(ledgerCtx, cfg.Ledger.PostgresURL)
+		if ledgerErr == nil {
+			ledgerErr = ledgerSink.Migrate(ledgerCtx)
+		}
+		cancel()
+		if ledgerErr != nil {
+			log.Error("usage ledger setup failed", "error", ledgerErr)
+			os.Exit(1)
+		}
+		ledgerWriter = ledger.NewWriter(ledgerSink, log, ledger.Options{
+			QueueSize:     cfg.Ledger.QueueSize,
+			BatchSize:     cfg.Ledger.BatchSize,
+			FlushInterval: cfg.Ledger.FlushInterval,
+			WriteTimeout:  cfg.Ledger.WriteTimeout,
+			MaxAttempts:   cfg.Ledger.MaxAttempts,
+			RetryDelay:    cfg.Ledger.RetryDelay,
+		})
+		defer func() {
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer shutdownCancel()
+			if err := ledgerWriter.Close(shutdownCtx); err != nil {
+				log.Warn("usage ledger shutdown incomplete", "error", err)
+			}
+			ledgerSink.Close()
+		}()
+		log.Info("usage ledger enabled", "queue_size", cfg.Ledger.QueueSize, "batch_size", cfg.Ledger.BatchSize)
 	}
 
 	providers, err := buildProviders(cfg, log)
@@ -180,6 +215,8 @@ func main() {
 	embedHandler := proxy.NewEmbeddingsHandlerWithCache(registry, cfg.FallbackChain, log, limiter, overrideStore, cfg.RateLimit.Enabled && cfg.RateLimit.TokenAware, retryCfg, circuitCfg, budgetMgr, cacheInst, cfg.Cache.TTL)
 	handlerOpts.SetTokenLimits(cfg.RateLimit.TokensPerMinute, cfg.RateLimit.TokenBurst)
 	embedHandler.SetTokenLimits(cfg.RateLimit.TokensPerMinute, cfg.RateLimit.TokenBurst)
+	handlerOpts.SetLedger(ledgerWriter)
+	embedHandler.SetLedger(ledgerWriter)
 	handlerOpts.SetCacheMaxTTL(cfg.Cache.MaxTTL)
 	embedHandler.SetCacheMaxTTL(cfg.Cache.MaxTTL)
 	mux.Handle("POST /v1/chat/completions", handlerOpts)
@@ -804,34 +841,42 @@ func buildProviders(cfg *config.Config, log *slog.Logger) ([]provider.Provider, 
 			// config layer has already filled the historical /chat/completions,
 			// /embeddings, /models and /models health defaults.
 			p = provider.NewOpenAICompatible(provider.OpenAICompatibleOptions{
-				Name:           name,
-				APIKey:         pc.APIKey,
-				BaseURL:        pc.BaseURL,
-				Timeout:        pc.Timeout,
-				Models:         pc.Models,
-				AuthType:       pc.Auth.Type,
-				AuthHeader:     pc.Auth.Header,
-				AuthScheme:     pc.Auth.Scheme,
-				Headers:        pc.Headers,
-				Query:          pc.Query,
-				ChatPath:       pc.Paths.Chat,
-				EmbeddingsPath: pc.Paths.Embeddings,
-				ModelsPath:     pc.Paths.Models,
-				HealthPath:     pc.Paths.Health,
-				Discover:       discoveryEnabled(pc),
+				Name:              name,
+				APIKey:            pc.APIKey,
+				BaseURL:           pc.BaseURL,
+				Timeout:           pc.Timeout,
+				Models:            pc.Models,
+				AuthType:          pc.Auth.Type,
+				AuthHeader:        pc.Auth.Header,
+				AuthScheme:        pc.Auth.Scheme,
+				Headers:           pc.Headers,
+				Query:             pc.Query,
+				ChatPath:          pc.Paths.Chat,
+				EmbeddingsPath:    pc.Paths.Embeddings,
+				ModelsPath:        pc.Paths.Models,
+				HealthPath:        pc.Paths.Health,
+				Discover:          discoveryEnabled(pc),
+				AllowPrivate:      pc.AllowPrivate,
+				StreamIdleTimeout: pc.StreamIdleTimeout,
 			})
 		case "anthropic":
 			if fields := nativeIgnoredFields(pc); len(fields) > 0 {
 				log.Warn("native adapter ignores configured endpoint wiring",
 					"provider", name, "type", pc.ResolvedType(), "fields", strings.Join(fields, ", "))
 			}
-			p = provider.NewAnthropic(pc.APIKey, pc.BaseURL, pc.Timeout, pc.Models)
+			p = provider.NewAnthropicWithOptions(pc.APIKey, pc.BaseURL, pc.Timeout, pc.Models, provider.HTTPOptions{
+				AllowPrivate:      pc.AllowPrivate,
+				StreamIdleTimeout: pc.StreamIdleTimeout,
+			})
 		case "gemini":
 			if fields := nativeIgnoredFields(pc); len(fields) > 0 {
 				log.Warn("native adapter ignores configured endpoint wiring",
 					"provider", name, "type", pc.ResolvedType(), "fields", strings.Join(fields, ", "))
 			}
-			p = provider.NewGemini(pc.APIKey, pc.BaseURL, pc.Timeout, pc.Models)
+			p = provider.NewGeminiWithOptions(pc.APIKey, pc.BaseURL, pc.Timeout, pc.Models, provider.HTTPOptions{
+				AllowPrivate:      pc.AllowPrivate,
+				StreamIdleTimeout: pc.StreamIdleTimeout,
+			})
 		default:
 			return nil, fmt.Errorf("provider %q has unsupported type %q; accepted type values: %s",
 				name, pc.ResolvedType(), strings.Join(acceptedProviderTypes, ", "))

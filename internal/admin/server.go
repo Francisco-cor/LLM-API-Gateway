@@ -706,6 +706,9 @@ func redactConfig(cfg *config.Config) *config.Config {
 	if out.RateLimit.RedisURL != "" {
 		out.RateLimit.RedisURL = "***"
 	}
+	if out.Ledger.PostgresURL != "" {
+		out.Ledger.PostgresURL = "***"
+	}
 	if out.Auth.KeyPepper != "" {
 		out.Auth.KeyPepper = "***"
 	}

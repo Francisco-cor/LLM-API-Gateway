@@ -16,6 +16,7 @@ import (
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/ledger"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/pricing"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
@@ -83,6 +84,7 @@ type Handler struct {
 	cache         cache.Cache
 	cacheTTL      time.Duration
 	cacheMaxTTL   time.Duration
+	ledger        *ledger.Writer
 
 	streamFirstChunk time.Duration
 	streamIdle       time.Duration
@@ -251,6 +253,19 @@ func (h *Handler) SetCacheMaxTTL(max time.Duration) {
 	h.mu.Unlock()
 }
 
+// SetLedger installs the append-only usage ledger. A nil writer disables it.
+func (h *Handler) SetLedger(writer *ledger.Writer) {
+	h.mu.Lock()
+	h.ledger = writer
+	h.mu.Unlock()
+}
+
+func (h *Handler) ledgerWriter() *ledger.Writer {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.ledger
+}
+
 // getFallbackChain returns a copy under RLock.
 func (h *Handler) tokenLimits() (int, int) {
 	h.mu.RLock()
@@ -343,6 +358,7 @@ func (h *Handler) breakerFor(name string) *resilience.Breaker {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	startedAt := time.Now()
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodySize)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -410,10 +426,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var semanticNamespace string
 	cached, ttl, maxTTL := h.getCache()
 	useCache := cached != nil && !req.Stream && r.Header.Get("X-Cache-Skip") != "true"
+	recordCacheHit := func() {
+		writer := h.ledgerWriter()
+		if writer == nil {
+			return
+		}
+		event := newUsageEvent(r, startedAt)
+		event.Provider = "cache"
+		event.Model = req.Model
+		event.CacheHit = true
+		writer.Record(event)
+	}
 	if useCache {
 		cacheTTL = h.resolveCacheTTL(r, ttl, maxTTL)
 		cacheKey = cache.BuildKeyForIdentity(req, r.Header.Get("Authorization"))
 		if data, ok := cached.Get(cacheKey); ok {
+			recordCacheHit()
 			h.serveCacheHit(w, req, requestID, data)
 			return
 		}
@@ -422,6 +450,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			data, vector, hit := semantic.LookupWithVector(ctx, semanticNamespace, cache.SemanticQuery(req))
 			semanticVector = vector
 			if hit {
+				recordCacheHit()
 				h.serveCacheHit(w, req, requestID, data)
 				return
 			}
@@ -447,13 +476,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer span.End()
 
 	if req.Stream {
-		started, usage, effectiveModel := h.handleStream(w, r, req, requestID, ctx)
+		started, usage, effectiveModel, providerName := h.handleStream(w, r, req, requestID, ctx)
 		span.SetAttributes(
 			attribute.String("model.effective", effectiveModel),
 			attribute.Int("tokens.prompt", usage.PromptTokens),
 			attribute.Int("tokens.completion", usage.CompletionTokens),
 		)
-		h.finishStreamBudget(tenant, budgetReservation, started, usage, effectiveModel, estimatedTokens, estimatedUSD)
+		tokens, usd := h.finishStreamBudget(tenant, budgetReservation, started, usage, effectiveModel, estimatedTokens, estimatedUSD, providerName)
+		if started {
+			if writer := h.ledgerWriter(); writer != nil {
+				event := newUsageEvent(r, startedAt)
+				event.Provider = providerName
+				event.Model = req.Model
+				event.PromptTokens = usage.PromptTokens
+				event.CompletionTokens = usage.CompletionTokens
+				event.TotalTokens = tokens
+				event.CostUSD = usd
+				event.Stream = true
+				writer.Record(event)
+			}
+		}
 		return
 	}
 	budgetCommitted := false
@@ -519,8 +561,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// metrics + cache store
 	metrics.ObserveTokens(providerName, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
 	metrics.CircuitState.WithLabelValues(providerName).Set(float64(h.breakerFor(providerName).StateReadOnly()))
+	actualUSD := 0.0
 	if h.budgetMgr != nil {
-		actualUSD, pricingKnown := h.chatCostUSD(providerName, req.Model, resp.Usage)
+		var pricingKnown bool
+		actualUSD, pricingKnown = h.chatCostUSD(providerName, req.Model, resp.Usage)
 		metrics.ObserveCost(providerName, req.Model, actualUSD, pricingKnown)
 		if budgetReservation != nil {
 			if err := budgetReservation.CommitWithRetry(resp.Usage.TotalTokens, actualUSD, 3); err != nil {
@@ -528,6 +572,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			budgetCommitted = true
 		}
+	}
+	if writer := h.ledgerWriter(); writer != nil {
+		total := resp.Usage.TotalTokens
+		if total == 0 {
+			total = resp.Usage.PromptTokens + resp.Usage.CompletionTokens
+		}
+		event := newUsageEvent(r, startedAt)
+		event.Provider = providerName
+		event.Model = req.Model
+		event.PromptTokens = resp.Usage.PromptTokens
+		event.CompletionTokens = resp.Usage.CompletionTokens
+		event.TotalTokens = total
+		event.CostUSD = actualUSD
+		writer.Record(event)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Gateway-Provider", providerName)
@@ -683,20 +741,19 @@ func (h *Handler) reserveChatBudget(tenant string, req provider.ChatRequest) (*b
 // estimate: the stream may have produced billable tokens, so cancelling would
 // under-charge, and we have no better number to use. The warning is deliberate
 // so this path is visible in production.
-func (h *Handler) finishStreamBudget(tenant string, reservation *budget.Reservation, started bool, usage provider.Usage, effectiveModel string, estimatedTokens int, estimatedUSD float64) {
-	if reservation == nil {
-		return
-	}
+func (h *Handler) finishStreamBudget(tenant string, reservation *budget.Reservation, started bool, usage provider.Usage, effectiveModel string, estimatedTokens int, estimatedUSD float64, providerName string) (int, float64) {
 	if !started {
-		reservation.Cancel()
-		return
+		if reservation != nil {
+			reservation.Cancel()
+		}
+		return 0, 0
 	}
 	tokens := usage.TotalTokens
 	usd := estimatedUSD
 	if tokens > 0 {
 		usd = 0
 		if h.budgetMgr != nil {
-			usd, _ = h.chatCostUSD("", effectiveModel, usage)
+			usd, _ = h.chatCostUSD(providerName, effectiveModel, usage)
 		}
 	} else {
 		tokens = estimatedTokens
@@ -706,9 +763,12 @@ func (h *Handler) finishStreamBudget(tenant string, reservation *budget.Reservat
 			"estimated_tokens", estimatedTokens,
 		)
 	}
-	if err := reservation.CommitWithRetry(tokens, usd, 3); err != nil {
-		h.log.Warn("stream budget adjustment exceeded estimate", "tenant", tenant, "error", err)
+	if reservation != nil {
+		if err := reservation.CommitWithRetry(tokens, usd, 3); err != nil {
+			h.log.Warn("stream budget adjustment exceeded estimate", "tenant", tenant, "error", err)
+		}
 	}
+	return tokens, usd
 }
 
 // chatCostUSD prices chat usage, splitting provider cache hits out of the
@@ -781,18 +841,18 @@ func writeBudgetError(w http.ResponseWriter, err error) {
 // last provider-reported usage, and the model actually sent upstream (after
 // fallback remapping). Billing must use that model, not the one the client
 // asked for.
-func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provider.ChatRequest, requestID string, ctx context.Context) (started bool, usage provider.Usage, effectiveModel string) {
+func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provider.ChatRequest, requestID string, ctx context.Context) (started bool, usage provider.Usage, effectiveModel string, providerName string) {
 	primary, err := h.registry.ResolveForChat(req.Model, capability.ChatRequirements(req))
 	if err != nil {
 		writeDispatchError(w, err)
-		return false, usage, req.Model
+		return false, usage, req.Model, providerName
 	}
 	effectiveModel = req.Model
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "server_error", "streaming not supported")
-		return false, usage, effectiveModel
+		return false, usage, effectiveModel, providerName
 	}
 
 	// Billing needs the provider's real completion count. Without an explicit
@@ -808,10 +868,11 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 		metrics.ProviderErrors.WithLabelValues(primary.Name(), providerErrorCode(err)).Inc()
 		propagateRetryAfter(w, err)
 		writeDispatchError(w, err)
-		return false, usage, effectiveModel
+		return false, usage, effectiveModel, providerName
 	}
 	defer session.cancel()
 	effectiveModel = session.model
+	providerName = session.provider.Name()
 
 	// The breaker permission acquired by openStream stays held until the
 	// stream reaches a terminal outcome. Settling on the first chunk (the
@@ -850,7 +911,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 	if err := extendDeadline(); err != nil {
 		h.log.Error("cannot set stream write deadline", "provider", session.provider.Name(), "request_id", requestID, "error", err)
 		writeError(w, http.StatusInternalServerError, "server_error", "cannot configure stream write deadline")
-		return false, usage, effectiveModel
+		return false, usage, effectiveModel, providerName
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -934,7 +995,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 		observeChunk(*session.first)
 		if err := writeChunk(*session.first); err != nil {
 			outcome = streamOutcomeCancel
-			return true, usage, effectiveModel
+			return true, usage, effectiveModel, providerName
 		}
 		recordTTFT()
 		resetIdle()
@@ -950,7 +1011,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			observeChunk(chunk)
 			if err := writeChunk(chunk); err != nil {
 				outcome = streamOutcomeCancel
-				return true, usage, effectiveModel
+				return true, usage, effectiveModel, providerName
 			}
 			recordTTFT()
 			resetIdle()
@@ -964,7 +1025,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			}
 			if errors.Is(streamErr, context.Canceled) || ctx.Err() != nil {
 				outcome = streamOutcomeCancel
-				return true, usage, effectiveModel
+				return true, usage, effectiveModel, providerName
 			}
 			outcome = streamOutcomeFailure
 			metrics.ProviderErrors.WithLabelValues(session.provider.Name(), providerErrorCode(streamErr)).Inc()
@@ -979,7 +1040,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			}})
 			_ = writeEvent("error", payload)
 			session.cancel()
-			return true, usage, effectiveModel
+			return true, usage, effectiveModel, providerName
 		case <-idleTimer.C:
 			metrics.ProviderErrors.WithLabelValues(session.provider.Name(), "timeout").Inc()
 			h.log.Error("stream idle timeout", "provider", session.provider.Name(), "request_id", requestID, "idle_timeout", idleTimeout)
@@ -991,11 +1052,11 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			_ = writeEvent("error", payload)
 			session.cancel()
 			outcome = streamOutcomeFailure
-			return true, usage, effectiveModel
+			return true, usage, effectiveModel, providerName
 		case <-ctx.Done():
 			outcome = streamOutcomeCancel
 			session.cancel()
-			return true, usage, effectiveModel
+			return true, usage, effectiveModel, providerName
 		}
 	}
 
@@ -1016,13 +1077,13 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 		}})
 		_ = writeEvent("error", payload)
 		outcome = streamOutcomeFailure
-		return true, usage, effectiveModel
+		return true, usage, effectiveModel, providerName
 	}
 
 	_ = writeEvent("", []byte("[DONE]"))
 	outcome = streamOutcomeSuccess
 	h.log.Info("stream completed", "model", req.Model, "provider", session.provider.Name(), "request_id", requestID)
-	return true, usage, effectiveModel
+	return true, usage, effectiveModel, providerName
 }
 
 // providerErrorCode derives a stable metric/error code from a provider error.

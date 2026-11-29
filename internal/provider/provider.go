@@ -69,11 +69,17 @@ type ProviderError struct {
 	Message      string
 	Retryable    bool
 	RetryAfter   time.Duration
+	// Cause preserves the transport error so callers can classify it (for
+	// example, a refused redirect is not retryable).
+	Cause error
 }
 
 func (e *ProviderError) Error() string {
 	return fmt.Sprintf("[%s] %s (HTTP %d)", e.ProviderName, e.Message, e.StatusCode)
 }
+
+// Unwrap exposes the underlying transport error to errors.Is/As.
+func (e *ProviderError) Unwrap() error { return e.Cause }
 
 // IsRetryable reports whether err signals that another provider should be tried.
 func IsRetryable(err error) bool {

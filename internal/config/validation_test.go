@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func unsetEnv(t *testing.T, key string) {
@@ -225,5 +226,93 @@ func TestProviderAuthNoneAllowsEmptyKey(t *testing.T) {
 	}
 	if p.APIKey != "" {
 		t.Fatalf("api_key = %q, want empty", p.APIKey)
+	}
+}
+
+func TestProviderStreamIdleTimeoutParsed(t *testing.T) {
+	cfg, err := loadConfigYAML(t, "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n    stream_idle_timeout: 45s\n")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.Providers["foo"].StreamIdleTimeout; got != 45*time.Second {
+		t.Fatalf("stream_idle_timeout = %v, want 45s", got)
+	}
+}
+
+func TestProviderStreamIdleTimeoutBounds(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{"negative", "-1s", "must be >= 0"},
+		{"above maximum", "16m", "must be <="},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			providers := "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n    stream_idle_timeout: " + tc.value + "\n"
+			_, err := loadConfigYAML(t, providers)
+			if err == nil {
+				t.Fatalf("stream_idle_timeout %s was accepted", tc.value)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLedgerConfigValidation(t *testing.T) {
+	valid := LedgerConfig{
+		Enabled:       true,
+		PostgresURL:   "postgres://user:pass@db.example:5432/gateway?sslmode=require",
+		QueueSize:     100,
+		BatchSize:     10,
+		FlushInterval: time.Second,
+		WriteTimeout:  5 * time.Second,
+		MaxAttempts:   3,
+		RetryDelay:    500 * time.Millisecond,
+	}
+	if err := valid.validate(); err != nil {
+		t.Fatalf("valid ledger config rejected: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*LedgerConfig)
+		want   string
+	}{
+		{"missing url", func(l *LedgerConfig) { l.PostgresURL = "" }, "postgres_url is required"},
+		{"unresolved env", func(l *LedgerConfig) { l.PostgresURL = "${LEDGER_POSTGRES_URL}" }, "unset environment variable"},
+		{"bad scheme", func(l *LedgerConfig) { l.PostgresURL = "mysql://db/gateway" }, "postgres:// or postgresql://"},
+		{"batch above queue", func(l *LedgerConfig) { l.BatchSize = l.QueueSize + 1 }, "batch_size"},
+		{"flush too long", func(l *LedgerConfig) { l.FlushInterval = 2 * time.Minute }, "flush_interval"},
+		{"too many attempts", func(l *LedgerConfig) { l.MaxAttempts = 11 }, "max_attempts"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := valid
+			tc.mutate(&cfg)
+			err := cfg.validate()
+			if err == nil {
+				t.Fatalf("invalid ledger config accepted: %+v", cfg)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestLedgerRequiresRestartButDoesNotBlockOtherReloads(t *testing.T) {
+	prev := &Config{Ledger: LedgerConfig{Enabled: true, PostgresURL: "postgres://db/one"}}
+	next := &Config{Ledger: LedgerConfig{Enabled: true, PostgresURL: "postgres://db/two"}}
+	warnings := next.DeferredRestartFields(prev)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "ledger") {
+		t.Fatalf("warnings = %v, want one ledger restart warning", warnings)
+	}
+	next.ApplyReloadable(prev)
+	if next.Ledger != prev.Ledger {
+		t.Fatalf("ledger was not kept at the running value: %+v", next.Ledger)
 	}
 }

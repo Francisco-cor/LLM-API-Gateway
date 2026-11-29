@@ -31,17 +31,25 @@ type Gemini struct {
 	models       []string
 	client       *http.Client
 	streamClient *http.Client
+	streamIdle   time.Duration
 }
 
 func NewGemini(apiKey, baseURL string, timeout time.Duration, models []string) *Gemini {
+	return NewGeminiWithOptions(apiKey, baseURL, timeout, models, HTTPOptions{})
+}
+
+// NewGeminiWithOptions builds the adapter with an explicit dial policy and
+// stream idle timeout.
+func NewGeminiWithOptions(apiKey, baseURL string, timeout time.Duration, models []string, opts HTTPOptions) *Gemini {
 	base, baseErr := normalizeBaseURL(baseURL)
 	return &Gemini{
 		apiKey:       apiKey,
 		baseURL:      base,
 		baseErr:      baseErr,
 		models:       models,
-		client:       newHTTPClient(timeout),
-		streamClient: newStreamHTTPClient(),
+		client:       newHTTPClient(timeout, opts),
+		streamClient: newStreamHTTPClient(opts),
+		streamIdle:   opts.streamIdle(),
 	}
 }
 
@@ -97,11 +105,7 @@ func (g *Gemini) Send(ctx context.Context, req ChatRequest) (ChatResponse, error
 
 	resp, err := g.client.Do(httpReq)
 	if err != nil {
-		return ChatResponse{}, &ProviderError{
-			ProviderName: g.Name(),
-			Message:      err.Error(),
-			Retryable:    true,
-		}
+		return ChatResponse{}, newTransportError(g.Name(), err)
 	}
 	defer resp.Body.Close()
 
@@ -171,7 +175,7 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 
 		resp, err := g.streamClient.Do(httpReq)
 		if err != nil {
-			errCh <- &ProviderError{ProviderName: g.Name(), Message: err.Error(), Retryable: true}
+			errCh <- newTransportError(g.Name(), err)
 			return
 		}
 		defer resp.Body.Close()
@@ -221,7 +225,7 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 			})
 		}
 
-		streamBody := newStreamBody(resp.Body)
+		streamBody := newStreamBody(resp.Body, g.streamIdle)
 		defer streamBody.Close()
 		reader := newSSEReader(streamBody)
 		for {
@@ -515,7 +519,7 @@ func (g *Gemini) postEmbedding(ctx context.Context, endpoint string, body []byte
 	httpReq.Header.Set("x-goog-api-key", g.apiKey)
 	resp, err := g.client.Do(httpReq)
 	if err != nil {
-		return nil, &ProviderError{ProviderName: g.Name(), Message: err.Error(), Retryable: true}
+		return nil, newTransportError(g.Name(), err)
 	}
 	defer resp.Body.Close()
 	data, err := readProviderResponse(resp.Body)
