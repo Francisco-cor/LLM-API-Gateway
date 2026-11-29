@@ -343,7 +343,7 @@ CI runs tests with `-race`, measures coverage with `-coverpkg=./...`, enforces a
 
 ## Comparison (honest)
 
-| | This gateway `v1.1.1` | LiteLLM Proxy | Portkey / hosted gateways |
+| | This gateway `v1.2.0` | LiteLLM Proxy | Portkey / hosted gateways |
 |---|---|---|---|
 | Language / deploy | Go single binary + Redis | Python; Postgres/Redis; container | Hosted/self-hosted hybrid |
 | OpenAI compatibility | Chat, embeddings, models, SSE, tools, `json_schema` passthrough | Broad, many endpoints | Broad |
