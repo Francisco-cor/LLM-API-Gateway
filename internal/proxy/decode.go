@@ -30,11 +30,11 @@ func decodeSingleJSON(body []byte, dst any) error {
 	return nil
 }
 
-// decodeChatRequest decodes a chat request without leaning on
-// ChatMessage.UnmarshalJSON, which is strict by design (it is used on the
-// control plane and for cache key canonicalization). The data plane mirrors the
-// wire shape but ignores unknown message fields, so a new OpenAI message
-// attribute does not turn a valid request into a 400.
+// decodeChatRequest decodes a chat request through a dedicated wire shape
+// rather than ChatMessage.UnmarshalJSON, keeping request acceptance independent
+// of how upstream responses are decoded. The data plane mirrors the wire shape
+// but ignores unknown message fields, so a new OpenAI message attribute does
+// not turn a valid request into a 400.
 func decodeChatRequest(body []byte) (provider.ChatRequest, error) {
 	var wire chatRequestWire
 	if err := decodeSingleJSON(body, &wire); err != nil {

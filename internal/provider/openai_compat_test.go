@@ -602,3 +602,58 @@ func TestNewOpenAILegacyWire(t *testing.T) {
 		t.Errorf("health request = %s auth=%q", health.path, health.header.Get("Authorization"))
 	}
 }
+
+func TestOpenAICompatibleToleratesMessageExtensions(t *testing.T) {
+	const body = `{"id":"chatcmpl-ext","object":"chat.completion","created":1700000000,"model":"gpt-test","choices":[{"index":0,"message":{"role":"assistant","content":"ok","reasoning_content":"checked the docs","annotations":[{"type":"url_citation","url":"https://example.test/doc"}],"provider_specific_fields":{"cached":true}},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+	srv, _ := captureCompatRequest(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	})
+	p := NewOpenAICompatible(OpenAICompatibleOptions{
+		Name:     "compatible",
+		APIKey:   "secret",
+		BaseURL:  srv.URL,
+		Timeout:  time.Second,
+		ChatPath: "/chat/completions",
+	})
+
+	resp, err := p.Send(context.Background(), ChatRequest{
+		Model:    "gpt-test",
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("Send rejected a response with extra message fields: %v", err)
+	}
+	message := resp.Choices[0].Message
+	if message.Content != "ok" || message.ReasoningContent != "checked the docs" {
+		t.Errorf("message = %+v", message)
+	}
+	if len(message.Annotations) != 1 {
+		t.Fatalf("annotations = %v, want one entry", message.Annotations)
+	}
+}
+
+func TestOpenAICompatibleStreamPreservesReasoningContent(t *testing.T) {
+	srv, _ := captureProviderRequest(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w, "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"step one\",\"annotations\":[{\"type\":\"url_citation\"}]}}]}\n\ndata: [DONE]\n\n")
+	})
+	p := NewOpenAI("secret", srv.URL, time.Second, nil)
+	chunks, errs := p.SendStream(context.Background(), ChatRequest{
+		Model:    "gpt-test",
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	got, err := collectStream(t, chunks, errs)
+	if err != nil {
+		t.Fatalf("stream aborted on a reasoning delta: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("chunks = %d, want 1", len(got))
+	}
+	delta := got[0].Choices[0].Delta
+	if delta.ReasoningContent != "step one" {
+		t.Errorf("reasoning_content = %q, want step one", delta.ReasoningContent)
+	}
+	if len(delta.Annotations) != 1 {
+		t.Errorf("annotations = %v, want one entry", delta.Annotations)
+	}
+}

@@ -36,9 +36,37 @@ func TestChatMessageSupportsTextAndMultimodalContent(t *testing.T) {
 	}
 }
 
-func TestChatMessageRejectsUnknownFields(t *testing.T) {
+func TestChatMessageToleratesUnknownFields(t *testing.T) {
 	var message ChatMessage
-	if err := json.Unmarshal([]byte(`{"role":"user","content":"hi","unknown":true}`), &message); err == nil {
-		t.Fatal("unknown chat message field was accepted")
+	body := `{"role":"assistant","content":"hi","unknown":true,"provider_specific_fields":{"cache_hit":true},"reasoning_content":"because","annotations":[{"type":"url_citation","url":"https://example.test/doc"}]}`
+	if err := json.Unmarshal([]byte(body), &message); err != nil {
+		t.Fatalf("unknown chat message field was rejected: %v", err)
+	}
+	if message.Role != "assistant" || message.Content != "hi" {
+		t.Fatalf("known fields not preserved: %+v", message)
+	}
+	if message.ReasoningContent != "because" {
+		t.Errorf("reasoning_content = %q, want because", message.ReasoningContent)
+	}
+	if len(message.Annotations) != 1 {
+		t.Fatalf("annotations = %v, want one entry", message.Annotations)
+	}
+	annotation, ok := message.Annotations[0].(map[string]any)
+	if !ok || annotation["url"] != "https://example.test/doc" {
+		t.Errorf("annotation not preserved: %v", message.Annotations[0])
+	}
+
+	encoded, err := json.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedText := string(encoded)
+	for _, want := range []string{`"reasoning_content":"because"`, `"url":"https://example.test/doc"`} {
+		if !strings.Contains(encodedText, want) {
+			t.Errorf("marshaled message is missing %s: %s", want, encodedText)
+		}
+	}
+	if strings.Contains(encodedText, "unknown") || strings.Contains(encodedText, "provider_specific_fields") {
+		t.Errorf("unknown fields were not dropped: %s", encodedText)
 	}
 }
