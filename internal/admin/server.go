@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/controlplane"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 	"gopkg.in/yaml.v3"
 )
@@ -58,6 +60,31 @@ type Server struct {
 
 	// getProviders returns provider info for /admin/providers (optional).
 	getProviders func() []ProviderInfo
+
+	// controlPlane serves the persistent tenant/API-key CRUD routes when
+	// configured. nil means the control plane is disabled.
+	controlPlane ControlPlane
+}
+
+// ControlPlane is the admin API surface of the Postgres control plane.
+// Implemented by controlplane.Service; faked in handler tests.
+type ControlPlane interface {
+	ListTenants(ctx context.Context) ([]controlplane.Tenant, error)
+	GetTenant(ctx context.Context, slug string) (controlplane.Tenant, error)
+	CreateTenant(ctx context.Context, actor, slug, name string) (controlplane.Tenant, error)
+	UpdateTenant(ctx context.Context, actor, slug string, name, status *string) (controlplane.Tenant, error)
+	ListKeys(ctx context.Context, slug string) ([]controlplane.APIKey, error)
+	CreateKey(ctx context.Context, actor, slug, name string, scopes []string, expiresAt *time.Time) (controlplane.CreatedKey, error)
+	RevokeKey(ctx context.Context, actor, slug, id string) error
+	RotateKey(ctx context.Context, actor, slug, id string) (controlplane.CreatedKey, error)
+}
+
+// SetControlPlane installs the persistent control plane. It must be called
+// before Handler(); the data-plane page is optional.
+func (s *Server) SetControlPlane(cp ControlPlane) {
+	s.mu.Lock()
+	s.controlPlane = cp
+	s.mu.Unlock()
 }
 
 type ProviderInfo struct {
@@ -145,6 +172,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/reload", s.handlePostReload)
 	mux.HandleFunc("GET /admin/providers", s.handleGetProviders)
 	mux.HandleFunc("PATCH /admin/config", s.handlePatchConfig)
+	s.mu.RLock()
+	controlPlane := s.controlPlane
+	s.mu.RUnlock()
+	if controlPlane != nil {
+		s.registerControlPlaneRoutes(mux)
+	}
 	// liveness for admin itself
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -708,6 +741,9 @@ func redactConfig(cfg *config.Config) *config.Config {
 	}
 	if out.Ledger.PostgresURL != "" {
 		out.Ledger.PostgresURL = "***"
+	}
+	if out.ControlPlane.PostgresURL != "" {
+		out.ControlPlane.PostgresURL = "***"
 	}
 	if out.Auth.KeyPepper != "" {
 		out.Auth.KeyPepper = "***"

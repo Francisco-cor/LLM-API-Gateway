@@ -316,3 +316,64 @@ func TestLedgerRequiresRestartButDoesNotBlockOtherReloads(t *testing.T) {
 		t.Fatalf("ledger was not kept at the running value: %+v", next.Ledger)
 	}
 }
+
+func TestControlPlaneConfigValidation(t *testing.T) {
+	valid := ControlPlaneConfig{
+		Enabled:        true,
+		PostgresURL:    "postgres://user:pass@db.example:5432/gateway?sslmode=require",
+		ReloadInterval: 5 * time.Second,
+	}
+	if err := valid.validate(); err != nil {
+		t.Fatalf("valid control plane rejected: %v", err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*ControlPlaneConfig)
+		want   string
+	}{
+		{"missing url", func(c *ControlPlaneConfig) { c.PostgresURL = "" }, "postgres_url is required"},
+		{"unresolved env", func(c *ControlPlaneConfig) { c.PostgresURL = "${CONTROL_PLANE_POSTGRES_URL}" }, "unset environment variable"},
+		{"bad scheme", func(c *ControlPlaneConfig) { c.PostgresURL = "mysql://db/gateway" }, "postgres:// or postgresql://"},
+		{"interval too small", func(c *ControlPlaneConfig) { c.ReloadInterval = 10 * time.Millisecond }, "reload_interval"},
+		{"interval too large", func(c *ControlPlaneConfig) { c.ReloadInterval = 10 * time.Minute }, "reload_interval"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := valid
+			tc.mutate(&cfg)
+			err := cfg.validate()
+			if err == nil {
+				t.Fatalf("invalid control plane accepted: %+v", cfg)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestControlPlaneRequiresRestart(t *testing.T) {
+	prev := &Config{ControlPlane: ControlPlaneConfig{Enabled: true, PostgresURL: "postgres://db/one"}}
+	next := &Config{ControlPlane: ControlPlaneConfig{Enabled: false, PostgresURL: "postgres://db/two"}}
+	warnings := next.DeferredRestartFields(prev)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "control_plane") {
+		t.Fatalf("warnings = %v, want one control_plane restart warning", warnings)
+	}
+	next.ApplyReloadable(prev)
+	if next.ControlPlane != prev.ControlPlane {
+		t.Fatalf("control plane was not kept at the running value: %+v", next.ControlPlane)
+	}
+}
+
+func TestStrictControlPlaneNeedsAuth(t *testing.T) {
+	cfg, err := loadConfigYAML(t, "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n")
+	if err != nil {
+		t.Fatalf("base config: %v", err)
+	}
+	cfg.Auth.Enabled = false
+	cfg.ControlPlane = ControlPlaneConfig{Enabled: true, PostgresURL: "postgres://db/gateway", ReloadInterval: 5 * time.Second}
+	err = cfg.ValidateStrict()
+	if err == nil || !strings.Contains(err.Error(), "control_plane.enabled requires auth.enabled") {
+		t.Fatalf("strict error = %v, want control_plane/auth message", err)
+	}
+}

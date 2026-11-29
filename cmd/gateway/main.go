@@ -24,9 +24,11 @@ import (
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/controlplane"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/idempotency"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/ledger"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/logger"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/pricing"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
@@ -151,6 +153,97 @@ func main() {
 	defer func() { _ = limiter.Close() }()
 	defer func() { _ = redisStore.Close() }()
 	authStore := auth.NewWithPepper(cfg.Auth.Keys, cfg.Auth.KeyPepper)
+
+	// Persistent control plane: tenants and API keys live in Postgres. The
+	// data plane only holds this credential snapshot; replicas poll the
+	// revision counter so a revocation propagates without a restart.
+	var controlPlane *controlplane.Service
+	if cfg.ControlPlane.Enabled {
+		startupCtx, startupCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		var cpErr error
+		controlPlane, cpErr = controlplane.Open(startupCtx, cfg.ControlPlane.PostgresURL, log)
+		if cpErr == nil {
+			cpErr = controlPlane.Migrate(startupCtx)
+		}
+		startupCancel()
+		if cpErr != nil {
+			log.Error("control plane setup failed", "error", cpErr)
+			os.Exit(1)
+		}
+		defer controlPlane.Close()
+
+		refreshCredentials := func(ctx context.Context) error {
+			credentials, err := controlPlane.Credentials(ctx)
+			if err != nil {
+				return err
+			}
+			authStore.ReloadCredentials(credentials)
+			metrics.ControlPlaneCredentials.Set(float64(len(credentials)))
+			return nil
+		}
+		initCtx, initCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cpErr = refreshCredentials(initCtx)
+		lastRevision, revisionErr := controlPlane.Revision(initCtx)
+		initCancel()
+		if cpErr != nil {
+			log.Error("control plane credential load failed", "error", cpErr)
+			os.Exit(1)
+		}
+		if revisionErr != nil {
+			log.Error("control plane revision load failed", "error", revisionErr)
+			os.Exit(1)
+		}
+		metrics.ControlPlaneRevision.Set(float64(lastRevision))
+		controlPlane.SetKeysChanged(func(ctx context.Context) {
+			if err := refreshCredentials(ctx); err != nil {
+				log.Warn("control plane immediate credential refresh failed; poll will retry", "error", err)
+			}
+		})
+		if !cfg.Auth.Enabled {
+			log.Warn("control plane is enabled but auth.enabled is false; database keys are loaded but authentication is bypassed")
+		}
+		controlPlaneCtx, controlPlaneCancel := context.WithCancel(context.Background())
+		defer controlPlaneCancel()
+		go func() {
+			ticker := time.NewTicker(cfg.ControlPlane.ReloadInterval)
+			defer ticker.Stop()
+			lastPollError := ""
+			for {
+				select {
+				case <-controlPlaneCtx.Done():
+					return
+				case <-ticker.C:
+					revision, err := controlPlane.Revision(controlPlaneCtx)
+					if err != nil {
+						if controlPlaneCtx.Err() != nil {
+							return
+						}
+						// Log a changed failure once, not every poll interval.
+						if message := err.Error(); message != lastPollError {
+							log.Warn("control plane revision poll failed", "error", err)
+							lastPollError = message
+						}
+						continue
+					}
+					if lastPollError != "" {
+						log.Info("control plane revision poll recovered")
+						lastPollError = ""
+					}
+					metrics.ControlPlaneRevision.Set(float64(revision))
+					if revision == lastRevision {
+						continue
+					}
+					if err := refreshCredentials(controlPlaneCtx); err != nil {
+						log.Warn("control plane credential reload failed", "error", err)
+						continue
+					}
+					lastRevision = revision
+					log.Info("control plane credentials reloaded", "revision", revision)
+				}
+			}
+		}()
+		log.Info("control plane enabled", "reload_interval", cfg.ControlPlane.ReloadInterval)
+	}
 
 	// Budget manager (Fase 6): keep the manager installed while disabled so a
 	// config reload can enable limits without replacing request handlers.
@@ -481,6 +574,9 @@ func main() {
 		log.Warn("admin API running without authentication (admin.allow_insecure=true); bind is restricted to localhost", "addr", cfg.Admin.BindAddress)
 	}
 	adminSrv = admin.New(log, adminAPIKey(cfg), *configPath, currentCfg, registry, applyConfig, nil)
+	if controlPlane != nil {
+		adminSrv.SetControlPlane(controlPlane)
+	}
 	adminSrv.SetPprofEnabled(cfg.Admin.PprofEnabled)
 	adminSrv.SetRequireAuth(!cfg.Admin.AllowInsecure)
 	adminHTTP = &http.Server{

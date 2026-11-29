@@ -109,6 +109,17 @@ var (
 		Help:    "Events per successfully written usage ledger batch",
 		Buckets: []float64{1, 5, 10, 25, 50, 100, 200, 500, 1000},
 	})
+
+	// Control plane state, sampled by the credential poll loop.
+	ControlPlaneCredentials = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "gateway_control_plane_credentials",
+		Help: "Active API keys loaded from the Postgres control plane",
+	})
+
+	ControlPlaneRevision = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "gateway_control_plane_revision",
+		Help: "Last control_plane_state.revision observed by this replica",
+	})
 )
 
 func ObserveTokens(provider string, prompt, completion int) {

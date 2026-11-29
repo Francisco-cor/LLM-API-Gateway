@@ -93,3 +93,47 @@ func TestPlaceholderKeysAreIgnored(t *testing.T) {
 		t.Fatal("real key did not authenticate")
 	}
 }
+
+func TestCredentialStoreMergesStaticAndControlPlaneKeys(t *testing.T) {
+	store := NewWithPepper([]config.APIKeyConfig{{Key: "static-key", Tenant: "static", Scopes: []string{"chat:write"}}}, "pepper")
+	expires := time.Now().Add(time.Hour)
+	store.ReloadCredentials([]Credential{
+		{Tenant: "db-tenant", Hash: HashKeySHA256("db-key"), Scopes: []string{"models:read"}, ExpiresAt: &expires},
+	})
+
+	key, ok := store.Authenticate("static-key")
+	if !ok || key.Tenant != "static" {
+		t.Fatalf("static key = %+v, %v", key, ok)
+	}
+	key, ok = store.Authenticate("db-key")
+	if !ok || key.Tenant != "db-tenant" || !key.HasScope("models:read") {
+		t.Fatalf("control-plane key = %+v, %v", key, ok)
+	}
+
+	// A pepper rotation must not invalidate database credentials, which are
+	// hashed with plain SHA-256.
+	store.ReloadWithPepper([]config.APIKeyConfig{{Key: "static-key", Tenant: "static"}}, "new-pepper")
+	if _, ok := store.Authenticate("db-key"); !ok {
+		t.Fatal("pepper reload dropped control-plane credentials")
+	}
+	if _, ok := store.Authenticate("static-key"); !ok {
+		t.Fatal("static key did not survive pepper reload")
+	}
+}
+
+func TestExpiredControlPlaneCredentialIsRejected(t *testing.T) {
+	store := New(nil)
+	past := time.Now().Add(-time.Minute)
+	store.ReloadCredentials([]Credential{{Tenant: "t", Hash: HashKeySHA256("expired"), ExpiresAt: &past}})
+	if _, ok := store.Authenticate("expired"); ok {
+		t.Fatal("expired control-plane key authenticated")
+	}
+}
+
+func TestReloadCredentialsIgnoresEmptyEntries(t *testing.T) {
+	store := New(nil)
+	store.ReloadCredentials([]Credential{{Tenant: "t", Hash: ""}, {Tenant: "", Hash: HashKeySHA256("x")}})
+	if _, ok := store.Authenticate("x"); ok {
+		t.Fatal("credential with an empty tenant authenticated")
+	}
+}

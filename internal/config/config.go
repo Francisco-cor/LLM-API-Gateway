@@ -33,6 +33,7 @@ type Config struct {
 	Admin         AdminConfig               `yaml:"admin"`
 	Idempotency   IdempotencyConfig         `yaml:"idempotency"`
 	Ledger        LedgerConfig              `yaml:"ledger"`
+	ControlPlane  ControlPlaneConfig        `yaml:"control_plane"`
 
 	// unresolved lists environment variables referenced by ${VAR} that were
 	// not set while loading. Validate uses it to fail on critical secrets
@@ -73,6 +74,36 @@ type IdempotencyConfig struct {
 	EntryMaxBytes int64         `yaml:"entry_max_bytes"`
 	WaitTimeout   time.Duration `yaml:"wait_timeout"`
 	LockTTL       time.Duration `yaml:"lock_ttl"`
+}
+
+// ControlPlaneConfig configures the persistent tenant/API-key control plane.
+// Replicas poll Postgres for a revision and reload their credential snapshot,
+// so a revocation propagates without a restart.
+type ControlPlaneConfig struct {
+	Enabled        bool          `yaml:"enabled"`
+	PostgresURL    string        `yaml:"postgres_url"`
+	ReloadInterval time.Duration `yaml:"reload_interval"`
+}
+
+func (c ControlPlaneConfig) validate() error {
+	if c.ReloadInterval < minControlPlaneReloadInterval || c.ReloadInterval > maxControlPlaneReloadInterval {
+		return fmt.Errorf("control_plane.reload_interval must be between %s and %s, got %s",
+			minControlPlaneReloadInterval, maxControlPlaneReloadInterval, c.ReloadInterval)
+	}
+	if c.PostgresURL == "" {
+		if c.Enabled {
+			return fmt.Errorf("control_plane.postgres_url is required when the control plane is enabled")
+		}
+		return nil
+	}
+	if isUnresolvedPlaceholder(c.PostgresURL) {
+		return fmt.Errorf("control_plane.postgres_url references an unset environment variable (%s)", c.PostgresURL)
+	}
+	u, err := url.Parse(c.PostgresURL)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
+		return fmt.Errorf("control_plane.postgres_url must be a postgres:// or postgresql:// URL")
+	}
+	return nil
 }
 
 // LedgerConfig configures the append-only usage ledger. The writer batches
@@ -613,8 +644,8 @@ func (c *Config) Validate() error {
 		}
 	}
 	// auth validation
-	if c.Auth.Enabled && len(c.Auth.Keys) == 0 {
-		return fmt.Errorf("auth.enabled is true but no keys configured")
+	if c.Auth.Enabled && len(c.Auth.Keys) == 0 && !c.ControlPlane.Enabled {
+		return fmt.Errorf("auth.enabled is true but no keys configured (enable the control plane for database-managed keys)")
 	}
 	seenKeys := make(map[string]int, len(c.Auth.Keys))
 	usableKeys := 0
@@ -651,7 +682,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("auth.keys[%d].expires_at is invalid", i)
 		}
 	}
-	if c.Auth.Enabled && usableKeys == 0 {
+	if c.Auth.Enabled && usableKeys == 0 && !c.ControlPlane.Enabled {
 		return fmt.Errorf("auth.enabled is true but no usable keys remain (all keys are empty or unresolved placeholders)")
 	}
 	// resilience validation
@@ -743,6 +774,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("idempotency.entry_max_bytes must be <= idempotency.max_bytes")
 	}
 	if err := c.Ledger.validate(); err != nil {
+		return err
+	}
+	if err := c.ControlPlane.validate(); err != nil {
 		return err
 	}
 	for model, entries := range c.Routing.Weighted {
@@ -984,7 +1018,14 @@ const (
 	maxLedgerWriteTimeout  = 5 * time.Minute
 	maxLedgerAttempts      = 10
 	maxLedgerRetryDelay    = time.Minute
+
+	minControlPlaneReloadInterval = 250 * time.Millisecond
+	maxControlPlaneReloadInterval = 5 * time.Minute
 )
+
+// IsValidScope reports whether scope is in the allowlist. It is exported for
+// the persistent control plane, which validates scopes at key creation time.
+func IsValidScope(scope string) bool { return allowedScope(scope) }
 
 // allowedScope implements the scope allowlist. Unknown scopes are rejected so
 // a typo cannot be mistaken for a meaningful permission.
@@ -1060,6 +1101,9 @@ func (c *Config) ValidateStrict() error {
 		if !c.RateLimit.Budget.RequireSharedStore {
 			add("rate_limit.budget.require_shared_store must be true in strict mode (multi-replica quota safety)")
 		}
+	}
+	if c.ControlPlane.Enabled && !c.Auth.Enabled {
+		add("control_plane.enabled requires auth.enabled: database-managed keys only work when authentication is on")
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("strict validation failed:\n%w", errors.Join(errs...))
@@ -1273,6 +1317,9 @@ func setDefaults(cfg *Config) {
 	if cfg.Ledger.RetryDelay == 0 {
 		cfg.Ledger.RetryDelay = 500 * time.Millisecond
 	}
+	if cfg.ControlPlane.ReloadInterval == 0 {
+		cfg.ControlPlane.ReloadInterval = 5 * time.Second
+	}
 	if cfg.Auth.KeyPepper == "" {
 		// Optional HMAC pepper for API key hashes at rest. Changing it
 		// invalidates existing hashes; keys are re-hashed on reload, so no
@@ -1339,6 +1386,9 @@ func (c *Config) DeferredRestartFields(prev *Config) []string {
 	if c.Ledger != prev.Ledger {
 		add("ledger", prev.Ledger, c.Ledger)
 	}
+	if c.ControlPlane != prev.ControlPlane {
+		add("control_plane", prev.ControlPlane, c.ControlPlane)
+	}
 	return out
 }
 
@@ -1358,6 +1408,7 @@ func (c *Config) ApplyReloadable(prev *Config) []string {
 	c.Admin.BindAddress = prev.Admin.BindAddress
 	c.Admin.PprofEnabled = prev.Admin.PprofEnabled
 	c.Ledger = prev.Ledger
+	c.ControlPlane = prev.ControlPlane
 	return warnings
 }
 
