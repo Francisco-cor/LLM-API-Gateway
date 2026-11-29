@@ -1,13 +1,23 @@
 apiVersion: 1
+
+# Provisioned by Grafana from /etc/grafana/provisioning/datasources/.
+# The dashboard provider (dashboard-provider.yml) uses this UID.
 datasources:
   - name: Prometheus
+    uid: prometheus
     type: prometheus
     access: proxy
     url: http://prometheus:9090
     isDefault: true
-    editable: true
+    editable: false
+    jsonData:
+      timeInterval: 15s
+      httpMethod: POST
+  # Optional: only resolves when the Jaeger service from the observability
+  # profile is running. Grafana tolerates an unavailable datasource.
   - name: Jaeger
+    uid: jaeger
     type: jaeger
     access: proxy
     url: http://jaeger:16686
-    editable: true
+    editable: false
