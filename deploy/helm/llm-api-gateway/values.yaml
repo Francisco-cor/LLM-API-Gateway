@@ -1,0 +1,313 @@
+# Default values for llm-api-gateway.
+#
+# The chart deploys a single gateway workload and never renders Secret data.
+# Point `existingSecret` at a Secret you manage (External Secrets, SOPS, Vault
+# or `kubectl create secret generic`) before installing.
+
+nameOverride: ""
+fullnameOverride: ""
+
+replicaCount: 3
+
+image:
+  repository: ghcr.io/francisco-cor/llm-api-gateway
+  # Defaults to .Chart.AppVersion when empty.
+  tag: ""
+  # When set, the chart uses repository@digest and ignores tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+#  - name: ghcr-pull
+
+serviceAccount:
+  create: true
+  # Defaults to the full release name when empty.
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65532
+  capabilities:
+    drop:
+      - ALL
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+# The gateway's worst-case drain is 40s (5s readiness flip, 5s admin shutdown,
+# 30s data-plane drain). Keep at least 45s so SIGKILL cannot truncate SSE.
+terminationGracePeriodSeconds: 45
+
+minReadySeconds: 5
+revisionHistoryLimit: 5
+
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxUnavailable: 1
+    maxSurge: 1
+
+# GATEWAY_ENV=prod enables strict config validation. Set to "dev" only for a
+# throwaway install that intentionally runs without auth.
+gatewayEnv: prod
+
+# Name of an existing Secret. The chart never renders Secret values.
+existingSecret: ""
+# Environment variable -> key inside existingSecret. Add one entry per provider
+# API key, admin key and tenant API key referenced as ${ENV_VAR} from the
+# inline config. References are optional so a config that enables a subset of
+# providers can still start; strict config validation remains the source of
+# truth for missing credentials.
+secretEnv:
+  OPENAI_API_KEY: openai-api-key
+  ANTHROPIC_API_KEY: anthropic-api-key
+  GEMINI_API_KEY: gemini-api-key
+  GATEWAY_API_KEY: gateway-api-key
+  ADMIN_API_KEY: admin-api-key
+  REDIS_URL: redis-url
+
+extraEnv: []
+#  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+#    value: http://otel-collector.observability.svc:4317
+
+extraEnvFrom: []
+#  - secretRef:
+#      name: gateway-extra-secrets
+
+# Inline gateway configuration. This uses the exact schema of config.prod.yaml:
+# values are rendered verbatim into config.yaml and hot-reloaded by the gateway
+# (the ConfigMap is mounted as a directory, not subPath). Edit `providers`,
+# `fallback_chain` and the ${ENV_VAR} references for the providers you run.
+config:
+  server:
+    port: 8080
+    read_timeout: 30s
+    write_timeout: 60s
+  providers:
+    openai:
+      api_key: ${OPENAI_API_KEY}
+      base_url: https://api.openai.com/v1
+      timeout: 30s
+      models: [gpt-4o, text-embedding-3-small]
+    anthropic:
+      api_key: ${ANTHROPIC_API_KEY}
+      base_url: https://api.anthropic.com
+      timeout: 30s
+      models: [claude-sonnet-4-6]
+    gemini:
+      api_key: ${GEMINI_API_KEY}
+      base_url: https://generativelanguage.googleapis.com/v1beta
+      timeout: 30s
+      models: [gemini-2.5-pro, text-embedding-004]
+  fallback_chain: [openai, anthropic, gemini]
+  rate_limit:
+    enabled: true
+    requests_per_minute: 600
+    burst: 100
+    redis_url: ${REDIS_URL}
+    token_aware: true
+    tokens_per_minute: 60000
+    token_burst: 10000
+    budget:
+      enabled: true
+      monthly_tokens: 1000000
+      monthly_usd: 100.0
+      cost_per_token_usd: 0.00001
+      # Multiple replicas: deny rather than let each process have its own
+      # monthly quota when the shared store is unreachable.
+      require_shared_store: true
+      reservation_ttl: 10m
+      pricing:
+        currency: USD
+        version: "2026-09"
+        unknown_model_policy: fallback
+        catalog:
+          - provider: openai
+            model: gpt-4o
+            input_per_million_tokens_usd: 5.0
+            output_per_million_tokens_usd: 15.0
+          - provider: openai
+            model: text-embedding-3-small
+            embedding_per_million_tokens_usd: 0.02
+  cache:
+    enabled: false
+    ttl: 5m
+    max_size: 1000
+    max_bytes: 67108864
+    max_ttl: 1h
+    semantic_enabled: false
+    semantic_threshold: 0.97
+    semantic_embedding_model: text-embedding-3-small
+    semantic_top_k: 3
+    semantic_max_entries: 1000
+  idempotency:
+    enabled: true
+    ttl: 10m
+    max_entries: 10000
+    max_bytes: 67108864
+    entry_max_bytes: 8388608
+    wait_timeout: 5s
+    lock_ttl: 2m
+  health:
+    readiness_cache_ttl: 30s
+    check_timeout: 10s
+    provider_timeout: 3s
+    skip_expensive_checks: true
+  auth:
+    enabled: true
+    keys:
+      - key: ${GATEWAY_API_KEY}
+        tenant: default
+        scopes: [chat:write, embeddings:write, models:read]
+  logging:
+    level: info
+    format: json
+  admin:
+    port: 8081
+    # The admin Service is disabled by default. If you enable admin.enabled,
+    # this must stay 0.0.0.0 for the Service to reach the listener; additionally
+    # restrict port 8081 with NetworkPolicy or an mTLS proxy and rotate the key.
+    bind_address: 0.0.0.0
+    api_key: ${ADMIN_API_KEY}
+    allow_insecure: false
+    pprof_enabled: false
+
+probes:
+  liveness:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+    successThreshold: 1
+  readiness:
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 2
+    successThreshold: 1
+  startup:
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 12
+    successThreshold: 1
+
+service:
+  type: ClusterIP
+  port: 80
+  # Stable named port used by serviceMonitor; must differ from service.port.
+  metricsPort: 8080
+  annotations: {}
+
+admin:
+  # Off by default: prefer `kubectl port-forward` for one-off operations and
+  # keep the control plane off the cluster network.
+  enabled: false
+  type: ClusterIP
+  # Keep in sync with config.admin.port.
+  port: 8081
+  annotations: {}
+
+autoscaling:
+  enabled: false
+  minReplicas: 3
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+        - type: Pods
+          value: 2
+          periodSeconds: 30
+      selectPolicy: Max
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+  # Set maxUnavailable instead of minAvailable if you prefer.
+  maxUnavailable: ""
+
+# Requires the Prometheus Operator CRD only when enabled.
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  scrapeTimeout: 5s
+  path: /metrics
+  labels: {}
+  annotations: {}
+  # Empty by default: the operator applies its own namespace selection. Set
+  # matchNames / any if the ServiceMonitor lives in another namespace.
+  namespaceSelector: {}
+  relabelings: []
+  metricRelabelings: []
+
+networkPolicy:
+  enabled: false
+  policyTypes:
+    - Ingress
+    - Egress
+  # Empty lists mean deny-all for the listed policy types. Example:
+  # ingress:
+  #   - from:
+  #       - namespaceSelector:
+  #           matchLabels:
+  #             kubernetes.io/metadata.name: ingress-nginx
+  #     ports:
+  #       - protocol: TCP
+  #         port: 8080
+  # egress:
+  #   - to:
+  #       - namespaceSelector:
+  #           matchLabels:
+  #             kubernetes.io/metadata.name: kube-system
+  #     ports:
+  #       - protocol: UDP
+  #         port: 53
+  ingress: []
+  egress: []
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+#  - maxSkew: 1
+#    topologyKey: kubernetes.io/hostname
+#    whenUnsatisfiable: ScheduleAnyway
+#    labelSelector:
+#      matchLabels:
+#        app.kubernetes.io/name: llm-api-gateway
+#        app.kubernetes.io/instance: RELEASE-NAME
+
+priorityClassName: ""

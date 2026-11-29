@@ -1,0 +1,21 @@
+{{- if .Values.admin.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "llm-api-gateway.adminServiceName" . }}
+  labels:
+    {{- include "llm-api-gateway.labels" . | nindent 4 }}
+  {{- with .Values.admin.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.admin.type }}
+  ports:
+    - name: admin
+      port: {{ .Values.admin.port }}
+      targetPort: admin
+      protocol: TCP
+  selector:
+    {{- include "llm-api-gateway.selectorLabels" . | nindent 4 }}
+{{- end }}

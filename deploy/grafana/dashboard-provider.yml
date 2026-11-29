@@ -1,0 +1,17 @@
+apiVersion: 1
+
+# Provisioned by Grafana from /etc/grafana/provisioning/dashboards/.
+# Mount deploy/grafana/dashboards/ at the path below (read-only) so the
+# gateway dashboard is loaded without an import step.
+providers:
+  - name: llm-api-gateway
+    orgId: 1
+    folder: LLM API Gateway
+    folderUid: llm-api-gateway
+    type: file
+    disableDeletion: true
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false
