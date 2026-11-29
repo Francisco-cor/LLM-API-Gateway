@@ -810,8 +810,12 @@ func TestAdmin_FailedAuthIsRateLimited(t *testing.T) {
 	}
 }
 
-func TestAdmin_PatchPersistsToConfigFile(t *testing.T) {
+func TestAdmin_PatchDoesNotRewriteConfigFile(t *testing.T) {
 	path := writeTempConfig(t, minimalValidConfig())
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read before: %v", err)
+	}
 	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatalf("load: %v", err)
@@ -827,18 +831,14 @@ func TestAdmin_PatchPersistsToConfigFile(t *testing.T) {
 		t.Fatalf("PATCH got %d body %s", w.Code, w.Body.String())
 	}
 
-	persisted, err := config.Load(path)
+	// PATCH is in-memory by design: it must not persist env-expanded secrets
+	// or fail on a read-only ConfigMap mount.
+	after, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("persisted file is not loadable: %v", err)
+		t.Fatalf("read after: %v", err)
 	}
-	if persisted.Cache.TTL != 7*time.Minute {
-		t.Errorf("persisted cache.ttl = %v, want 7m", persisted.Cache.TTL)
-	}
-	if persisted.Cache.MaxBytes != 4096 {
-		t.Errorf("persisted cache.max_bytes = %d, want 4096", persisted.Cache.MaxBytes)
-	}
-	if persisted.Admin.APIKey != "secret123" {
-		t.Errorf("persisted admin key = %q", persisted.Admin.APIKey)
+	if !bytes.Equal(before, after) {
+		t.Fatal("PATCH rewrote the config file; persistence must be opt-in/impossible by default")
 	}
 }
 

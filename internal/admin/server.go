@@ -13,8 +13,6 @@ import (
 	"net/http"
 	"net/http/pprof"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -409,20 +407,10 @@ func (s *Server) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 	}
 
-	// Optional persistence: temp file + fsync + rename, rollback on failure.
-	if err := s.persistConfig(base); err != nil {
-		if s.onApply != nil {
-			if rbErr := s.onApply(oldCfg); rbErr != nil {
-				s.log.Error("admin patch rollback failed", "error", rbErr)
-			}
-		}
-		s.mu.Lock()
-		s.cfg = oldCfg
-		s.mu.Unlock()
-		s.audit(r, "patch_persist_failed", actorFromRequest(r), err.Error())
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "persist config: " + err.Error()})
-		return
-	}
+	// PATCH is an in-memory hot-knob API. The YAML file is the source of truth
+	// and is never rewritten here: serializing the effective config would copy
+	// env-expanded secrets to disk, destroy ${ENV} indirection, and fail on a
+	// read-only ConfigMap mount. Operators persist changes by editing the file.
 
 	// onApply normally syncs admin cfg, but standalone mode and a nil onApply
 	// need this explicit swap too.
@@ -679,50 +667,6 @@ func cfgETag(cfg *config.Config) string {
 	}
 	sum := sha256.Sum256(data)
 	return `"` + hex.EncodeToString(sum[:16]) + `"`
-}
-
-// persistConfig writes the effective config to configPath with temp+rename so
-// a crash cannot leave a truncated file. The file may contain resolved secrets
-// (env expansion happens at load) and is therefore created with mode 0600.
-func (s *Server) persistConfig(cfg *config.Config) error {
-	if s.configPath == "" {
-		return nil
-	}
-	data, err := yaml.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(s.configPath)
-	tmp, err := os.CreateTemp(dir, ".config-*.yaml")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		cleanup()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, s.configPath); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
 }
 
 // validatePatchLimits caps patchable knobs so a control-plane mistake or a

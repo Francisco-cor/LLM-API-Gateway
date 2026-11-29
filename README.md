@@ -290,7 +290,7 @@ Built-in defaults already mark embedding and audio-only models as non-chat and r
 | `GET /metrics` | Prometheus exposition; **not authenticated** |
 | `GET /admin/config` | Redacted config + `ETag` |
 | `POST /admin/reload` | Re-read the config file; validation failure → 400 with old config active |
-| `PATCH /admin/config` | Hot knobs exposed by the admin API (rate limit, cache, health, resilience, routing, logging); send `If-Match` to get 409 instead of overwriting a concurrent change. auth/CORS/providers are changed by editing the file and reloading. |
+| `PATCH /admin/config` | Hot knobs exposed by the admin API (rate limit, cache, health, resilience, routing, logging); send `If-Match` to get 409 instead of overwriting a concurrent change. Changes are **in-memory only**; edit the YAML file and reload to persist them (this avoids writing resolved secrets to disk and works with a read-only ConfigMap). auth/CORS/providers are changed by editing the file and reloading. |
 | `GET /admin/providers` | Provider list with effective per-model capabilities |
 | `GET /debug/pprof/*` | Only when `admin.pprof_enabled: true`, under the admin mux and admin auth |
 
