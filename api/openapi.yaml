@@ -275,6 +275,10 @@ paths:
       responses:
         '200':
           description: Map of provider name to status, plus optional `overall`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderHealthMap'
         '503':
           description: At least one checked provider is unhealthy. Body has the same shape as 200.
           content:
