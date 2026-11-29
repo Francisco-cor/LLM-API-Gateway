@@ -1,4 +1,4 @@
-.PHONY: build run test test-race test-integration cover lint lint-fix bench vulncheck sbom docker-build docker docker-run clean dev openapi-lint openapi-breaking conformance
+.PHONY: build run test test-race test-integration cover lint lint-fix bench fuzz verify fmt vulncheck sbom docker-build docker docker-run clean dev openapi-lint openapi-breaking conformance
 
 GO ?= go
 LINT_VERSION ?= v2.15.0
@@ -16,7 +16,7 @@ test:
 	$(GO) test ./... -count=1 -shuffle=on
 
 test-race:
-	$(GO) test ./... -count=1 -race
+	$(GO) test ./... -count=1 -race -shuffle=on
 
 # Integration tests opt in with a `//go:build integration` tag and expect a
 # Redis server at $REDIS_URL (defaults to the compose instance). With no tagged
@@ -43,7 +43,16 @@ lint-fix:
 	golangci-lint run --fix --timeout 5m ./...
 
 bench:
-	$(GO) test ./... -bench=. -benchmem
+	$(GO) test ./tests -run '^$$' -bench=. -benchmem
+
+fuzz:
+	$(GO) test ./internal/types ./internal/provider ./internal/config -run '^$$' -fuzz=. -fuzztime=30s
+
+fmt:
+	$(GO) fmt ./...
+
+# Local pre-PR gate. Mirrors the fast CI jobs; openapi-lint needs Docker.
+verify: fmt lint test-race
 
 # Contract gates for api/openapi.yaml. Both run in Docker so the host needs no
 # Node/Go toolchain.
@@ -84,8 +93,8 @@ docker-build:
 
 docker: docker-build
 
-docker-run: docker-build
-	docker compose up -d
+docker-run:
+	docker compose up -d --build
 
 dev:
 	@if command -v air >/dev/null 2>&1; then \
