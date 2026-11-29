@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,10 +76,10 @@ func main() {
 	}
 
 	// auto-discovery (Fase 8): if provider models empty, fetch upstream
-	providers = discoverModels(providers, log)
+	providers = discoverModels(cfg, providers, log)
 
 	// build weighted routing map for Fase 8
-	weighted := buildWeighted(cfg, providers)
+	weighted := buildWeighted(cfg, providers, log)
 	capabilities := buildCapabilityTables(cfg)
 	var registry *proxy.Registry
 	if len(weighted) > 0 {
@@ -247,8 +248,8 @@ func main() {
 		if err != nil {
 			return fmt.Errorf("provider build failed: %w", err)
 		}
-		newProviders = discoverModels(newProviders, log)
-		newWeighted := buildWeighted(newCfg, newProviders)
+		newProviders = discoverModels(newCfg, newProviders, log)
+		newWeighted := buildWeighted(newCfg, newProviders, log)
 		newPricingCatalog, err := buildPricingCatalog(newCfg)
 		if err != nil {
 			return fmt.Errorf("pricing setup failed: %w", err)
@@ -503,7 +504,7 @@ func main() {
 	}
 }
 
-func buildWeighted(cfg *config.Config, providers []provider.Provider) map[string][]proxy.WeightedConfig {
+func buildWeighted(cfg *config.Config, providers []provider.Provider, log *slog.Logger) map[string][]proxy.WeightedConfig {
 	// helper to filter weighted entries to only known providers
 	known := make(map[string]bool, len(providers))
 	for _, p := range providers {
@@ -515,6 +516,7 @@ func buildWeighted(cfg *config.Config, providers []provider.Provider) map[string
 		for _, e := range entries {
 			name := e.ProviderName()
 			if !known[name] {
+				log.Warn("routing.weighted entry references a provider that was not built", "model", model, "provider", name)
 				continue
 			}
 			we = append(we, proxy.WeightedConfig{
@@ -656,29 +658,156 @@ func idempotencyConfig(cfg *config.Config) idempotency.Config {
 	}
 }
 
-// buildProviders constructs a Provider for each configured backend that has
-// a non-empty API key.
-func buildProviders(cfg *config.Config, log *slog.Logger) ([]provider.Provider, error) {
-	isDisabled := func(key string) bool {
-		return key == "" || (len(key) > 3 && key[:2] == "${")
-	}
-	var providers []provider.Provider
+// acceptedProviderTypes mirrors the config validator's type allowlist so a
+// hand-built config (admin patch, tests) gets the same actionable startup
+// error as a YAML typo.
+var acceptedProviderTypes = []string{"anthropic", "gemini", "openai", "openai-compatible"}
 
-	if pc, ok := cfg.Providers["openai"]; ok && !isDisabled(pc.APIKey) {
-		providers = append(providers, provider.NewOpenAI(pc.APIKey, pc.BaseURL, pc.Timeout, pc.Models))
-		log.Info("provider configured", "name", "openai", "models", pc.Models)
+// providerDisabledReason explains why Enabled() rejected a configured
+// provider. A keyless backend must set auth.type: none explicitly.
+func providerDisabledReason(pc config.ProviderConfig) string {
+	if pc.APIKey == "" {
+		return "api_key is empty"
 	}
-	if pc, ok := cfg.Providers["anthropic"]; ok && !isDisabled(pc.APIKey) {
-		providers = append(providers, provider.NewAnthropic(pc.APIKey, pc.BaseURL, pc.Timeout, pc.Models))
-		log.Info("provider configured", "name", "anthropic", "models", pc.Models)
+	return "api_key is an unresolved environment placeholder"
+}
+
+// discoveryEnabled reports the effective discover flag. nil keeps the config
+// default (discover when the model list is empty and a models path exists);
+// only an explicit false disables it.
+func discoveryEnabled(pc config.ProviderConfig) bool {
+	return pc.Discover == nil || *pc.Discover
+}
+
+// nativeIgnoredFields lists wiring a native adapter cannot honor. setDefaults
+// fills generic defaults, so only values that differ from those defaults are
+// reported; a base config must not produce a warning.
+func nativeIgnoredFields(pc config.ProviderConfig) []string {
+	var fields []string
+	if !isNativeDefaultAuth(pc) {
+		fields = append(fields, "auth")
 	}
-	if pc, ok := cfg.Providers["gemini"]; ok && !isDisabled(pc.APIKey) {
-		providers = append(providers, provider.NewGemini(pc.APIKey, pc.BaseURL, pc.Timeout, pc.Models))
-		log.Info("provider configured", "name", "gemini", "models", pc.Models)
+	if len(pc.Headers) > 0 {
+		fields = append(fields, "headers")
+	}
+	if len(pc.Query) > 0 {
+		fields = append(fields, "query")
+	}
+	if !isDefaultProviderPaths(pc.Paths) {
+		fields = append(fields, "paths")
+	}
+	return fields
+}
+
+func isNativeDefaultAuth(pc config.ProviderConfig) bool {
+	auth := pc.Auth
+	// The generic bearer default is what setDefaults writes when the operator
+	// only sets type: anthropic/gemini; do not warn about it.
+	if auth.Type == "bearer" && strings.EqualFold(auth.Header, "Authorization") &&
+		(auth.Scheme == "" || strings.EqualFold(auth.Scheme, "Bearer")) {
+		return true
+	}
+	wantHeader := "x-api-key"
+	if pc.ResolvedType() == "gemini" {
+		wantHeader = "x-goog-api-key"
+	}
+	return auth.Type == "header" && strings.EqualFold(auth.Header, wantHeader) && auth.Scheme == ""
+}
+
+func isDefaultProviderPaths(paths config.ProviderPathsConfig) bool {
+	if paths == (config.ProviderPathsConfig{}) {
+		return true
+	}
+	return paths.Chat == "/chat/completions" &&
+		paths.Embeddings == "/embeddings" &&
+		paths.Models == "/models" &&
+		(paths.Health == "/models" || paths.Health == "")
+}
+
+// buildProviders constructs a Provider for every enabled provider in
+// deterministic name order. The config key becomes the provider name for
+// openai-compatible endpoints; native adapters keep their built-in name.
+func buildProviders(cfg *config.Config, log *slog.Logger) ([]provider.Provider, error) {
+	names := make([]string, 0, len(cfg.Providers))
+	for name := range cfg.Providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	providers := make([]provider.Provider, 0, len(names))
+	for _, name := range names {
+		pc := cfg.Providers[name]
+		if !pc.Enabled() {
+			log.Debug("provider disabled", "name", name, "type", pc.ResolvedType(), "reason", providerDisabledReason(pc))
+			continue
+		}
+
+		var p provider.Provider
+		switch pc.ResolvedType() {
+		case "openai", "openai-compatible":
+			// The native openai kind is wire-compatible: both use the
+			// configurable adapter so vendor paths/auth/headers apply. The
+			// config layer has already filled the historical /chat/completions,
+			// /embeddings, /models and /models health defaults.
+			p = provider.NewOpenAICompatible(provider.OpenAICompatibleOptions{
+				Name:           name,
+				APIKey:         pc.APIKey,
+				BaseURL:        pc.BaseURL,
+				Timeout:        pc.Timeout,
+				Models:         pc.Models,
+				AuthType:       pc.Auth.Type,
+				AuthHeader:     pc.Auth.Header,
+				AuthScheme:     pc.Auth.Scheme,
+				Headers:        pc.Headers,
+				Query:          pc.Query,
+				ChatPath:       pc.Paths.Chat,
+				EmbeddingsPath: pc.Paths.Embeddings,
+				ModelsPath:     pc.Paths.Models,
+				HealthPath:     pc.Paths.Health,
+				Discover:       discoveryEnabled(pc),
+			})
+		case "anthropic":
+			if fields := nativeIgnoredFields(pc); len(fields) > 0 {
+				log.Warn("native adapter ignores configured endpoint wiring",
+					"provider", name, "type", pc.ResolvedType(), "fields", strings.Join(fields, ", "))
+			}
+			p = provider.NewAnthropic(pc.APIKey, pc.BaseURL, pc.Timeout, pc.Models)
+		case "gemini":
+			if fields := nativeIgnoredFields(pc); len(fields) > 0 {
+				log.Warn("native adapter ignores configured endpoint wiring",
+					"provider", name, "type", pc.ResolvedType(), "fields", strings.Join(fields, ", "))
+			}
+			p = provider.NewGemini(pc.APIKey, pc.BaseURL, pc.Timeout, pc.Models)
+		default:
+			return nil, fmt.Errorf("provider %q has unsupported type %q; accepted type values: %s",
+				name, pc.ResolvedType(), strings.Join(acceptedProviderTypes, ", "))
+		}
+		providers = append(providers, p)
+		log.Info("provider configured", "name", name, "type", pc.ResolvedType(), "models", pc.Models)
 	}
 
 	if len(providers) == 0 {
-		return nil, fmt.Errorf("no providers configured: set at least one of OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY")
+		configured := "none"
+		if len(names) > 0 {
+			parts := make([]string, 0, len(names))
+			for _, name := range names {
+				pc := cfg.Providers[name]
+				parts = append(parts, fmt.Sprintf("%s (%s; %s)", name, pc.ResolvedType(), providerDisabledReason(pc)))
+			}
+			configured = strings.Join(parts, ", ")
+		}
+		return nil, fmt.Errorf("no providers enabled: configured: %s; set a resolved api_key or auth.type: none; accepted type values: %s",
+			configured, strings.Join(acceptedProviderTypes, ", "))
+	}
+
+	built := make(map[string]bool, len(providers))
+	for _, p := range providers {
+		built[p.Name()] = true
+	}
+	for _, name := range cfg.FallbackChain {
+		if !built[name] {
+			log.Warn("fallback_chain references a provider that was not built", "provider", name)
+		}
 	}
 	return providers, nil
 }
@@ -689,28 +818,39 @@ type modelDiscoverer interface {
 }
 
 // discoverModels attempts to auto-discover models for providers with empty model list (Fase 8).
-func discoverModels(providers []provider.Provider, log *slog.Logger) []provider.Provider {
+func discoverModels(cfg *config.Config, providers []provider.Provider, log *slog.Logger) []provider.Provider {
 	for i, p := range providers {
 		if len(p.Models()) > 0 {
 			continue
 		}
-		// try to discover
-		if d, ok := p.(modelDiscoverer); ok {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			models, err := d.DiscoverModels(ctx)
-			cancel()
-			if err != nil {
-				log.Warn("auto-discovery failed, provider has no models", "provider", p.Name(), "error", err)
-				continue
-			}
-			if len(models) == 0 {
-				log.Warn("auto-discovery returned no models", "provider", p.Name())
-				continue
-			}
-			log.Info("auto-discovered models", "provider", p.Name(), "models", models)
-			d.SetModels(models)
-			providers[i] = p
+		pc, configured := cfg.Providers[p.Name()]
+		if configured && !discoveryEnabled(pc) {
+			log.Debug("model discovery disabled by configuration", "provider", p.Name())
+			continue
 		}
+		d, ok := p.(modelDiscoverer)
+		if !ok {
+			log.Debug("provider does not support model discovery", "provider", p.Name())
+			continue
+		}
+		attrs := []any{"provider", p.Name()}
+		if configured {
+			attrs = append(attrs, "path", pc.Paths.Models)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		models, err := d.DiscoverModels(ctx)
+		cancel()
+		if err != nil {
+			log.Warn("auto-discovery failed, provider has no models", append(attrs, "error", err)...)
+			continue
+		}
+		if len(models) == 0 {
+			log.Warn("auto-discovery returned no models", attrs...)
+			continue
+		}
+		log.Info("auto-discovered models", append(attrs, "models", models)...)
+		d.SetModels(models)
+		providers[i] = p
 	}
 	return providers
 }
