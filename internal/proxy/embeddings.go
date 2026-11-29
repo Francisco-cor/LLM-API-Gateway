@@ -397,10 +397,21 @@ func (h *EmbeddingsHandler) supportsEncodingFormat(req provider.EmbeddingRequest
 			// with an unsupported_parameter error.
 			return true
 		}
-		if isOpenAIPassthrough(primary) {
-			return true
-		}
+		return canHonorEncodingFormat(primary, req.EncodingFormat)
+	default:
 		return false
+	}
+}
+
+// canHonorEncodingFormat reports whether p can return the requested wire
+// encoding. It is applied to the primary and to every fallback: a provider
+// that only returns float vectors must never receive a base64 request.
+func canHonorEncodingFormat(p provider.Provider, format string) bool {
+	switch format {
+	case "", "float":
+		return true
+	case "base64":
+		return isOpenAIPassthrough(p)
 	default:
 		return false
 	}
@@ -492,12 +503,30 @@ func (h *EmbeddingsHandler) dispatch(ctx context.Context, req provider.Embedding
 		if !ok {
 			continue
 		}
-		// remap model via aliases if needed (reuse chat remap logic by constructing dummy ChatRequest)
-		mappedModel := req.Model
-		dummy := provider.ChatRequest{Model: req.Model}
-		remapped := h.registry.RemapForFallback(dummy, fb)
-		if remapped.Model != req.Model {
-			mappedModel = remapped.Model
+		// Never send base64 to a provider that only emits float vectors; the
+		// silent contract break is worse than another retryable failure.
+		if !canHonorEncodingFormat(fb, req.EncodingFormat) {
+			metrics.CapabilityMismatches.WithLabelValues(fb.Name(), "encoding_format", "fallback_skipped").Inc()
+			h.log.Warn("embeddings fallback skipped: cannot honor encoding_format",
+				"provider", fb.Name(),
+				"encoding_format", req.EncodingFormat,
+				"request_id", requestID,
+			)
+			continue
+		}
+		// Forwarding the primary's model name to another vendor is what turned
+		// an OpenAI outage into a 404 from Gemini/Anthropic. Pick a model the
+		// fallback owns (or aliases) and that the capability table marks as an
+		// embedding model; skip capable-less fallbacks instead.
+		mappedModel, capable := h.registry.RemapForFallbackEmbedding(req.Model, fb)
+		if !capable {
+			metrics.CapabilityMismatches.WithLabelValues(fb.Name(), "embeddings", "fallback_skipped").Inc()
+			h.log.Warn("embeddings fallback skipped: no embedding model",
+				"provider", fb.Name(),
+				"model", req.Model,
+				"request_id", requestID,
+			)
+			continue
 		}
 		mappedReq := req
 		mappedReq.Model = mappedModel
@@ -512,10 +541,13 @@ func (h *EmbeddingsHandler) dispatch(ctx context.Context, req provider.Embedding
 			return resp, fb.Name(), nil
 		}
 		settleBreakerFailure(breaker, err)
-		lastErr = err
-		h.log.Warn("embeddings fallback failed", "provider", fb.Name(), "request_id", requestID, "error", err)
-		if !provider.IsRetryable(err) {
-			continue
+		h.log.Warn("embeddings fallback failed", "provider", fb.Name(), "model", mappedReq.Model, "request_id", requestID, "error", err)
+		// Keep the primary retryable error: a non-retryable fallback error
+		// (usually a 404 for a model the fallback does not own) describes the
+		// fallback choice, not the caller's request. Masking the primary
+		// outage with it would blame the client for a valid model.
+		if provider.IsRetryable(err) {
+			lastErr = err
 		}
 	}
 	if lastErr != nil {

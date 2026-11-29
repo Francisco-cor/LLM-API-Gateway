@@ -974,3 +974,157 @@ func TestStream_ClientDisconnectCancelsUpstream(t *testing.T) {
 		t.Fatal("client disconnect did not cancel the upstream request")
 	}
 }
+
+// recordingEmbedProvider is both Provider and Embedder; it records which model
+// the handler forwarded upstream.
+type recordingEmbedProvider struct {
+	name           string
+	models         []string
+	embedResp      provider.EmbeddingResponse
+	embedErr       error
+	supportsBase64 bool
+
+	calls atomic.Int32
+	mu    sync.Mutex
+	model string
+}
+
+func (p *recordingEmbedProvider) Name() string                      { return p.name }
+func (p *recordingEmbedProvider) Models() []string                  { return p.models }
+func (p *recordingEmbedProvider) HealthCheck(context.Context) error { return nil }
+
+func (p *recordingEmbedProvider) Send(context.Context, provider.ChatRequest) (provider.ChatResponse, error) {
+	return provider.ChatResponse{}, errors.New("chat not supported")
+}
+
+func (p *recordingEmbedProvider) SendStream(context.Context, provider.ChatRequest) (<-chan provider.StreamChunk, <-chan error) {
+	ch := make(chan provider.StreamChunk)
+	errCh := make(chan error)
+	close(ch)
+	close(errCh)
+	return ch, errCh
+}
+
+func (p *recordingEmbedProvider) SupportsEncodingFormat(string) bool { return p.supportsBase64 }
+
+func (p *recordingEmbedProvider) Embed(_ context.Context, req provider.EmbeddingRequest) (provider.EmbeddingResponse, error) {
+	p.calls.Add(1)
+	p.mu.Lock()
+	p.model = req.Model
+	p.mu.Unlock()
+	if p.embedErr != nil {
+		return provider.EmbeddingResponse{}, p.embedErr
+	}
+	// Echo the model actually received so callers can distinguish a remapped
+	// embedding model from the primary's model name.
+	resp := p.embedResp
+	resp.Model = req.Model
+	return resp, nil
+}
+
+func (p *recordingEmbedProvider) lastModel() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.model
+}
+
+func embeddingTables() map[string]capability.Table {
+	return map[string]capability.Table{
+		"openai": capability.NewTable("openai", "", nil),
+		"gemini": capability.NewTable("gemini", "", nil),
+	}
+}
+
+// A retryable primary failure must fall back to a model the fallback provider
+// actually owns and can embed with, never to the primary's model name.
+func TestEmbeddings_FallbackSelectsEmbeddingModel(t *testing.T) {
+	primary := &recordingEmbedProvider{
+		name:     "openai",
+		models:   []string{"text-embedding-3-small"},
+		embedErr: &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusServiceUnavailable, Message: "overloaded", Retryable: true},
+	}
+	fallback := &recordingEmbedProvider{
+		name:   "gemini",
+		models: []string{"gemini-2.0-flash", "text-embedding-004"},
+		embedResp: provider.EmbeddingResponse{
+			Object: "list",
+			Data:   []provider.EmbeddingData{{Object: "embedding", Index: 0, Embedding: []float32{0.1}}},
+			Usage:  provider.EmbeddingUsage{PromptTokens: 1, TotalTokens: 1},
+		},
+	}
+	registry := proxy.NewRegistryWithCapabilities([]provider.Provider{primary, fallback}, nil, nil, embeddingTables())
+	handler := proxy.NewEmbeddingsHandler(registry, []string{"openai", "gemini"}, discardLogger())
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"hello"}`))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if got := fallback.lastModel(); got != "text-embedding-004" {
+		t.Fatalf("fallback received model %q, want its embedding model text-embedding-004", got)
+	}
+	if got := w.Header().Get("X-Gateway-Provider"); got != "gemini" {
+		t.Fatalf("provider header %q, want gemini", got)
+	}
+}
+
+// base64 is a wire promise. A float-only fallback must be skipped rather than
+// silently returning float arrays to a caller that asked for base64.
+func TestEmbeddings_Base64SkipsFloatOnlyFallback(t *testing.T) {
+	primary := &recordingEmbedProvider{
+		name:           "openai",
+		models:         []string{"text-embedding-3-small"},
+		supportsBase64: true,
+		embedErr:       &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusServiceUnavailable, Message: "overloaded", Retryable: true},
+	}
+	fallback := &recordingEmbedProvider{
+		name:   "gemini",
+		models: []string{"text-embedding-004"},
+	}
+	registry := proxy.NewRegistryWithCapabilities([]provider.Provider{primary, fallback}, nil, nil, embeddingTables())
+	handler := proxy.NewEmbeddingsHandler(registry, []string{"openai", "gemini"}, discardLogger())
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"hello","encoding_format":"base64"}`))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if got := fallback.calls.Load(); got != 0 {
+		t.Fatalf("float-only fallback received %d base64 requests, want 0", got)
+	}
+	if w.Code == http.StatusNotFound || w.Code == http.StatusOK {
+		t.Fatalf("status = %d; want the primary's 503, not a 404 or silent success: %s", w.Code, w.Body.String())
+	}
+}
+
+// A fallback's 404 for its own model must not mask the primary's retryable
+// outage: the caller's model is valid, so the gateway must not answer 404.
+func TestEmbeddings_PrimaryRetryableErrorSurvivesFallback404(t *testing.T) {
+	primary := &recordingEmbedProvider{
+		name:     "openai",
+		models:   []string{"text-embedding-3-small"},
+		embedErr: &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusInternalServerError, Message: "boom", Retryable: true},
+	}
+	fallback := &recordingEmbedProvider{
+		name:     "gemini",
+		models:   []string{"text-embedding-004"},
+		embedErr: &provider.ProviderError{ProviderName: "gemini", StatusCode: http.StatusNotFound, Message: "model not found", Retryable: false},
+	}
+	registry := proxy.NewRegistryWithCapabilities([]provider.Provider{primary, fallback}, nil, nil, embeddingTables())
+	handler := proxy.NewEmbeddingsHandler(registry, []string{"openai", "gemini"}, discardLogger())
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"hello"}`))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 from the primary's retryable error: %s", w.Code, w.Body.String())
+	}
+	if got := fallback.calls.Load(); got != 1 {
+		t.Fatalf("fallback called %d times, want 1 (it must be tried before deciding)", got)
+	}
+	if got := fallback.lastModel(); got != "text-embedding-004" {
+		t.Fatalf("fallback received model %q", got)
+	}
+}

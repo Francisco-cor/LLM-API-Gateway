@@ -518,6 +518,55 @@ func (r *Registry) RemapForFallbackWithCapabilities(req provider.ChatRequest, fa
 	return req, false
 }
 
+// RemapForFallbackEmbedding chooses a model the fallback provider owns that
+// its capability table marks as embedding-capable, preferring the requested
+// model or an alias target. ok is false when the provider cannot serve
+// embeddings at all, so the caller can skip it instead of forwarding the
+// primary's model name and turning a retryable outage into a 404.
+//
+// Providers without capability metadata keep the historical best-effort
+// behaviour (requested model, then an owned alias target).
+func (r *Registry) RemapForFallbackEmbedding(model string, fallback provider.Provider) (string, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if !r.hasCapabilityTableLocked(fallback.Name()) {
+		if modelOwnedBy(fallback, model) {
+			return model, true
+		}
+		for _, target := range r.aliases[model] {
+			if modelOwnedBy(fallback, target) {
+				return target, true
+			}
+		}
+		return model, true
+	}
+
+	reqs := capability.Requirements{Embeddings: true}
+	if modelOwnedBy(fallback, model) {
+		if ok, _ := r.supportsLocked(fallback.Name(), model, reqs); ok {
+			return model, true
+		}
+	}
+	for _, target := range r.aliases[model] {
+		if !modelOwnedBy(fallback, target) {
+			continue
+		}
+		if ok, _ := r.supportsLocked(fallback.Name(), target, reqs); ok {
+			return target, true
+		}
+	}
+	for _, candidate := range fallback.Models() {
+		if isPattern(candidate) {
+			continue
+		}
+		if ok, _ := r.supportsLocked(fallback.Name(), candidate, reqs); ok {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
 func (r *Registry) hasCapabilityTableLocked(providerName string) bool {
 	t, ok := r.capabilities[providerName]
 	return ok && !t.Empty()
