@@ -492,7 +492,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			budgetReservation.Cancel()
 			budgetCommitted = true
 		}
-		h.serveCacheHit(w, req, requestID, fetch.payload)
+		if fetch.coalesced {
+			h.serveCoalesced(w, req, requestID, fetch.payload)
+		} else {
+			h.serveCacheHit(w, req, requestID, fetch.payload)
+		}
 		return
 	}
 
@@ -569,6 +573,9 @@ type chatFetch struct {
 	provider string
 	payload  []byte
 	executed bool
+	// coalesced means this request joined another caller's in-flight miss. It
+	// is not a cache hit and must not be reported as one.
+	coalesced bool
 }
 
 // fetchChat performs (or joins) the non-streaming provider call. Concurrent
@@ -585,7 +592,7 @@ func (h *Handler) fetchChat(ctx context.Context, req provider.ChatRequest, reque
 	}
 
 	var fetch chatFetch
-	payload, _, err := h.flight.LoadOrStore(c, key, ttl, func() ([]byte, error) {
+	payload, hit, err := h.flight.LoadOrStore(c, key, ttl, func() ([]byte, error) {
 		// This call is shared by every waiter, so it must not inherit the
 		// leader's request context: a leader that disconnects would cancel the
 		// provider call and turn every follower into a 499. Detach from that
@@ -618,8 +625,23 @@ func (h *Handler) fetchChat(ctx context.Context, req provider.ChatRequest, reque
 		return fetch, nil
 	}
 	fetch.provider = "cache"
+	if !hit {
+		fetch.coalesced = true
+	}
 	_ = json.Unmarshal(payload, &fetch.response)
 	return fetch, nil
+}
+
+// serveCoalesced serves a response produced by another caller's in-flight
+// miss. Reporting it as X-Cache: HIT inflated the cache hit ratio (the follower
+// never touched the cache) and misled clients about caching.
+func (h *Handler) serveCoalesced(w http.ResponseWriter, req provider.ChatRequest, requestID string, data []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Cache", "COALESCED")
+	w.Header().Set("X-Gateway-Provider", "cache")
+	metrics.CacheHits.WithLabelValues("coalesced").Inc()
+	h.log.Info("cache miss coalesced", "model", req.Model, "request_id", requestID)
+	_, _ = w.Write(data)
 }
 
 func (h *Handler) serveCacheHit(w http.ResponseWriter, req provider.ChatRequest, requestID string, data []byte) {

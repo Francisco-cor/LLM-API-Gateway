@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -125,5 +126,91 @@ func TestHealthProviders_AllHealthyReturns200(t *testing.T) {
 	}
 	if body["overall"] != "healthy" {
 		t.Fatalf("overall = %v, want healthy", body["overall"])
+	}
+}
+
+// An empty registry must fail readiness: returning 200 for a gateway with no
+// providers sends traffic to a black hole.
+func TestReadiness_ZeroProvidersReturns503(t *testing.T) {
+	handler := proxy.NewReadinessHandler(proxy.NewRegistry(nil))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503: %s", w.Code, w.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body["status"] != "not_ready" {
+		t.Fatalf("status body = %v, want not_ready", body["status"])
+	}
+}
+
+// Readiness must report one consistent snapshot even while the registry is
+// hot-reloaded between the fan-out and the response.
+func TestReadiness_ReloadSnapshotStaysConsistent(t *testing.T) {
+	mk := func(names ...string) []provider.Provider {
+		out := make([]provider.Provider, 0, len(names))
+		for _, name := range names {
+			out = append(out, &mockProvider{name: name, models: []string{"model-" + name}})
+		}
+		return out
+	}
+	registry := proxy.NewRegistry(mk("a", "b"))
+	handler := proxy.NewReadinessHandlerWithOptions(registry, nil, proxy.HealthOptions{
+		CheckTimeout:      time.Second,
+		ProviderTimeout:   time.Second,
+		ReadinessCacheTTL: time.Millisecond,
+	})
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		small := true
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			small = !small
+			if small {
+				registry.Reload(mk("a"), nil, nil)
+			} else {
+				registry.Reload(mk("a", "b", "c"), nil, nil)
+			}
+			time.Sleep(100 * time.Microsecond)
+		}
+	}()
+	defer func() { close(stop); wg.Wait() }()
+
+	for i := 0; i < 100; i++ {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+		var body struct {
+			Healthy   int            `json:"healthy"`
+			Total     int            `json:"total"`
+			Providers map[string]any `json:"providers"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("probe %d decode: %v", i, err)
+		}
+		if body.Total != len(body.Providers) {
+			t.Fatalf("probe %d: total=%d but providers=%d", i, body.Total, len(body.Providers))
+		}
+		if body.Healthy > body.Total {
+			t.Fatalf("probe %d: healthy=%d exceeds total=%d", i, body.Healthy, body.Total)
+		}
+		wantStatus := http.StatusOK
+		if body.Healthy == 0 {
+			wantStatus = http.StatusServiceUnavailable
+		}
+		if w.Code != wantStatus {
+			t.Fatalf("probe %d: status=%d with healthy=%d total=%d", i, w.Code, body.Healthy, body.Total)
+		}
 	}
 }

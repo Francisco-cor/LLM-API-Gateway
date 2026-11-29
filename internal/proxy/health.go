@@ -181,8 +181,12 @@ func (h *ReadinessHandler) refreshSnapshot(parent context.Context) readinessSnap
 	healthy := 0
 	results := make(map[string]providerStatus)
 
+	// One snapshot feeds both the fan-out and the reported total. Calling All()
+	// again after the fan-out let a concurrent Reload report healthy > total or
+	// a results map that does not match the count.
+	providers := h.registry.All()
 	g, ctx := errgroup.WithContext(probeCtx)
-	for _, p := range h.registry.All() {
+	for _, p := range providers {
 		p := p
 		g.Go(func() error {
 			pCtx, pCancel := context.WithTimeout(ctx, options.ProviderTimeout)
@@ -207,7 +211,7 @@ func (h *ReadinessHandler) refreshSnapshot(parent context.Context) readinessSnap
 		})
 	}
 	_ = g.Wait()
-	snapshot := readinessSnapshot{at: time.Now(), healthy: healthy, total: len(h.registry.All()), providers: results}
+	snapshot := readinessSnapshot{at: time.Now(), healthy: healthy, total: len(providers), providers: results}
 	// errgroup cancels only its own derived context on Wait. Checking the
 	// parent probe context distinguishes "our fan-out deadline expired" from
 	// "the group finished", which matters because caching a partial snapshot
@@ -223,7 +227,9 @@ func (h *ReadinessHandler) refreshSnapshot(parent context.Context) readinessSnap
 
 func (h *ReadinessHandler) writeReadiness(w http.ResponseWriter, snapshot readinessSnapshot) {
 	w.Header().Set("Content-Type", "application/json")
-	if snapshot.healthy == 0 && snapshot.total > 0 {
+	// Zero providers is not ready: routing to an empty registry blackholes
+	// every request even though the process is alive.
+	if snapshot.healthy == 0 {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":    "not_ready",

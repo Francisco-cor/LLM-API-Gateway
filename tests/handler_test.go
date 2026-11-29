@@ -488,14 +488,17 @@ func TestHandler_SingleflightCoalescesMisses(t *testing.T) {
 			t.Fatalf("response %d got %d: %s", i, w.Code, w.Body.String())
 		}
 	}
-	hits := 0
+	hits, coalesced := 0, 0
 	for _, w := range responses {
-		if w.Header().Get("X-Cache") == "HIT" {
+		switch w.Header().Get("X-Cache") {
+		case "HIT":
 			hits++
+		case "COALESCED":
+			coalesced++
 		}
 	}
-	if hits != 1 {
-		t.Fatalf("want exactly one HIT for the coalesced follower, got %d", hits)
+	if hits != 0 || coalesced != 1 {
+		t.Fatalf("want 0 HIT and 1 COALESCED for a shared miss, got hits=%d coalesced=%d", hits, coalesced)
 	}
 }
 
