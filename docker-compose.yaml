@@ -15,7 +15,7 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - GATEWAY_API_KEY=${GATEWAY_API_KEY}
       - ADMIN_API_KEY=${ADMIN_API_KEY}
-      - REDIS_URL=redis://redis:6379/0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-llmgw-dev}@redis:6379/0
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
       - OTEL_TRACES_EXPORTER=otlp
     volumes:
@@ -43,12 +43,13 @@ services:
     environment:
       - GATEWAY_ENV=prod
       - GATEWAY_REPLICAS=1
-      - OPENAI_API_KEY=${OPENAI_API_KEY:?OPENAI_API_KEY is required}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY is required}
-      - GEMINI_API_KEY=${GEMINI_API_KEY:?GEMINI_API_KEY is required}
+      # Any subset is valid; the gateway refuses to start if none is usable.
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - GATEWAY_API_KEY=${GATEWAY_API_KEY:?GATEWAY_API_KEY is required}
       - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY is required}
-      - REDIS_URL=redis://redis:6379/0
+      - REDIS_URL=redis://:${REDIS_PASSWORD:-llmgw-dev}@redis:6379/0
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
       - OTEL_TRACES_EXPORTER=otlp
     volumes:
@@ -58,20 +59,17 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: "1.0"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8080/readyz"]
       interval: 30s
       timeout: 5s
       start_period: 15s
       retries: 3
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 512M
-        reservations:
-          cpus: "0.25"
-          memory: 128M
     restart: unless-stopped
     depends_on:
       redis:
@@ -81,13 +79,21 @@ services:
 
   redis:
     image: redis:7-alpine
+    # Keep the datastore off the LAN even in the dev profile, and require a
+    # password so a host on the same network cannot reset budget/quota keys.
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-llmgw-dev}
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-llmgw-dev}", "--appendonly", "yes"]
     volumes:
       - redis-data:/data
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep PONG"]
       interval: 10s
       timeout: 5s
       start_period: 5s
@@ -96,7 +102,7 @@ services:
   prometheus:
     image: prom/prometheus:v3.0.0
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     command:
@@ -107,9 +113,9 @@ services:
   grafana:
     image: grafana/grafana:11.4.0
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
       - GF_USERS_ALLOW_SIGN_UP=false
     volumes:
       - grafana-storage:/var/lib/grafana
@@ -121,7 +127,7 @@ services:
   jaeger:
     image: jaegertracing/all-in-one:1.62
     ports:
-      - "16686:16686" # UI
+      - "127.0.0.1:16686:16686" # UI
       - "4317:4317"   # OTLP gRPC
       - "4318:4318"   # OTLP HTTP
     environment:
