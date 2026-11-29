@@ -552,7 +552,7 @@ func validateOpenAICompatiblePath(name, field, path string) error {
 		return fmt.Errorf("provider %s: %s path %q must be a path, not an absolute URL", name, field, path)
 	}
 	if strings.Contains(path, "..") {
-		return fmt.Errorf("provider %s: %s path %q must not contain ..", name, field, path)
+		return fmt.Errorf("provider %s: %s path %q must not contain a parent path segment", name, field, path)
 	}
 	return nil
 }

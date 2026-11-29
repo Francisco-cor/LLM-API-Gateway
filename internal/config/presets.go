@@ -269,7 +269,7 @@ func resolveProviderDefaults(name string, p ProviderConfig, explicit map[string]
 	}
 	// Azure deliberately disables the model listing endpoint; only presets
 	// marked NoModelsPath may leave the models path empty.
-	if p.Paths.Models == "" && !hasExplicit("paths.models") && !(hasPreset && preset.NoModelsPath) {
+	if p.Paths.Models == "" && !hasExplicit("paths.models") && (!hasPreset || !preset.NoModelsPath) {
 		p.Paths.Models = defaults.Models
 	}
 	if p.Paths.Health == "" && !hasExplicit("paths.health") {
