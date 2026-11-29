@@ -153,24 +153,86 @@ func (m *Manager) Begin(ctx context.Context, key, fingerprint string) (*Reservat
 	}
 
 	reservation := &Reservation{manager: m, key: key, fingerprint: fingerprint, local: lock}
-	if m.redis != nil {
-		token := newToken()
-		acquired, err := m.acquireRedisLock(ctx, key, token)
+	if m.redis == nil || !m.redis.Active() {
+		return reservation, Proceed, Entry{}
+	}
+
+	token := newToken()
+	ttl := m.lockTTL()
+	acquired, err := m.acquireRedisLock(ctx, key, token, ttl)
+	if err != nil {
+		// The SETNX reply was lost. Inspect what actually happened instead of
+		// guessing: another replica may have completed, or this replica may
+		// already own the lock.
+		state, probeErr := m.inspectRedisKey(ctx, key)
 		switch {
-		case err != nil:
-			// Redis is a shared optimization, not a prerequisite: keep the
-			// local reservation so a single replica still deduplicates.
-		case !acquired:
+		case probeErr != nil:
+			// Redis is unusable: keep the process-local reservation so a
+			// single replica still deduplicates in-flight requests.
+			return reservation, Proceed, Entry{}
+		case state.dataFound:
 			m.releaseLocal(key, lock)
-			if entry, ok := m.waitForEntry(ctx, key); ok {
+			if entry, ok := decodeEntry(state.data); ok {
 				return nil, outcomeFor(entry, fingerprint), entry
 			}
+			return reservation, Proceed, Entry{}
+		case state.lockOwner == token:
+			acquired = true // SETNX applied; only its reply was lost.
+		case state.lockOwner != "":
+			m.releaseLocal(key, lock)
 			return nil, InProgress, Entry{}
 		default:
-			reservation.redisToken = token
+			// SETNX never ran (pre-send failure). Proceed under the local lock.
+			return reservation, Proceed, Entry{}
+		}
+	}
+	if !acquired {
+		m.releaseLocal(key, lock)
+		if entry, ok := m.waitForEntry(ctx, key); ok {
+			return nil, outcomeFor(entry, fingerprint), entry
+		}
+		return nil, InProgress, Entry{}
+	}
+
+	hb := m.startLeaseHeartbeat(key, token, ttl)
+	reservation.redisToken = token
+	reservation.heartbeat = hb
+
+	// The initial lookup may have missed just before another replica stored a
+	// response and released the lock. Re-read the data key now that this
+	// replica owns it so that completed work is replayed instead of re-executed.
+	state, err := m.inspectRedisKey(ctx, key)
+	if err == nil {
+		if state.dataFound {
+			if entry, ok := decodeEntry(state.data); ok {
+				m.abandonRedisReservation(ctx, key, token, hb, lock)
+				return nil, outcomeFor(entry, fingerprint), entry
+			}
+		}
+		if state.lockOwner != token {
+			// The lease expired or was replaced between SETNX and this read.
+			// Do not run concurrently with whoever may now own the key.
+			m.abandonRedisReservation(ctx, key, token, hb, lock)
+			return nil, InProgress, Entry{}
 		}
 	}
 	return reservation, Proceed, Entry{}
+}
+
+// lockTTL returns a lease long enough for the heartbeat to renew at least
+// four times before expiry.
+func (m *Manager) lockTTL() time.Duration {
+	ttl := m.Config().LockTTL
+	if ttl < minRedisLockTTL {
+		ttl = minRedisLockTTL
+	}
+	return ttl
+}
+
+func (m *Manager) abandonRedisReservation(ctx context.Context, key, token string, hb *leaseHeartbeat, lock *localLock) {
+	hb.Stop()
+	m.releaseRedisLock(ctx, key, token)
+	m.releaseLocal(key, lock)
 }
 
 func (m *Manager) waitLocal(ctx context.Context, key string, lock *localLock, fingerprint string) (*Reservation, Outcome, Entry) {
@@ -260,6 +322,9 @@ func (r *Reservation) Abort() {
 }
 
 func (r *Reservation) release(ctx context.Context) {
+	// Stop renewing before deleting: a live heartbeat must not renew a lock
+	// after it was released.
+	r.heartbeat.Stop()
 	if r.redisToken != "" {
 		r.manager.releaseRedisLock(ctx, r.key, r.redisToken)
 	}
@@ -274,6 +339,7 @@ type Reservation struct {
 	fingerprint string
 	local       *localLock
 	redisToken  string
+	heartbeat   *leaseHeartbeat
 	once        sync.Once
 }
 
