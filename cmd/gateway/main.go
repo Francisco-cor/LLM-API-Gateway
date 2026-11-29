@@ -33,12 +33,19 @@ import (
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/redisstore"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/tracing"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/version"
 )
 
 func main() {
 	configPath := flag.String("config", "config.yaml", "path to config file")
 	strictFlag := flag.Bool("strict", false, "apply strict production validation (also enabled by GATEWAY_ENV=prod)")
+	showVersion := flag.Bool("version", false, "print the build version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("llm-api-gateway %s\n", version.String())
+		return
+	}
 
 	strictMode := *strictFlag || strings.EqualFold(os.Getenv("GATEWAY_ENV"), "prod")
 
@@ -55,6 +62,7 @@ func main() {
 	}
 
 	log, logCtl := logger.NewControlled(cfg.Logging.Level, cfg.Logging.Format)
+	log.Info("gateway starting", "version", version.Version, "commit", version.Commit)
 
 	// tracing init (Fase 5) — noop if OTEL env not set
 	shutdownTracing, tracingErr := tracing.Init("llm-api-gateway")

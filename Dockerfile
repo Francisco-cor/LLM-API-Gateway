@@ -19,13 +19,12 @@ COPY . .
 
 ARG VERSION=dev
 ARG COMMIT=unknown
-# main.version/main.commit are not declared in the Go sources yet; -X is a
-# no-op until they are (TODO go-owners). Build metadata still lands in the
-# OCI labels below. -trimpath keeps build paths out of the binary.
+# Inject the same metadata that lands in the OCI labels so `gateway -version`
+# and startup logs can identify the exact build. -trimpath keeps paths out.
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -buildvcs=false \
-      -ldflags="-s -w -buildid= -X main.version=${VERSION} -X main.commit=${COMMIT}" \
+      -ldflags="-s -w -buildid= -X github.com/Francisco-cor/LLM-API-Gateway/internal/version.Version=${VERSION} -X github.com/Francisco-cor/LLM-API-Gateway/internal/version.Commit=${COMMIT}" \
       -o /out/gateway ./cmd/gateway
 
 FROM alpine:3.21
