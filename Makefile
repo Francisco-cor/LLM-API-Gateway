@@ -51,8 +51,11 @@ fuzz:
 fmt:
 	$(GO) fmt ./...
 
+checkfmt:
+	@out="$$(gofmt -l cmd internal tests)"; 	if [ -n "$$out" ]; then echo "gofmt needed:"; echo "$$out"; exit 1; fi
+
 # Local pre-PR gate. Mirrors the fast CI jobs; openapi-lint needs Docker.
-verify: fmt lint test-race
+verify: checkfmt lint test-race
 
 # Contract gates for api/openapi.yaml. Both run in Docker so the host needs no
 # Node/Go toolchain.
