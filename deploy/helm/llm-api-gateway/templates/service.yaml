@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "llm-api-gateway.fullname" . }}
+  labels:
+    {{- include "llm-api-gateway.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+    # Stable named port for the ServiceMonitor. The metrics endpoint shares
+    # the data-plane listener on 8080; keep this distinct from service.port.
+    - name: metrics
+      port: {{ .Values.service.metricsPort }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "llm-api-gateway.selectorLabels" . | nindent 4 }}

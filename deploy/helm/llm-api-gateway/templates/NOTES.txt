@@ -1,0 +1,44 @@
+{{- $fullName := include "llm-api-gateway.fullname" . -}}
+{{- $adminName := include "llm-api-gateway.adminServiceName" . -}}
+LLM API Gateway {{ .Chart.AppVersion }} is installed as {{ $fullName }} in namespace {{ .Release.Namespace }}.
+
+{{- if .Values.existingSecret }}
+
+Credentials are read from the existing Secret "{{ .Values.existingSecret }}".
+Verify these keys exist (each key is exposed as its environment variable):
+{{- range $env, $key := .Values.secretEnv }}
+  - {{ $key }} -> {{ $env }}
+{{- end }}
+{{- else }}
+
+WARNING: existingSecret is empty, so no credential environment variables are
+rendered. Create a Secret and set existingSecret (or use extraEnvFrom) before
+the gateway can pass strict config validation.
+{{- end }}
+
+Data plane:
+  kubectl -n {{ .Release.Namespace }} get pods,svc -l app.kubernetes.io/instance={{ .Release.Name }}
+  In-cluster URL: http://{{ $fullName }}:{{ .Values.service.port }}
+  Health: /livez and /readyz on pod port 8080; metrics: /metrics
+
+{{- if .Values.admin.enabled }}
+
+Admin Service:
+  http://{{ $adminName }}:{{ .Values.admin.port }} (ClusterIP; restrict it with
+  NetworkPolicy or an mTLS proxy). For one-off access:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ $adminName }} {{ .Values.admin.port }}:{{ .Values.admin.port }}
+  curl -H "Authorization: Bearer $ADMIN_API_KEY" http://127.0.0.1:{{ .Values.admin.port }}/admin/config
+{{- else }}
+
+Admin Service is disabled. Use a port-forward for one-off operations:
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ $fullName }} {{ .Values.admin.port }}:{{ .Values.admin.port }}
+{{- end }}
+
+Observability:
+  ServiceMonitor: {{ ternary "enabled" "disabled" .Values.serviceMonitor.enabled }}
+  NetworkPolicy:  {{ ternary "enabled" "disabled" .Values.networkPolicy.enabled }}
+
+Upgrade and roll back with Helm:
+  helm upgrade {{ .Release.Name }} <chart> -n {{ .Release.Namespace }} -f values.yaml
+  helm rollback {{ .Release.Name }} -n {{ .Release.Namespace }}
+  helm history {{ .Release.Name }} -n {{ .Release.Namespace }}

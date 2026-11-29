@@ -1,0 +1,22 @@
+apiVersion: v2
+name: llm-api-gateway
+description: OpenAI-compatible LLM gateway with provider fallback, rate limiting, budgets and caching.
+type: application
+version: 1.2.0
+appVersion: "1.2.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/Francisco-cor/LLM-API-Gateway
+sources:
+  - https://github.com/Francisco-cor/LLM-API-Gateway
+keywords:
+  - llm
+  - gateway
+  - openai
+  - anthropic
+  - gemini
+  - proxy
+maintainers:
+  - name: Francisco Cor
+    url: https://github.com/Francisco-cor
+annotations:
+  category: AI/Machine Learning
