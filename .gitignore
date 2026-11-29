@@ -26,3 +26,7 @@ HANDOFF.md
 PENDING.md
 PLAN.md
 .claude/
+
+# Local audit scratch (not published)
+.audit/
+.worktrees/
