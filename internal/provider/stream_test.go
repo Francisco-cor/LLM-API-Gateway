@@ -1,13 +1,16 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -181,13 +184,13 @@ func TestAnthropicStreamFixtures(t *testing.T) {
 		t.Fatalf("chunks = %d, want 5 (tool start, two args, finish, usage)", len(got))
 	}
 	start := got[0].Choices[0].Delta.ToolCalls[0]
-	if start.Index != 1 || start.ID != "toolu_1" || start.Function.Name != "lookup" {
+	if start.Index != 0 || start.ID != "toolu_1" || start.Function.Name != "lookup" {
 		t.Errorf("tool start = %+v", start)
 	}
 	for _, index := range []int{1, 2} {
 		call := got[index].Choices[0].Delta.ToolCalls[0]
-		if call.Index != 1 || call.ID != "" || call.Function.Name != "" {
-			t.Errorf("tool delta %d = %+v, want only index/arguments", index, call)
+		if call.Index != 0 || call.ID != "" || call.Function.Name != "" {
+			t.Errorf("tool delta %d = %+v, want only ordinal 0/arguments", index, call)
 		}
 	}
 	if got[1].Choices[0].Delta.ToolCalls[0].Function.Arguments != `{"q":` {
@@ -304,7 +307,7 @@ func TestAnthropicStreamStopReasonMapping(t *testing.T) {
 func TestGeminiStreamFixtures(t *testing.T) {
 	fixture := "" +
 		"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n" +
-		"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"lookup\"}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"thoughtsTokenCount\":4,\"totalTokenCount\":9}}\n\n"
+		"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"lookup\"}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":3,\"cachedContentTokenCount\":2,\"candidatesTokenCount\":2,\"thoughtsTokenCount\":4,\"totalTokenCount\":9}}\n\n"
 
 	srv, requests := captureProviderRequest(t, func(w http.ResponseWriter, _ *http.Request) {
 		writeSSE(w, fixture)
@@ -338,6 +341,12 @@ func TestGeminiStreamFixtures(t *testing.T) {
 	}
 	if usage.CompletionTokensDetails == nil || usage.CompletionTokensDetails.ReasoningTokens != 4 {
 		t.Errorf("reasoning tokens = %+v", usage.CompletionTokensDetails)
+	}
+	if usage.PromptTokensDetails == nil || usage.PromptTokensDetails.CachedTokens != 2 {
+		t.Errorf("cached tokens = %+v, want 2", usage.PromptTokensDetails)
+	}
+	if got[0].ID == "" || got[0].ID != got[2].ID {
+		t.Errorf("stream ids = %q/%q, want one non-empty id per request", got[0].ID, got[2].ID)
 	}
 	if got[2].Choices == nil {
 		t.Error("usage chunk choices must be an empty slice, not null")
@@ -373,9 +382,14 @@ func TestGeminiStreamSafetyErrorsAndTruncation(t *testing.T) {
 			wantErr: "backend down",
 		},
 		{
-			name:    "prompt feedback block",
-			body:    "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
-			wantErr: "SAFETY",
+			name:       "prompt feedback block",
+			body:       "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
+			wantFinish: "content_filter",
+		},
+		{
+			name:       "malformed function call",
+			body:       "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n",
+			wantFinish: "content_filter",
 		},
 		{
 			name:    "truncated without finishReason",
@@ -559,5 +573,195 @@ func TestGeminiDiscoverModelsPaginates(t *testing.T) {
 	second := <-requests
 	if first.query == "" || !strings.Contains(second.query, "pageToken=page-2") {
 		t.Errorf("queries = %q %q", first.query, second.query)
+	}
+}
+
+// TestSSEReaderOversizedEventAfterEventField is the regression for a frame
+// with a preceding event: line: readLine returned errSSEEventTooLarge with a
+// nil line, Next treated it as a blank-line terminator and returned the
+// partial event with no error.
+func TestSSEReaderOversizedEventAfterEventField(t *testing.T) {
+	oversized := strings.Repeat("y", maxSSEEventSize+1)
+	reader := newSSEReader(strings.NewReader("event: content_block_delta\ndata: " + oversized + "\n\n"))
+	event, err := reader.Next()
+	if !errors.Is(err, errSSEEventTooLarge) {
+		t.Fatalf("error = %v, want errSSEEventTooLarge (event=%+v)", err, event)
+	}
+}
+
+// TestStreamIdleTimeoutUnblocksHeadersThenStall proves a provider that sends
+// response headers and then stalls cannot pin a stream handler forever.
+func TestStreamIdleTimeoutUnblocksHeadersThenStall(t *testing.T) {
+	previous := streamIdleTimeout
+	streamIdleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { streamIdleTimeout = previous })
+
+	cases := []struct {
+		name  string
+		model string
+		build func(baseURL string) Provider
+	}{
+		{"openai", "gpt-test", func(baseURL string) Provider { return NewOpenAI("secret", baseURL, time.Second, nil) }},
+		{"anthropic", "claude-test", func(baseURL string) Provider { return NewAnthropic("secret", baseURL, time.Second, nil) }},
+		{"gemini", "gemini-test", func(baseURL string) Provider { return NewGemini("secret", baseURL, time.Second, nil) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				<-release
+			}))
+			defer srv.Close()
+			defer close(release)
+
+			start := time.Now()
+			chunks, errs := tc.build(srv.URL).SendStream(context.Background(), ChatRequest{
+				Model:    tc.model,
+				Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+			})
+			_, err := collectStream(t, chunks, errs)
+			if err == nil || !strings.Contains(err.Error(), ErrStreamIdle.Error()) {
+				t.Fatalf("error = %v, want %v", err, ErrStreamIdle)
+			}
+			if IsRetryable(err) {
+				t.Errorf("idle stream error must not be retryable: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed > 5*time.Second {
+				t.Errorf("idle timeout took %s, want under 5s", elapsed)
+			}
+		})
+	}
+}
+
+// TestHealthCheckDrainsBodiesForKeepAlive counts accepted connections: a
+// health body that is not drained forces a new TCP/TLS connection per probe.
+func TestHealthCheckDrainsBodiesForKeepAlive(t *testing.T) {
+	payload := bytes.Repeat([]byte("{} "), 32<<10)
+	cases := []struct {
+		name  string
+		build func(baseURL string) Provider
+	}{
+		{"anthropic", func(baseURL string) Provider { return NewAnthropic("secret", baseURL, time.Second, nil) }},
+		{"gemini", func(baseURL string) Provider { return NewGemini("secret", baseURL, time.Second, nil) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var accepted atomic.Int64
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(payload)
+			}))
+			srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateNew {
+					accepted.Add(1)
+				}
+			}
+			srv.Start()
+			defer srv.Close()
+
+			p := tc.build(srv.URL)
+			for i := 0; i < 2; i++ {
+				if err := p.HealthCheck(context.Background()); err != nil {
+					t.Fatalf("HealthCheck %d failed: %v", i, err)
+				}
+			}
+			if got := accepted.Load(); got != 1 {
+				t.Fatalf("connections = %d, want 1 (health body must be drained for keep-alive)", got)
+			}
+		})
+	}
+}
+
+// TestAnthropicStreamToolCallIndexUsesToolOrdinal covers a text block before
+// two tool blocks: OpenAI's tool-call index counts tools, not content blocks,
+// so the two tools must be [0,1] even though their content blocks are 1 and 2.
+func TestAnthropicStreamToolCallIndexUsesToolOrdinal(t *testing.T) {
+	fixture := "" +
+		"event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n" +
+		"event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n" +
+		"event: content_block_start\ndata: {\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_a\",\"name\":\"a\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" +
+		"event: content_block_start\ndata: {\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_b\",\"name\":\"b\"}}\n\n" +
+		"event: content_block_delta\ndata: {\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" +
+		"event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n" +
+		"event: message_stop\ndata: {}\n\n"
+
+	srv, _ := captureProviderRequest(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w, fixture)
+	})
+	p := NewAnthropic("secret", srv.URL, time.Second, nil)
+	chunks, errs := p.SendStream(context.Background(), ChatRequest{
+		Model:    "claude-test",
+		Messages: []ChatMessage{{Role: "user", Content: "find both"}},
+	})
+	got, err := collectStream(t, chunks, errs)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var indexes []int
+	var names []string
+	for _, chunk := range got {
+		for _, call := range chunk.Choices[0].Delta.ToolCalls {
+			indexes = append(indexes, call.Index)
+			if call.Function.Name != "" {
+				names = append(names, call.Function.Name)
+			}
+		}
+	}
+	wantIndexes := []int{0, 0, 1, 1}
+	if len(indexes) != len(wantIndexes) {
+		t.Fatalf("tool indexes = %v, want %v", indexes, wantIndexes)
+	}
+	for i := range wantIndexes {
+		if indexes[i] != wantIndexes[i] {
+			t.Fatalf("tool indexes = %v, want %v", indexes, wantIndexes)
+		}
+	}
+	if len(names) != 2 || names[0] != "a" || names[1] != "b" {
+		t.Fatalf("tool names = %v, want [a b]", names)
+	}
+}
+
+// TestAnthropicStreamIDsAreUniqueAcrossRequests ensures synthetic stream ids
+// do not collide between concurrent requests that reuse the same adapter.
+func TestAnthropicStreamIDsAreUniqueAcrossRequests(t *testing.T) {
+	fixture := "" +
+		"event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+		"event: message_stop\ndata: {}\n\n"
+	srv, _ := captureProviderRequest(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeSSE(w, fixture)
+	})
+	p := NewAnthropic("secret", srv.URL, time.Second, nil)
+
+	ids := make(chan string, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			chunks, errs := p.SendStream(context.Background(), ChatRequest{
+				Model:    "claude-test",
+				Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+			})
+			id := ""
+			for chunk := range chunks {
+				if id == "" {
+					id = chunk.ID
+				}
+			}
+			for range errs {
+			}
+			ids <- id
+		}()
+	}
+	first, second := <-ids, <-ids
+	if first == "" || second == "" {
+		t.Fatalf("ids = %q and %q, want non-empty", first, second)
+	}
+	if first == second {
+		t.Fatalf("ids = %q and %q, want distinct per request", first, second)
 	}
 }

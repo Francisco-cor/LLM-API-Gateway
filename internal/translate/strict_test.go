@@ -184,7 +184,7 @@ func TestAnthropicToolsDefaultSchemaAndInvalidArguments(t *testing.T) {
 
 func TestGeminiStrictMessagesParametersAndTools(t *testing.T) {
 	temp := 3.0
-	n := 2
+	n := 1
 	req := types.ChatRequest{
 		Temperature: &temp,
 		Stop:        []string{"END"},
@@ -215,7 +215,7 @@ func TestGeminiStrictMessagesParametersAndTools(t *testing.T) {
 	if len(native.GenerationConfig.StopSequences) != 1 || native.GenerationConfig.StopSequences[0] != "END" {
 		t.Errorf("stopSequences = %v", native.GenerationConfig.StopSequences)
 	}
-	if native.GenerationConfig.CandidateCount == nil || *native.GenerationConfig.CandidateCount != 2 {
+	if native.GenerationConfig.CandidateCount == nil || *native.GenerationConfig.CandidateCount != 1 {
 		t.Errorf("candidateCount = %v", native.GenerationConfig.CandidateCount)
 	}
 	image := native.Contents[0].Parts[0].InlineData
@@ -259,9 +259,21 @@ func TestGeminiStrictRejectsUnsupportedInput(t *testing.T) {
 		t.Fatal("expected remote image URL to be rejected for gemini")
 	}
 
-	n := 9
-	if _, err := ToGeminiStrict(types.ChatRequest{N: &n}); err == nil {
-		t.Fatal("expected n>8 to be rejected for gemini")
+	for _, n := range []int{2, 8, 9} {
+		value := n
+		_, err := ToGeminiStrict(types.ChatRequest{N: &value})
+		var translationErr *Error
+		if !errors.As(err, &translationErr) || translationErr.Code != "unsupported_parameter" || translationErr.Parameter != "n" {
+			t.Errorf("n=%d error = %v, want unsupported_parameter for n", n, err)
+		}
+	}
+	one := 1
+	native, err := ToGeminiStrict(types.ChatRequest{N: &one})
+	if err != nil {
+		t.Fatalf("n=1 rejected: %v", err)
+	}
+	if native.GenerationConfig.CandidateCount == nil || *native.GenerationConfig.CandidateCount != 1 {
+		t.Errorf("n=1 candidateCount = %v", native.GenerationConfig.CandidateCount)
 	}
 	if _, err := ToGeminiStrict(types.ChatRequest{ResponseFormat: &types.ResponseFormat{Type: "json_schema"}}); err == nil {
 		t.Fatal("expected json_schema to be rejected for gemini")
@@ -336,17 +348,27 @@ func TestGeminiResponseReasoningUsageAndFinishReasons(t *testing.T) {
 		FinishReason: "STOP",
 	})
 	resp.UsageMetadata = GeminiUsageMetadata{
-		PromptTokenCount:     10,
-		CandidatesTokenCount: 5,
-		ThoughtsTokenCount:   3,
-		TotalTokenCount:      18,
+		PromptTokenCount:        10,
+		CachedContentTokenCount: 8,
+		CandidatesTokenCount:    5,
+		ThoughtsTokenCount:      3,
+		TotalTokenCount:         18,
 	}
 	got := FromGemini(resp, "gemini-test")
+	if got.ID == "" {
+		t.Error("gemini response id must not be empty")
+	}
+	if got.Usage.PromptTokens != 10 {
+		t.Errorf("prompt tokens = %d, want promptTokenCount unchanged at 10", got.Usage.PromptTokens)
+	}
 	if got.Usage.CompletionTokens != 8 || got.Usage.TotalTokens != 18 {
 		t.Errorf("usage = %+v, want completion 8 total 18", got.Usage)
 	}
 	if got.Usage.CompletionTokensDetails == nil || got.Usage.CompletionTokensDetails.ReasoningTokens != 3 {
 		t.Errorf("reasoning tokens = %+v", got.Usage.CompletionTokensDetails)
+	}
+	if got.Usage.PromptTokensDetails == nil || got.Usage.PromptTokensDetails.CachedTokens != 8 {
+		t.Errorf("cached tokens = %+v, want 8", got.Usage.PromptTokensDetails)
 	}
 	if got.Choices[0].FinishReason != "tool_calls" {
 		t.Errorf("finish_reason = %q, want tool_calls", got.Choices[0].FinishReason)
@@ -359,10 +381,110 @@ func TestGeminiResponseReasoningUsageAndFinishReasons(t *testing.T) {
 		t.Errorf("arguments = %q, want {}", calls[0].Function.Arguments)
 	}
 
-	filters := []string{"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL"}
+	filters := []string{"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL", "IMAGE_SAFETY", "LANGUAGE", "OTHER"}
 	for _, reason := range filters {
 		if got := GeminiFinishReason(reason, false); got != "content_filter" {
 			t.Errorf("GeminiFinishReason(%q) = %q, want content_filter", reason, got)
 		}
+	}
+}
+
+func TestGeminiPromptBlockIsAContentFilter(t *testing.T) {
+	resp := GeminiResponse{}
+	resp.PromptFeedback.BlockReason = "SAFETY"
+	got := FromGemini(resp, "gemini-test")
+	if len(got.Choices) != 1 || got.Choices[0].FinishReason != "content_filter" {
+		t.Fatalf("choices = %+v, want one content_filter choice", got.Choices)
+	}
+	if got.Choices[0].Message.Content != "" {
+		t.Errorf("blocked prompt content = %q, want empty", got.Choices[0].Message.Content)
+	}
+	if got.ID == "" {
+		t.Error("blocked response id must not be empty")
+	}
+}
+
+func TestGeminiResponseIDIsUnique(t *testing.T) {
+	first := FromGemini(GeminiResponse{}, "gemini-test")
+	second := FromGemini(GeminiResponse{}, "gemini-test")
+	if first.ID == "" || second.ID == "" || first.ID == second.ID {
+		t.Fatalf("ids = %q and %q, want non-empty and distinct", first.ID, second.ID)
+	}
+}
+
+func TestAnthropicHonorsDisableParallelToolUse(t *testing.T) {
+	tools := []types.Tool{{Type: "function", Function: types.ToolFunc{Name: "lookup"}}}
+	disabled, enabled := false, true
+
+	tests := []struct {
+		name        string
+		tools       []types.Tool
+		choice      any
+		parallel    *bool
+		wantType    string
+		wantName    string
+		wantDisable bool
+	}{
+		{
+			name: "auto choice gains disable flag", tools: tools, parallel: &disabled,
+			wantType: "auto", wantDisable: true,
+		},
+		{
+			name: "required merges with disable flag", tools: tools, parallel: &disabled, choice: "required",
+			wantType: "any", wantDisable: true,
+		},
+		{
+			name: "function choice keeps tool and name", tools: tools, parallel: &disabled,
+			choice:   map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}},
+			wantType: "tool", wantName: "lookup", wantDisable: true,
+		},
+		{
+			name: "none is left untouched", tools: tools, parallel: &disabled, choice: "none",
+			wantType: "none",
+		},
+		{
+			name: "parallel enabled leaves choice nil", tools: tools, parallel: &enabled,
+		},
+		{
+			name: "no tools leaves choice nil", parallel: &disabled,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			native, err := ToAnthropicStrict(types.ChatRequest{
+				Tools:             tc.tools,
+				ToolChoice:        tc.choice,
+				ParallelToolCalls: tc.parallel,
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantType == "" {
+				if native.ToolChoice != nil {
+					t.Fatalf("tool_choice = %#v, want nil", native.ToolChoice)
+				}
+				return
+			}
+			switch choice := native.ToolChoice.(type) {
+			case map[string]string:
+				if choice["type"] != tc.wantType || choice["name"] != tc.wantName {
+					t.Errorf("tool_choice = %#v, want type %q name %q", choice, tc.wantType, tc.wantName)
+				}
+				if tc.wantDisable {
+					t.Errorf("tool_choice = %#v, missing disable_parallel_tool_use", choice)
+				}
+			case map[string]any:
+				name, _ := choice["name"].(string)
+				if choice["type"] != tc.wantType || name != tc.wantName {
+					t.Errorf("tool_choice = %#v, want type %q name %q", choice, tc.wantType, tc.wantName)
+				}
+				got, _ := choice["disable_parallel_tool_use"].(bool)
+				if got != tc.wantDisable {
+					t.Errorf("disable_parallel_tool_use = %v, want %v", got, tc.wantDisable)
+				}
+			default:
+				t.Fatalf("tool_choice = %#v (%T)", native.ToolChoice, native.ToolChoice)
+			}
+		})
 	}
 }

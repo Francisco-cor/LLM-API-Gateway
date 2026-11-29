@@ -72,6 +72,11 @@ func (r *sseReader) Next() (sseEvent, error) {
 
 	for {
 		line, err := r.readLine()
+		// A frame that already has an event: field must not swallow a fatal
+		// read error on the next line; only EOF may return the partial event.
+		if err != nil && !errors.Is(err, io.EOF) {
+			return sseEvent{}, err
+		}
 		if data.Len()+len(line) > maxSSEEventSize {
 			return sseEvent{}, errSSEEventTooLarge
 		}

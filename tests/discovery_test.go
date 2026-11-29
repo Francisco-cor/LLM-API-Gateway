@@ -1,10 +1,12 @@
 package tests
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -67,5 +69,36 @@ func TestGemini_DiscoverModels(t *testing.T) {
 	p.SetModels(models)
 	if len(p.Models()) != 3 {
 		t.Error("SetModels failed for gemini")
+	}
+}
+
+// TestDiscoveryRejectsOversizedCatalog keeps the documented 8 MiB upstream
+// bound true for /models, not just chat and embeddings.
+func TestDiscoveryRejectsOversizedCatalog(t *testing.T) {
+	catalog := bytes.Repeat([]byte(" "), 9<<20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(catalog)
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		name     string
+		discover func() ([]string, error)
+	}{
+		{"openai", func() ([]string, error) {
+			return provider.NewOpenAI("test-key", srv.URL+"/v1", 5*time.Second, nil).DiscoverModels(context.Background())
+		}},
+		{"gemini", func() ([]string, error) {
+			return provider.NewGemini("test-key", srv.URL, 5*time.Second, nil).DiscoverModels(context.Background())
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.discover()
+			if err == nil || !strings.Contains(err.Error(), "exceeds") {
+				t.Fatalf("error = %v, want bounded-response error", err)
+			}
+		})
 	}
 }

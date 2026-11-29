@@ -225,7 +225,9 @@ func (o *OpenAI) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 			return
 		}
 
-		reader := newSSEReader(resp.Body)
+		streamBody := newStreamBody(resp.Body)
+		defer streamBody.Close()
+		reader := newSSEReader(streamBody)
 		sawDone := false
 		for {
 			event, err := reader.Next()

@@ -3,6 +3,7 @@ package provider
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -53,6 +54,90 @@ func newStreamHTTPClient() *http.Client {
 		Timeout:   0,
 		Transport: sharedStreamTransport,
 	}
+}
+
+// ErrStreamIdle reports an upstream stream that stopped sending bytes. It is
+// not retryable: response headers were already received, so retrying could
+// duplicate a partially delivered completion.
+var ErrStreamIdle = errors.New("upstream stream idle timeout")
+
+// defaultStreamIdleTimeout bounds the gap between upstream stream bytes.
+// http.Client.Timeout cannot cover streams because it also caps the total
+// generation time; this guard only catches headers-then-stall upstreams
+// (half-open TCP, overloaded backend) that would otherwise pin the handler.
+const defaultStreamIdleTimeout = 90 * time.Second
+
+// streamIdleTimeout is a variable so tests can shorten it; production always
+// uses defaultStreamIdleTimeout.
+var streamIdleTimeout = defaultStreamIdleTimeout
+
+// newStreamBody applies the idle guard to an SSE response body.
+func newStreamBody(body io.ReadCloser) io.ReadCloser {
+	return newIdleTimeoutBody(body, streamIdleTimeout)
+}
+
+// idleTimeoutBody closes the underlying stream when no bytes arrive within
+// timeout, unblocking a pending Read with ErrStreamIdle.
+type idleTimeoutBody struct {
+	body    io.ReadCloser
+	timeout time.Duration
+
+	mu     sync.Mutex
+	timer  *time.Timer
+	err    error
+	closed bool
+}
+
+func newIdleTimeoutBody(body io.ReadCloser, timeout time.Duration) *idleTimeoutBody {
+	guard := &idleTimeoutBody{body: body, timeout: timeout}
+	if timeout > 0 {
+		guard.timer = time.AfterFunc(timeout, guard.expire)
+	}
+	return guard
+}
+
+func (g *idleTimeoutBody) expire() {
+	g.mu.Lock()
+	if g.closed || g.err != nil {
+		g.mu.Unlock()
+		return
+	}
+	g.err = ErrStreamIdle
+	g.mu.Unlock()
+	// Closing an HTTP response body unblocks reads that are waiting on the
+	// upstream socket; Read then reports ErrStreamIdle instead of a bare
+	// "read on closed response body".
+	_ = g.body.Close()
+}
+
+func (g *idleTimeoutBody) Read(p []byte) (int, error) {
+	n, err := g.body.Read(p)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if n > 0 {
+		if g.timer != nil {
+			g.timer.Reset(g.timeout)
+		}
+		return n, nil
+	}
+	if g.err != nil {
+		return 0, g.err
+	}
+	return n, err
+}
+
+func (g *idleTimeoutBody) Close() error {
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return nil
+	}
+	g.closed = true
+	if g.timer != nil {
+		g.timer.Stop()
+	}
+	g.mu.Unlock()
+	return g.body.Close()
 }
 
 // buffer pool for JSON encoding to avoid repeated allocations at high RPS.

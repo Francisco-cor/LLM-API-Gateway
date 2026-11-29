@@ -124,20 +124,9 @@ func (g *Gemini) Send(ctx context.Context, req ChatRequest) (ChatResponse, error
 	if err := json.Unmarshal(data, &native); err != nil {
 		return ChatResponse{}, fmt.Errorf("parse response: %w", err)
 	}
-	if len(native.Candidates) == 0 && native.PromptFeedback.BlockReason != "" {
-		return ChatResponse{}, &ProviderError{
-			ProviderName: g.Name(),
-			Message:      "prompt blocked by gemini: " + native.PromptFeedback.BlockReason,
-			Retryable:    false,
-		}
-	}
-	if len(native.Candidates) > 0 && native.Candidates[0].FinishReason == "MALFORMED_FUNCTION_CALL" {
-		return ChatResponse{}, &ProviderError{
-			ProviderName: g.Name(),
-			Message:      "gemini returned a malformed function call",
-			Retryable:    false,
-		}
-	}
+	// Blocked prompts and malformed function calls are reported as a normal
+	// chat.completion with finish_reason=content_filter, matching OpenAI and
+	// Anthropic refusal semantics instead of a misleading 502.
 	result := translate.FromGemini(native, req.Model)
 	result.Model = req.Model
 	return result, nil
@@ -200,6 +189,7 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 		}
 
 		created := time.Now().Unix()
+		messageID := translate.NewResponseID("gemini")
 		includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
 		var lastUsage *Usage
 		toolCallCount := 0
@@ -222,7 +212,7 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 			usage := *lastUsage
 			lastUsage = nil
 			return emit(StreamChunk{
-				ID:      "chatcmpl-gemini",
+				ID:      messageID,
 				Object:  "chat.completion.chunk",
 				Created: created,
 				Model:   req.Model,
@@ -231,7 +221,9 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 			})
 		}
 
-		reader := newSSEReader(resp.Body)
+		streamBody := newStreamBody(resp.Body)
+		defer streamBody.Close()
+		reader := newSSEReader(streamBody)
 		for {
 			event, err := reader.Next()
 			if err != nil {
@@ -271,24 +263,22 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 			}
 			if len(native.Candidates) == 0 {
 				if native.PromptFeedback.BlockReason != "" {
-					errCh <- &ProviderError{
-						ProviderName: g.Name(),
-						Message:      "prompt blocked by gemini: " + native.PromptFeedback.BlockReason,
-						Retryable:    false,
+					finishReason := "content_filter"
+					if !emit(StreamChunk{
+						ID:      messageID,
+						Object:  "chat.completion.chunk",
+						Created: created,
+						Model:   req.Model,
+						Choices: []StreamChoice{{Index: 0, FinishReason: &finishReason}},
+					}) {
+						return
 					}
-					return
+					sawFinish = true
+					break
 				}
 				continue
 			}
 			candidate := native.Candidates[0]
-			if candidate.FinishReason == "MALFORMED_FUNCTION_CALL" {
-				errCh <- &ProviderError{
-					ProviderName: g.Name(),
-					Message:      "gemini returned a malformed function call",
-					Retryable:    false,
-				}
-				return
-			}
 			if sawFinish {
 				continue
 			}
@@ -325,7 +315,7 @@ func (g *Gemini) SendStream(ctx context.Context, req ChatRequest) (<-chan Stream
 				continue
 			}
 			chunk := StreamChunk{
-				ID:      "chatcmpl-gemini",
+				ID:      messageID,
 				Object:  "chat.completion.chunk",
 				Created: created,
 				Model:   req.Model,
@@ -369,6 +359,11 @@ func geminiUsage(metadata translate.GeminiUsageMetadata) *Usage {
 		CompletionTokens: completionTokens,
 		TotalTokens:      total,
 	}
+	if metadata.CachedContentTokenCount > 0 {
+		usage.PromptTokensDetails = &PromptTokensDetails{
+			CachedTokens: metadata.CachedContentTokenCount,
+		}
+	}
 	if metadata.ThoughtsTokenCount > 0 {
 		usage.CompletionTokensDetails = &CompletionTokensDetails{
 			ReasoningTokens: metadata.ThoughtsTokenCount,
@@ -395,7 +390,13 @@ func (g *Gemini) HealthCheck(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	// Drain the (bounded) body so keep-alive connections are reusable and a
+	// hostile health endpoint cannot stream without limit.
+	if _, readErr := readProviderResponse(resp.Body); readErr != nil {
+		resp.Body.Close()
+		return fmt.Errorf("read response: %w", readErr)
+	}
+	resp.Body.Close()
 
 	switch {
 	case resp.StatusCode == http.StatusOK:
@@ -574,13 +575,18 @@ func (g *Gemini) DiscoverModels(ctx context.Context) ([]string, error) {
 			} `json:"models"`
 			NextPageToken string `json:"nextPageToken"`
 		}
-		decodeErr := json.NewDecoder(resp.Body).Decode(&body)
+		// Discovery goes through the shared 8 MiB cap; a misconfigured or
+		// hostile catalog must not be able to stream unbounded JSON into memory.
+		data, readErr := readProviderResponse(resp.Body)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
 		}
-		if decodeErr != nil {
-			return nil, decodeErr
+		if readErr != nil {
+			return nil, fmt.Errorf("read models response: %w", readErr)
+		}
+		if err := json.Unmarshal(data, &body); err != nil {
+			return nil, err
 		}
 		for _, m := range body.Models {
 			name := strings.TrimPrefix(m.Name, "models/")

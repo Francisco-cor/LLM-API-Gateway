@@ -82,10 +82,11 @@ type GeminiGenConfig struct {
 }
 
 type GeminiUsageMetadata struct {
-	PromptTokenCount     int `json:"promptTokenCount"`
-	CandidatesTokenCount int `json:"candidatesTokenCount"`
-	ThoughtsTokenCount   int `json:"thoughtsTokenCount"`
-	TotalTokenCount      int `json:"totalTokenCount"`
+	PromptTokenCount        int `json:"promptTokenCount"`
+	CachedContentTokenCount int `json:"cachedContentTokenCount"`
+	CandidatesTokenCount    int `json:"candidatesTokenCount"`
+	ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+	TotalTokenCount         int `json:"totalTokenCount"`
 }
 
 // GeminiResponse is the native Gemini generateContent response body.
@@ -160,8 +161,11 @@ func ToGeminiStrict(req types.ChatRequest) (GeminiRequest, error) {
 	}
 	config.StopSequences = stops
 	if req.N != nil {
-		if *req.N < 1 || *req.N > 8 {
-			return GeminiRequest{}, unsupportedParameter("n", "gemini candidateCount must be between 1 and 8")
+		if *req.N > 1 {
+			return GeminiRequest{}, unsupportedParameter("n", "gemini returns a single candidate; n>1 is not supported")
+		}
+		if *req.N < 1 {
+			return GeminiRequest{}, invalidRequest("n must be a positive integer")
 		}
 		config.CandidateCount = req.N
 	}
@@ -438,6 +442,10 @@ func FromGemini(resp GeminiResponse, model string) types.ChatResponse {
 			}
 		}
 		finishReason = GeminiFinishReason(candidate.FinishReason, len(toolCalls) > 0)
+	} else if resp.PromptFeedback.BlockReason != "" {
+		// A blocked prompt is a normal filtered completion, not a gateway
+		// failure: OpenAI reports this as a 200 with content_filter.
+		finishReason = "content_filter"
 	}
 
 	promptTokens := resp.UsageMetadata.PromptTokenCount
@@ -452,8 +460,16 @@ func FromGemini(resp GeminiResponse, model string) types.ChatResponse {
 			ReasoningTokens: resp.UsageMetadata.ThoughtsTokenCount,
 		}
 	}
+	// Gemini's promptTokenCount already includes the cached prefix, matching
+	// OpenAI's convention, so only the breakdown changes.
+	if resp.UsageMetadata.CachedContentTokenCount > 0 {
+		usage.PromptTokensDetails = &types.PromptTokensDetails{
+			CachedTokens: resp.UsageMetadata.CachedContentTokenCount,
+		}
+	}
 
 	return types.ChatResponse{
+		ID:      NewResponseID("gemini"),
 		Object:  "chat.completion",
 		Created: responseCreated(),
 		Model:   model,
@@ -471,7 +487,7 @@ func GeminiFinishReason(reason string, hasToolCalls bool) string {
 	switch reason {
 	case "MAX_TOKENS":
 		return "length"
-	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL":
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL", "IMAGE_SAFETY", "LANGUAGE", "OTHER":
 		return "content_filter"
 	case "STOP":
 		if hasToolCalls {

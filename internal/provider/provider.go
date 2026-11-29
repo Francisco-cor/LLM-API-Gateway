@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/types"
@@ -86,22 +89,36 @@ func IsNoProvider(err error) bool {
 	return errors.Is(err, ErrNoProvider)
 }
 
+// parseRetryAfter accepts the two RFC 9110 forms plus the fractional seconds
+// some gateways emit. Anything else (including trailing garbage) is ignored
+// rather than guessed at.
 func parseRetryAfter(v string) time.Duration {
+	v = strings.TrimSpace(v)
 	if v == "" {
 		return 0
 	}
-	if secs, err := time.ParseDuration(v + "s"); err == nil {
-		return secs
+	if seconds, err := strconv.ParseInt(v, 10, 64); err == nil {
+		return retryAfterDuration(float64(seconds))
+	}
+	if seconds, err := strconv.ParseFloat(v, 64); err == nil {
+		return retryAfterDuration(seconds)
 	}
 	if t, err := http.ParseTime(v); err == nil {
 		if d := time.Until(t); d > 0 {
 			return d
 		}
-		return 0
-	}
-	var s int64
-	if _, err := fmt.Sscanf(v, "%d", &s); err == nil && s >= 0 {
-		return time.Duration(s) * time.Second
 	}
 	return 0
+}
+
+func retryAfterDuration(seconds float64) time.Duration {
+	if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds <= 0 {
+		return 0
+	}
+	// Saturate instead of overflowing into a negative duration.
+	maxSeconds := float64(math.MaxInt64) / float64(time.Second)
+	if seconds >= maxSeconds {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(seconds * float64(time.Second))
 }
