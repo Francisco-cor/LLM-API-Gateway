@@ -533,11 +533,18 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
-	// fallback_chain must reference known providers
-	for _, name := range c.FallbackChain {
+	// fallback_chain must reference known providers, without duplicates: a
+	// repeated hop only retries the same provider and hides the intended
+	// failover path.
+	seenFallback := make(map[string]int, len(c.FallbackChain))
+	for i, name := range c.FallbackChain {
 		if _, ok := c.Providers[name]; !ok {
 			return fmt.Errorf("fallback_chain references unknown provider %q", name)
 		}
+		if prev, dup := seenFallback[name]; dup {
+			return fmt.Errorf("fallback_chain[%d] duplicates provider %q (already at [%d])", i, name, prev)
+		}
+		seenFallback[name] = i
 	}
 	// A provider in the fallback chain with an unresolved key would be skipped
 	// at runtime, silently shrinking the failover path. Local development mode
@@ -718,6 +725,17 @@ func (c *Config) Validate() error {
 	if !c.Admin.AllowInsecure {
 		if c.Admin.APIKey == "" || isUnresolvedPlaceholder(c.Admin.APIKey) {
 			return fmt.Errorf("admin.api_key is required unless admin.allow_insecure is true: set ADMIN_API_KEY or enable insecure local mode")
+		}
+		// The admin key authorizes config writes and pprof. Enforce the same
+		// entropy floor as tenant keys and keep the two credential classes
+		// separate so a leaked tenant key cannot reach the control plane.
+		if len(c.Admin.APIKey) < 32 {
+			return fmt.Errorf("admin.api_key must be at least 32 characters when authentication is enforced (set admin.allow_insecure=true for local development)")
+		}
+		for i, k := range c.Auth.Keys {
+			if k.Key != "" && k.Key == c.Admin.APIKey {
+				return fmt.Errorf("admin.api_key must differ from auth.keys[%d].key: the control plane and the data plane need separate credentials", i)
+			}
 		}
 	} else {
 		// Insecure mode is a local-development escape hatch, not a license to

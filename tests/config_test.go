@@ -65,7 +65,7 @@ providers:
 fallback_chain: [openai]
 admin:
   port: 8081
-  api_key: admin-test-key
+  api_key: admin-test-key-0123456789abcdef0123
   allow_insecure: false
 logging:
   level: info
@@ -146,7 +146,7 @@ logging:`, 1)
 
 func TestConfig_AdminKeyRequiredUnlessInsecure(t *testing.T) {
 	t.Setenv("ADMIN_API_KEY", "")
-	content := strings.Replace(baseConfigYAML(""), "  api_key: admin-test-key\n", "", 1)
+	content := strings.Replace(baseConfigYAML(""), "  api_key: admin-test-key-0123456789abcdef0123\n", "", 1)
 	if _, err := loadConfig(t, content); err == nil {
 		t.Fatal("missing admin.api_key was accepted with allow_insecure=false")
 	}
@@ -218,7 +218,7 @@ admin:
 
 func TestConfig_UnresolvedCriticalSecretsFail(t *testing.T) {
 	admin := strings.Replace(baseConfigYAML(""),
-		"api_key: admin-test-key", "api_key: ${GATEWAY_TEST_UNRESOLVED_ADMIN_9f3}", 1)
+		"api_key: admin-test-key-0123456789abcdef0123", "api_key: ${GATEWAY_TEST_UNRESOLVED_ADMIN_9f3}", 1)
 	if _, err := loadConfig(t, admin); err == nil {
 		t.Fatal("unresolved admin api_key was accepted")
 	}
@@ -701,7 +701,7 @@ providers:
     timeout: 5s
     models: [gpt-4o]
 admin:
-  api_key: admin-test-key
+  api_key: admin-test-key-0123456789abcdef0123
   allow_insecure: true
 `
 	cfg, err := loadConfig(t, base)
@@ -848,5 +848,32 @@ cors:
 `)
 	if _, err := loadConfig(t, invalid); err == nil || !strings.Contains(err.Error(), "cors.allowed_origins") {
 		t.Fatalf("origin with a path error = %v, want cors.allowed_origins failure", err)
+	}
+}
+
+func TestConfig_AdminKeyEntropyAndSeparation(t *testing.T) {
+	short := strings.Replace(baseConfigYAML(""), "  api_key: admin-test-key-0123456789abcdef0123\n", "  api_key: short-admin-key\n", 1)
+	if _, err := loadConfig(t, short); err == nil || !strings.Contains(err.Error(), "at least 32 characters") {
+		t.Fatalf("short admin key error = %v, want entropy floor", err)
+	}
+
+	shared := strings.Repeat("s", 32)
+	content := strings.Replace(baseConfigYAML(""), "  api_key: admin-test-key-0123456789abcdef0123\n", "  api_key: "+shared+"\n", 1) + `
+auth:
+  enabled: true
+  keys:
+    - key: ` + shared + `
+      tenant: tenant-a
+      scopes: [chat:write]
+`
+	if _, err := loadConfig(t, content); err == nil || !strings.Contains(err.Error(), "must differ") {
+		t.Fatalf("admin key reused as tenant key error = %v, want separation failure", err)
+	}
+}
+
+func TestConfig_FallbackChainRejectsDuplicates(t *testing.T) {
+	content := strings.Replace(baseConfigYAML(""), "fallback_chain: [openai]", "fallback_chain: [openai, openai]", 1)
+	if _, err := loadConfig(t, content); err == nil || !strings.Contains(err.Error(), "duplicates") {
+		t.Fatalf("duplicate fallback error = %v, want duplicate rejection", err)
 	}
 }

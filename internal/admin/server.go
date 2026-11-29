@@ -252,7 +252,11 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				token = strings.TrimSpace(r.Header.Get("X-Admin-API-Key"))
 			}
 		}
-		if subtle.ConstantTimeCompare([]byte(token), []byte(apiKey)) != 1 {
+		// Hash both sides before the constant-time compare: ConstantTimeCompare
+		// returns early on different lengths, leaking the key length.
+		providedSum := sha256.Sum256([]byte(token))
+		expectedSum := sha256.Sum256([]byte(apiKey))
+		if subtle.ConstantTimeCompare(providedSum[:], expectedSum[:]) != 1 {
 			if s.failures != nil {
 				s.failures.record(ip)
 			}
