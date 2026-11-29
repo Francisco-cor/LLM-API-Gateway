@@ -148,7 +148,7 @@ More runnable clients: [`examples/curl`](examples/curl), [`examples/openai-pytho
 | Tools, streaming, usage | Yes | Provider-native tool contracts; `index` on choices and tool-call deltas; real provider usage in the final SSE chunk when `stream_options.include_usage` is set; rolling 60 s write deadline; **truncated streams emit `event: error` and no `[DONE]`** |
 | Embeddings | Yes (OpenAI, Gemini) | Anthropic has no embeddings API; embeddings have their own budget/retry/cache path |
 | Models endpoint | Yes | Configured registry, wildcard/regex matching, optional auto-discovery via upstream `/models` |
-| Providers | 3 | `openai`, `anthropic`, `gemini`; adapters implement `Provider` (+ `Embedder`) |
+| Providers | 3 native + any OpenAI-compatible | `openai`, `anthropic`, `gemini` adapters, plus `type: openai-compatible` with presets for Groq, DeepSeek, OpenRouter, Together, Fireworks, Mistral, xAI, Ollama, vLLM, LM Studio, llama.cpp and Azure. See [`docs/PROVIDERS.md`](docs/PROVIDERS.md) |
 | Routing | Yes | Exact, glob, regex, weighted canary, `model_aliases` on fallback, capability-aware selection |
 | Resilience | Yes | Retry 3× with jitter, circuit breaker 5 failures → 30 s open → 1 half-open probe, hedge 300 ms for **non-streaming**, fallback before first SSE chunk; fallback never drops a required capability |
 | Rate limiting | Yes | 16-shard token bucket, TTL cleanup; **separate token bucket measured in tokens** (`tokens_per_minute`/`token_burst`), per-tenant/model overrides with isolated buckets, Redis Lua, local fallback on Redis failure |
@@ -347,7 +347,7 @@ CI runs tests with `-race`, measures coverage with `-coverpkg=./...`, enforces a
 |---|---|---|---|
 | Language / deploy | Go single binary + Redis | Python; Postgres/Redis; container | Hosted/self-hosted hybrid |
 | OpenAI compatibility | Chat, embeddings, models, SSE, tools, `json_schema` passthrough | Broad, many endpoints | Broad |
-| Providers | 3 (OpenAI, Anthropic, Gemini) | Many | Many |
+| Providers | 3 native + any OpenAI-compatible endpoint (presets included) | Many | Many |
 | Control plane | YAML + process-local admin; **no DB** | DB-backed virtual keys, budgets, UI | Managed control plane, guardrails, analytics |
 | Multi-tenant billing | Monthly counters only; **no ledger** | Yes | Yes |
 | Cache | Exact + opt-in semantic, single-flight | Exact + semantic + Redis | Yes |
@@ -362,7 +362,7 @@ Choose this if you value a small Go codebase you can read end to end, want to ow
 
 - You need **self-service API keys, usage dashboards or invoices** — no control plane/ledger yet.
 - You handle **regulated PII** — no classification/redaction, cache stores response bodies unencrypted.
-- You need **20+ providers** or Azure/Bedrock/Vertex — only 3 adapters today.
+- You need **native Bedrock/Vertex** — not implemented; any OpenAI-compatible endpoint (including Azure) works today.
 - You need **active-active multi-region** — state is local + optional Redis; no global control plane.
 - You cannot run Redis but need **global** rate limits across replicas — the local fallback multiplies limits. Strict mode refuses this configuration.
 - You need **DNS-rebinding-safe SSRF protection** — strict mode validates scheme, host and literal private/metadata IPs, but there is no resolver-level pinning or redirect allowlist.
