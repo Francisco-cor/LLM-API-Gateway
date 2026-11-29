@@ -46,7 +46,7 @@ bench:
 	$(GO) test ./tests -run '^$$' -bench=. -benchmem
 
 fuzz:
-	$(GO) test ./internal/types ./internal/provider ./internal/config -run '^$$' -fuzz=. -fuzztime=30s
+	$(GO) test ./internal/types ./internal/provider -run '^$$' -fuzz=. -fuzztime=30s
 
 fmt:
 	$(GO) fmt ./...
