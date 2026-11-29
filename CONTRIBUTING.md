@@ -98,16 +98,37 @@ A maintainer reviews for correctness, contract compatibility and operational imp
 
 ## Adding a provider
 
-The current wiring is explicit in `cmd/gateway/main.go:buildProviders`. A new adapter needs:
+### OpenAI-compatible endpoint (no Go code)
+
+If the backend exposes OpenAI-shaped `/chat/completions`, add it to YAML:
+
+```yaml
+providers:
+  my-backend:
+    type: openai-compatible
+    base_url: https://llm.example/v1
+    api_key: ${MY_BACKEND_KEY}
+    models: [my-model]
+```
+
+Use `preset: groq|deepseek|openrouter|ollama|...` for a known vendor. Document the
+wiring in `docs/PROVIDERS.md` and add a config-driven test fixture under
+`internal/provider/` (paths, auth, query, headers, discovery). No core handler
+change is expected.
+
+### Native adapter (different wire format)
+
+A new native adapter needs:
 
 1. `internal/provider/<name>.go` implementing `Provider` (`Name`, `Send`, `SendStream`, `Models`, `HealthCheck`) and, if applicable, `Embedder`.
 2. Translation functions in `internal/translate/` if the provider is not OpenAI-shaped.
-3. Registration in `buildProviders` and examples in `config.yaml` / a profile.
+3. A factory case in `internal/provider` / `cmd/gateway:buildProviders` plus a `type` allowlist entry in `internal/config`.
 4. Tests with `httptest`: success, upstream 429/5xx, malformed body, timeout, streaming, usage.
 5. A contract fixture that proves the OpenAI-shaped response and error mapping.
-6. Docs: README provider table, `docs/ARCHITECTURE.md`, and a note about unsupported OpenAI fields (for example `logprobs` or `seed`).
+6. Docs: `docs/PROVIDERS.md`, README provider table, and a note about unsupported OpenAI fields (for example `logprobs` or `seed`).
 
-A generic OpenAI-compatible adapter and capability metadata are planned (roadmap R-18/R-15); until then, avoid adding provider-specific branches to the core handler.
+Do not add provider-specific branches to the core proxy. Capability differences
+belong in `internal/capability` defaults or `providers.<name>.capabilities`.
 
 ## API contract changes
 
