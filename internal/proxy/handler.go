@@ -38,6 +38,23 @@ const (
 	// keeps extending it; a client that stops reading trips it instead of
 	// holding a provider connection (and the goroutine) forever.
 	streamWriteTimeout = 60 * time.Second
+
+	// streamFirstChunkTimeout bounds how long a provider may take to send the
+	// first SSE event after accepting the request. A provider that returns
+	// headers and then stalls would otherwise pin the handler forever because
+	// nothing is written and http.Server.WriteTimeout cannot fire.
+	streamFirstChunkTimeout = 60 * time.Second
+
+	// streamIdleTimeout bounds the gap between upstream SSE chunks. Slow
+	// providers legitimately pause between tokens, but an unbounded pause is
+	// indistinguishable from a dead connection.
+	streamIdleTimeout = 120 * time.Second
+
+	// singleFlightBudget bounds a coalesced provider call after the leader's
+	// request context is detached. The call is shared by every waiter, so it
+	// cannot inherit any single caller's cancellation; it still needs its own
+	// deadline so an abandoned flight cannot run forever.
+	singleFlightBudget = 2 * time.Minute
 )
 
 // Handler serves POST /v1/chat/completions, routing each request to the
@@ -534,7 +551,14 @@ func (h *Handler) fetchChat(ctx context.Context, req provider.ChatRequest, reque
 
 	var fetch chatFetch
 	payload, _, err := h.flight.LoadOrStore(c, key, ttl, func() ([]byte, error) {
-		resp, name, dispatchErr := h.dispatch(ctx, req, requestID)
+		// This call is shared by every waiter, so it must not inherit the
+		// leader's request context: a leader that disconnects would cancel the
+		// provider call and turn every follower into a 499. Detach from that
+		// cancellation while keeping request values (tracing, logging), and
+		// enforce an explicit budget so the detached call cannot run forever.
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleFlightBudget)
+		defer cancel()
+		resp, name, dispatchErr := h.dispatch(flightCtx, req, requestID)
 		if dispatchErr != nil {
 			return nil, dispatchErr
 		}
@@ -547,7 +571,7 @@ func (h *Handler) fetchChat(ctx context.Context, req provider.ChatRequest, reque
 		fetch.provider = name
 		fetch.payload = data
 		if semantic, ok := c.(semanticVectorCache); ok && len(vector) > 0 {
-			semantic.SetSemanticVector(ctx, semanticNamespace, key, vector, data, ttl)
+			semantic.SetSemanticVector(flightCtx, semanticNamespace, key, vector, data, ttl)
 		}
 		return data, nil
 	})

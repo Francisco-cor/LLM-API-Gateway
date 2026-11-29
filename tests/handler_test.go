@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -533,5 +535,130 @@ func TestHandler_HedgeDoesNotRetryAttemptedProviders(t *testing.T) {
 	if primary.calls.Load() != 1 || loser.calls.Load() != 1 || winner.calls.Load() != 1 {
 		t.Fatalf("providers called more than once (primary=%d loser=%d winner=%d): hedge loser was retried by fallback",
 			primary.calls.Load(), loser.calls.Load(), winner.calls.Load())
+	}
+}
+
+// getCountingCache exposes how many exact-cache lookups a request made. The
+// second lookup marks entry into the single-flight path; waiters that join a
+// running flight never run one of their own.
+type getCountingCache struct {
+	*cache.Memory
+	gets atomic.Int32
+}
+
+func (c *getCountingCache) Get(key string) ([]byte, bool) {
+	c.gets.Add(1)
+	return c.Memory.Get(key)
+}
+
+// blockingSendProvider holds Send until released and honours its context, so a
+// canceled leader propagates cancellation if the shared flight uses the
+// leader's context.
+type blockingSendProvider struct {
+	name    string
+	models  []string
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (p *blockingSendProvider) Name() string                      { return p.name }
+func (p *blockingSendProvider) Models() []string                  { return p.models }
+func (p *blockingSendProvider) HealthCheck(context.Context) error { return nil }
+
+func (p *blockingSendProvider) Send(ctx context.Context, _ provider.ChatRequest) (provider.ChatResponse, error) {
+	p.calls.Add(1)
+	select {
+	case p.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-p.release:
+		return provider.ChatResponse{ID: "shared-flight", Model: "gpt-4o"}, nil
+	case <-ctx.Done():
+		return provider.ChatResponse{}, ctx.Err()
+	}
+}
+
+func (p *blockingSendProvider) SendStream(context.Context, provider.ChatRequest) (<-chan provider.StreamChunk, <-chan error) {
+	ch := make(chan provider.StreamChunk)
+	errCh := make(chan error)
+	close(ch)
+	close(errCh)
+	return ch, errCh
+}
+
+// A leader that disconnects must not cancel the provider call every coalesced
+// follower is waiting on. The flight runs under a context detached from the
+// leader and bounded by its own budget.
+func TestHandler_SingleflightSurvivesLeaderCancel(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	c := &getCountingCache{Memory: cache.NewMemory(10)}
+	p := &blockingSendProvider{
+		name:    "openai",
+		models:  []string{"gpt-4o"},
+		started: make(chan struct{}, 1),
+		release: release,
+	}
+	handler := proxy.NewHandlerWithCache(proxy.NewRegistry([]provider.Provider{p}), []string{"openai"}, discardLogger(),
+		resilience.DefaultRetryConfig(), resilience.DefaultCircuitConfig(),
+		struct {
+			Enabled bool
+			Delay   time.Duration
+		}{}, nil, nil, nil, false, c, time.Minute)
+
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"same"}]}`)
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderW := httptest.NewRecorder()
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		handler.ServeHTTP(leaderW, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)).WithContext(leaderCtx))
+	}()
+
+	select {
+	case <-p.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("provider call never started")
+	}
+
+	followerW := httptest.NewRecorder()
+	followerDone := make(chan struct{})
+	go func() {
+		defer close(followerDone)
+		handler.ServeHTTP(followerW, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+	}()
+
+	// Leader: outer lookup + in-flight lookup. The follower's outer lookup is
+	// the third, after which it blocks joining the shared flight.
+	deadline := time.Now().Add(2 * time.Second)
+	for c.gets.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := c.gets.Load(); got < 3 {
+		t.Fatalf("follower never reached the flight (%d cache lookups)", got)
+	}
+	// The follower joins the group right after its outer lookup. Give it time
+	// to block inside the flight; cancelling before that would let it become a
+	// new leader instead of a waiter, and the test would pass either way.
+	time.Sleep(50 * time.Millisecond)
+
+	cancelLeader()
+	// Let the cancellation reach the shared call before releasing the provider;
+	// the old code returned context.Canceled here and failed every waiter.
+	time.Sleep(20 * time.Millisecond)
+	unblock()
+	<-followerDone
+	<-leaderDone
+
+	if followerW.Code != http.StatusOK {
+		t.Fatalf("follower got %d, want 200: %s", followerW.Code, followerW.Body.String())
+	}
+	if p.calls.Load() != 1 {
+		t.Fatalf("provider called %d times, want 1 (single-flight)", p.calls.Load())
 	}
 }
