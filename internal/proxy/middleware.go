@@ -18,9 +18,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/auth"
-	"github.com/fcordero/llm-api-gateway/internal/metrics"
-	"github.com/fcordero/llm-api-gateway/internal/ratelimit"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/auth"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"

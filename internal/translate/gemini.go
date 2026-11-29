@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/fcordero/llm-api-gateway/internal/types"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/types"
 )
 
 // GeminiRequest is the native Gemini generateContent request body.

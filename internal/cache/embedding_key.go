@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 
-	"github.com/fcordero/llm-api-gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 )
 
 type embeddingKeyPayload struct {

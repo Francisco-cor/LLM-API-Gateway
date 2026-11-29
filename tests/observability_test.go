@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/fcordero/llm-api-gateway/internal/provider"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
-	"github.com/fcordero/llm-api-gateway/internal/tracing"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/tracing"
 )
 
 func TestMetrics_Middleware(t *testing.T) {

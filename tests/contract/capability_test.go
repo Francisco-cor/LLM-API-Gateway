@@ -7,9 +7,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/fcordero/llm-api-gateway/internal/capability"
-	"github.com/fcordero/llm-api-gateway/internal/provider"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 )
 
 func capBool(v bool) *bool { return &v }
@@ -69,8 +69,8 @@ func TestContract_CapabilityRejectedBeforeProviderCall(t *testing.T) {
 	primary := &mockProvider{name: "openai", models: []string{"gpt-4o"}, resp: sampleChatResponse("gpt-4o")}
 	fallback := &mockProvider{name: "anthropic", models: []string{"claude-sonnet-4-6"}, resp: sampleChatResponse("claude-sonnet-4-6")}
 	tables := map[string]capability.Table{
-		"openai":    capability.NewTable("openai", map[string]capability.Overrides{"gpt-4o": {Tools: capBool(false)}}),
-		"anthropic": capability.NewTable("anthropic", nil),
+		"openai":    capability.NewTable("openai", "", map[string]capability.Overrides{"gpt-4o": {Tools: capBool(false)}}),
+		"anthropic": capability.NewTable("anthropic", "", nil),
 	}
 	h := newCapabilityGateway(t, []provider.Provider{primary, fallback}, []string{"openai", "anthropic"}, tables)
 
@@ -100,7 +100,7 @@ func TestContract_CapabilityRejectedBeforeProviderCall(t *testing.T) {
 func TestContract_CapabilityMismatchOnStream(t *testing.T) {
 	primary := &mockProvider{name: "openai", models: []string{"gpt-4o"}}
 	tables := map[string]capability.Table{
-		"openai": capability.NewTable("openai", map[string]capability.Overrides{"gpt-4o": {Tools: capBool(false)}}),
+		"openai": capability.NewTable("openai", "", map[string]capability.Overrides{"gpt-4o": {Tools: capBool(false)}}),
 	}
 	h := newCapabilityGateway(t, []provider.Provider{primary}, nil, tables)
 
@@ -131,7 +131,7 @@ func TestContract_CapabilityMismatchOnStream(t *testing.T) {
 func TestContract_VisionMismatch(t *testing.T) {
 	primary := &mockProvider{name: "openai", models: []string{"gpt-4o"}, resp: sampleChatResponse("gpt-4o")}
 	tables := map[string]capability.Table{
-		"openai": capability.NewTable("openai", map[string]capability.Overrides{"gpt-4o": {Vision: capBool(false)}}),
+		"openai": capability.NewTable("openai", "", map[string]capability.Overrides{"gpt-4o": {Vision: capBool(false)}}),
 	}
 	h := newCapabilityGateway(t, []provider.Provider{primary}, nil, tables)
 
@@ -169,9 +169,9 @@ func TestContract_FallbackSkipsModelWithoutTools(t *testing.T) {
 	noTools := &mockProvider{name: "anthropic", models: []string{"claude-sonnet-4-6"}, resp: sampleChatResponse("claude-sonnet-4-6")}
 	withTools := &mockProvider{name: "gemini", models: []string{"gemini-2.5-pro"}, resp: sampleChatResponse("gemini-2.5-pro")}
 	tables := map[string]capability.Table{
-		"openai":    capability.NewTable("openai", nil),
-		"anthropic": capability.NewTable("anthropic", map[string]capability.Overrides{"claude-sonnet-4-6": {Tools: capBool(false)}}),
-		"gemini":    capability.NewTable("gemini", nil),
+		"openai":    capability.NewTable("openai", "", nil),
+		"anthropic": capability.NewTable("anthropic", "", map[string]capability.Overrides{"claude-sonnet-4-6": {Tools: capBool(false)}}),
+		"gemini":    capability.NewTable("gemini", "", nil),
 	}
 	reg := proxy.NewRegistryWithCapabilities(
 		[]provider.Provider{primary, noTools, withTools},
@@ -213,8 +213,8 @@ func TestContract_NoCompatibleFallbackSkipsAll(t *testing.T) {
 	}
 	noTools := &mockProvider{name: "anthropic", models: []string{"claude-sonnet-4-6"}, resp: sampleChatResponse("claude-sonnet-4-6")}
 	tables := map[string]capability.Table{
-		"openai":    capability.NewTable("openai", nil),
-		"anthropic": capability.NewTable("anthropic", map[string]capability.Overrides{"*": {Tools: capBool(false)}}),
+		"openai":    capability.NewTable("openai", "", nil),
+		"anthropic": capability.NewTable("anthropic", "", map[string]capability.Overrides{"*": {Tools: capBool(false)}}),
 	}
 	reg := proxy.NewRegistryWithCapabilities(
 		[]provider.Provider{primary, noTools},
@@ -246,8 +246,8 @@ func TestContract_WeightedRoutingFiltersIncompatibleProvider(t *testing.T) {
 	openai := &mockProvider{name: "openai", models: []string{"gpt-4o"}, resp: sampleChatResponse("gpt-4o")}
 	anthropic := &mockProvider{name: "anthropic", models: []string{"gpt-4o"}, resp: sampleChatResponse("gpt-4o")}
 	tables := map[string]capability.Table{
-		"openai":    capability.NewTable("openai", nil),
-		"anthropic": capability.NewTable("anthropic", map[string]capability.Overrides{"gpt-4o": {Vision: capBool(false)}}),
+		"openai":    capability.NewTable("openai", "", nil),
+		"anthropic": capability.NewTable("anthropic", "", map[string]capability.Overrides{"gpt-4o": {Vision: capBool(false)}}),
 	}
 	reg := proxy.NewRegistryWithCapabilities(
 		[]provider.Provider{openai, anthropic},
@@ -287,7 +287,7 @@ func TestContract_WeightedRoutingFiltersIncompatibleProvider(t *testing.T) {
 func TestContract_JSONSchemaMismatchIsActionable(t *testing.T) {
 	primary := &mockProvider{name: "anthropic", models: []string{"claude-sonnet-4-6"}, resp: sampleChatResponse("claude-sonnet-4-6")}
 	tables := map[string]capability.Table{
-		"anthropic": capability.NewTable("anthropic", nil),
+		"anthropic": capability.NewTable("anthropic", "", nil),
 	}
 	h := newCapabilityGateway(t, []provider.Provider{primary}, nil, tables)
 

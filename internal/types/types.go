@@ -8,16 +8,24 @@ import (
 )
 
 // ChatMessage is the OpenAI-compatible message format used across the gateway.
+//
+// Upstream responses are decoded leniently: unknown message fields are dropped
+// silently instead of rejecting the response, because OpenAI-compatible
+// vendors add attributes (provider_specific_fields, citations, ...) at their
+// own pace. Fields the gateway can preserve without translating them keep
+// their wire value, so clients still receive reasoning_content and annotations.
 type ChatMessage struct {
-	Role         string        `json:"role"`
-	Content      string        `json:"content,omitempty"`
-	ContentParts []ContentPart `json:"-"`
-	Name         string        `json:"name,omitempty"`
-	ToolCallID   string        `json:"tool_call_id,omitempty"`
-	ToolCalls    []ToolCall    `json:"tool_calls,omitempty"`
-	FunctionCall *FunctionCall `json:"function_call,omitempty"`
-	Audio        *Audio        `json:"audio,omitempty"`
-	Refusal      string        `json:"refusal,omitempty"`
+	Role             string        `json:"role"`
+	Content          string        `json:"content,omitempty"`
+	ContentParts     []ContentPart `json:"-"`
+	Name             string        `json:"name,omitempty"`
+	ToolCallID       string        `json:"tool_call_id,omitempty"`
+	ToolCalls        []ToolCall    `json:"tool_calls,omitempty"`
+	FunctionCall     *FunctionCall `json:"function_call,omitempty"`
+	Audio            *Audio        `json:"audio,omitempty"`
+	Refusal          string        `json:"refusal,omitempty"`
+	ReasoningContent string        `json:"reasoning_content,omitempty"`
+	Annotations      []any         `json:"annotations,omitempty"`
 }
 
 type ContentPart struct {
@@ -79,22 +87,32 @@ func (m ChatMessage) Text() string {
 
 func (m *ChatMessage) UnmarshalJSON(data []byte) error {
 	type wire struct {
-		Role         string          `json:"role"`
-		Content      json.RawMessage `json:"content"`
-		Name         string          `json:"name"`
-		ToolCallID   string          `json:"tool_call_id"`
-		ToolCalls    []ToolCall      `json:"tool_calls"`
-		FunctionCall *FunctionCall   `json:"function_call"`
-		Audio        *Audio          `json:"audio"`
-		Refusal      string          `json:"refusal"`
+		Role             string          `json:"role"`
+		Content          json.RawMessage `json:"content"`
+		Name             string          `json:"name"`
+		ToolCallID       string          `json:"tool_call_id"`
+		ToolCalls        []ToolCall      `json:"tool_calls"`
+		FunctionCall     *FunctionCall   `json:"function_call"`
+		Audio            *Audio          `json:"audio"`
+		Refusal          string          `json:"refusal"`
+		ReasoningContent string          `json:"reasoning_content"`
+		Annotations      []any           `json:"annotations"`
 	}
 	var value wire
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&value); err != nil {
+	if err := json.Unmarshal(data, &value); err != nil {
 		return err
 	}
-	*m = ChatMessage{Role: value.Role, Name: value.Name, ToolCallID: value.ToolCallID, ToolCalls: value.ToolCalls, FunctionCall: value.FunctionCall, Audio: value.Audio, Refusal: value.Refusal}
+	*m = ChatMessage{
+		Role:             value.Role,
+		Name:             value.Name,
+		ToolCallID:       value.ToolCallID,
+		ToolCalls:        value.ToolCalls,
+		FunctionCall:     value.FunctionCall,
+		Audio:            value.Audio,
+		Refusal:          value.Refusal,
+		ReasoningContent: value.ReasoningContent,
+		Annotations:      value.Annotations,
+	}
 	if len(value.Content) == 0 || bytes.Equal(bytes.TrimSpace(value.Content), []byte("null")) {
 		return nil
 	}
@@ -113,15 +131,17 @@ func (m ChatMessage) MarshalJSON() ([]byte, error) {
 		content = m.ContentParts
 	}
 	return json.Marshal(struct {
-		Role         string        `json:"role"`
-		Content      any           `json:"content,omitempty"`
-		Name         string        `json:"name,omitempty"`
-		ToolCallID   string        `json:"tool_call_id,omitempty"`
-		ToolCalls    []ToolCall    `json:"tool_calls,omitempty"`
-		FunctionCall *FunctionCall `json:"function_call,omitempty"`
-		Audio        *Audio        `json:"audio,omitempty"`
-		Refusal      string        `json:"refusal,omitempty"`
-	}{m.Role, content, m.Name, m.ToolCallID, m.ToolCalls, m.FunctionCall, m.Audio, m.Refusal})
+		Role             string        `json:"role"`
+		Content          any           `json:"content,omitempty"`
+		Name             string        `json:"name,omitempty"`
+		ToolCallID       string        `json:"tool_call_id,omitempty"`
+		ToolCalls        []ToolCall    `json:"tool_calls,omitempty"`
+		FunctionCall     *FunctionCall `json:"function_call,omitempty"`
+		Audio            *Audio        `json:"audio,omitempty"`
+		Refusal          string        `json:"refusal,omitempty"`
+		ReasoningContent string        `json:"reasoning_content,omitempty"`
+		Annotations      []any         `json:"annotations,omitempty"`
+	}{m.Role, content, m.Name, m.ToolCallID, m.ToolCalls, m.FunctionCall, m.Audio, m.Refusal, m.ReasoningContent, m.Annotations})
 }
 
 // ChatRequest is the normalized request format accepted by the gateway and

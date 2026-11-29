@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/auth"
-	"github.com/fcordero/llm-api-gateway/internal/config"
-	"github.com/fcordero/llm-api-gateway/internal/provider"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
-	"github.com/fcordero/llm-api-gateway/internal/resilience"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/auth"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
 )
 
 const (

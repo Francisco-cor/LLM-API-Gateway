@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/capability"
-	"github.com/fcordero/llm-api-gateway/internal/metrics"
-	"github.com/fcordero/llm-api-gateway/internal/provider"
-	"github.com/fcordero/llm-api-gateway/internal/translate"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/translate"
 )
 
 // maxUpstreamErrorMessage bounds provider text echoed to clients. Upstream

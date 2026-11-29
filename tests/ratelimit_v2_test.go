@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/config"
-	"github.com/fcordero/llm-api-gateway/internal/ratelimit"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
 )
 
 // TestLimiter_TokenBucketIsNotRequestBurst guards the configuration bug where

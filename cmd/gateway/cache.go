@@ -3,10 +3,10 @@ package main
 import (
 	"log/slog"
 
-	"github.com/fcordero/llm-api-gateway/internal/cache"
-	"github.com/fcordero/llm-api-gateway/internal/config"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
-	"github.com/fcordero/llm-api-gateway/internal/redisstore"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/redisstore"
 )
 
 // cacheConfigOf projects the YAML cache settings onto the reload-comparable

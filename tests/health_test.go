@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/provider"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 )
 
 // A fan-out killed by its own deadline is a partial view. Caching it would

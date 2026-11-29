@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/fcordero/llm-api-gateway/internal/ratelimit"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
 )
 
 func TestMetricPathBoundsUnknownRoutes(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/idempotency"
-	"github.com/fcordero/llm-api-gateway/internal/redisstore"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/idempotency"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/redisstore"
 )
 
 // Two managers sharing Redis model two gateway replicas. The in-flight lock

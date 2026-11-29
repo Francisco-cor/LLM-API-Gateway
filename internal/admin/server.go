@@ -15,14 +15,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/capability"
-	"github.com/fcordero/llm-api-gateway/internal/config"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 	"gopkg.in/yaml.v3"
 )
 
@@ -576,6 +577,34 @@ func applyPatch(cfg *config.Config, patch *AdminPatch) error {
 	return nil
 }
 
+// sensitiveHeaderName matches custom provider header names that hold
+// credentials. Vendors name the same secret authorization, api-key, token, ...
+// and operators can add arbitrary headers, so redaction keys off the name.
+var sensitiveHeaderName = regexp.MustCompile(`(?i)(authorization|api[-_]?key|token|secret|sig|password|credential)`)
+
+// sensitiveQueryName additionally treats a bare "key" as a credential, which
+// covers query credential styles such as Azure's ?key=... . Non-secret query
+// parameters (api-version, tenant, ...) stay visible for troubleshooting.
+var sensitiveQueryName = regexp.MustCompile(`(?i)(authorization|api[-_]?key|key|token|secret|sig|password|credential)`)
+
+// redactSensitiveMap copies values, replacing only credential-like entries so
+// operators can still recognize the wiring. It returns a new map so redaction
+// cannot mutate the live config through a shared reference.
+func redactSensitiveMap(values map[string]string, sensitive *regexp.Regexp) map[string]string {
+	if len(values) == 0 {
+		return values
+	}
+	out := make(map[string]string, len(values))
+	for key, value := range values {
+		if value != "" && sensitive.MatchString(key) {
+			out[key] = "***"
+			continue
+		}
+		out[key] = value
+	}
+	return out
+}
+
 func redactConfig(cfg *config.Config) *config.Config {
 	// shallow clone then redact
 	out := cfg.Clone()
@@ -583,6 +612,8 @@ func redactConfig(cfg *config.Config) *config.Config {
 		if p.APIKey != "" {
 			p.APIKey = "***"
 		}
+		p.Headers = redactSensitiveMap(p.Headers, sensitiveHeaderName)
+		p.Query = redactSensitiveMap(p.Query, sensitiveQueryName)
 		// Credentials and query strings in a base URL are secrets too
 		// (?key=..., https://user:pass@host). Keep the scheme/host/path so the
 		// operator can still recognize the endpoint.

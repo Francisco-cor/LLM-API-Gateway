@@ -13,7 +13,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/fcordero/llm-api-gateway/internal/types"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/types"
 )
 
 // Set is the full capability surface of one model.
@@ -107,9 +107,12 @@ func (o Overrides) Apply(base Set) Set {
 }
 
 // Table resolves capabilities for one provider kind plus its configured rules.
-// Keys are model names, globs, or "default" for a provider-wide override.
+// Kind is the resolved adapter type and Preset is the config preset (empty for
+// native or custom providers). Keys are model names, globs, or "default" for a
+// provider-wide override.
 type Table struct {
 	Kind    string
+	Preset  string
 	Default *Overrides
 	rules   []rule
 }
@@ -123,8 +126,8 @@ type rule struct {
 
 // NewTable builds a capability table. The "default" key applies to every
 // model before model-specific rules; other keys are exact names or globs.
-func NewTable(kind string, overrides map[string]Overrides) Table {
-	t := Table{Kind: kind}
+func NewTable(kind, preset string, overrides map[string]Overrides) Table {
+	t := Table{Kind: kind, Preset: preset}
 	for key, override := range overrides {
 		key = strings.TrimSpace(key)
 		if key == "" {
@@ -160,12 +163,12 @@ func NewTable(kind string, overrides map[string]Overrides) Table {
 
 // Empty reports whether the table carries no information.
 func (t Table) Empty() bool {
-	return t.Kind == "" && t.Default == nil && len(t.rules) == 0
+	return t.Kind == "" && t.Preset == "" && t.Default == nil && len(t.rules) == 0
 }
 
 // For returns the effective capabilities of model.
 func (t Table) For(model string) Set {
-	set := DefaultsFor(t.Kind, model)
+	set := DefaultsFor(t.Kind, t.Preset, model)
 	if t.Default != nil {
 		set = t.Default.Apply(set)
 	}
@@ -254,10 +257,16 @@ func (e *MismatchError) Error() string {
 // Param returns the request field responsible for the mismatch.
 func (e *MismatchError) Param() string { return Param(e.Missing) }
 
-// DefaultsFor returns best-effort defaults for a provider kind and model.
-// Explicit configuration always wins; these values only prevent obviously
-// incompatible routing (for example, a tools request to an embedding model).
-func DefaultsFor(kind, model string) Set {
+// DefaultsFor returns best-effort defaults for a provider kind, preset and
+// model. Explicit configuration always wins; these values only prevent
+// obviously incompatible routing (for example, a tools request to an embedding
+// model).
+//
+// Native kinds keep their historical defaults. Every other adapter starts from
+// the conservative chat+stream baseline; only presets known to support
+// structured output raise tools/JSON. Vision, audio and parallel tools are
+// never inferred for generic adapters.
+func DefaultsFor(kind, preset, model string) Set {
 	if isEmbeddingModel(model) {
 		return Set{Embeddings: true}
 	}
@@ -294,11 +303,15 @@ func DefaultsFor(kind, model string) Set {
 			Audio:         true,
 			JSONObject:    true,
 		}
-	default:
-		// Unknown adapters are opt-in: assume chat/stream rather than rejecting
-		// every request, but require explicit rules for tools/vision.
-		return Set{Chat: true, Stream: true}
 	}
+	set := Set{Chat: true, Stream: true}
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "groq", "deepseek", "openrouter", "together", "fireworks", "mistral", "xai", "vllm":
+		set.Tools = true
+		set.JSONObject = true
+		set.JSONSchema = true
+	}
+	return set
 }
 
 // ChatRequirements derives the capabilities needed by req.

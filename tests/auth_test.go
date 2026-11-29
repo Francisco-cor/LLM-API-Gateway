@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/auth"
-	"github.com/fcordero/llm-api-gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/auth"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
 )
 
 func TestAuth_EnforcesEndpointScopes(t *testing.T) {

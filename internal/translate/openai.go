@@ -1,6 +1,6 @@
 package translate
 
-import "github.com/fcordero/llm-api-gateway/internal/types"
+import "github.com/Francisco-cor/LLM-API-Gateway/internal/types"
 
 // OpenAI types are already the pivot format, so no translation needed.
 // This file exists for symmetry and future validation/normalization.

@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
 )
 
 func TestHashKeyPepperChangesDigest(t *testing.T) {

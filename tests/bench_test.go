@@ -4,9 +4,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/cache"
-	"github.com/fcordero/llm-api-gateway/internal/provider"
-	"github.com/fcordero/llm-api-gateway/internal/ratelimit"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
 )
 
 func BenchmarkLimiter_Allow(b *testing.B) {

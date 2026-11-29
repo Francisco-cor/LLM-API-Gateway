@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/capability"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
 
 	"gopkg.in/yaml.v3"
 )
@@ -37,6 +37,11 @@ type Config struct {
 	// not set while loading. Validate uses it to fail on critical secrets
 	// instead of silently running with the literal placeholder as a value.
 	unresolved []string
+	// providerExplicit records which provider fields were present in the YAML
+	// source. Scalars cannot distinguish "absent" from an explicit zero value,
+	// and presets must not overwrite an explicit empty path or
+	// allow_private: false.
+	providerExplicit map[string]map[string]bool
 }
 
 type AdminConfig struct {
@@ -85,7 +90,16 @@ type ServerConfig struct {
 }
 
 type ProviderConfig struct {
-	APIKey  string        `yaml:"api_key"`
+	// Type selects the adapter: openai, anthropic, gemini or
+	// openai-compatible. Empty is resolved from Preset, then from the provider
+	// key name (openai/anthropic/gemini), then openai-compatible.
+	Type string `yaml:"type"`
+	// Preset fills type, base_url, auth, paths and query from the built-in
+	// table in presets.go. Explicit fields always win. Presets never set
+	// api_key or models.
+	Preset string `yaml:"preset"`
+	APIKey string `yaml:"api_key"`
+	// BaseURL must not contain an unresolved ${VAR} placeholder.
 	BaseURL string        `yaml:"base_url"`
 	Timeout time.Duration `yaml:"timeout"`
 	Models  []string      `yaml:"models"`
@@ -93,10 +107,61 @@ type ProviderConfig struct {
 	// local gateways (Ollama, vLLM) remain usable while strict production
 	// validation rejects SSRF-shaped provider endpoints by default.
 	AllowPrivate bool `yaml:"allow_private"`
+	// Auth configures the upstream credential header. An empty Type defaults
+	// to bearer; type none makes an empty API key valid (keyless backends).
+	Auth ProviderAuthConfig `yaml:"auth"`
+	// Headers are added to every upstream request. The auth header wins on a
+	// collision, which validation rejects.
+	Headers map[string]string `yaml:"headers"`
+	// Query is appended to every upstream request URL.
+	Query map[string]string `yaml:"query"`
+	// Paths are relative to BaseURL. They may contain the literal "{model}"
+	// placeholder, which the adapter URL-escapes per request. An empty health
+	// path disables the provider health request; an empty models path disables
+	// model discovery.
+	Paths ProviderPathsConfig `yaml:"paths"`
+	// Discover controls model auto-discovery. nil means the default: enabled
+	// when Models is empty and Paths.Models is set.
+	Discover *bool `yaml:"discover"`
 	// Capabilities maps a model name, a glob, or "default" to the capabilities
 	// that model supports. Partial overrides are merged over provider-kind
 	// defaults; see internal/capability.
 	Capabilities map[string]capability.Overrides `yaml:"capabilities"`
+}
+
+type ProviderAuthConfig struct {
+	Type   string `yaml:"type"`
+	Header string `yaml:"header"`
+	Scheme string `yaml:"scheme"`
+}
+
+type ProviderPathsConfig struct {
+	Chat       string `yaml:"chat"`
+	Embeddings string `yaml:"embeddings"`
+	Models     string `yaml:"models"`
+	Health     string `yaml:"health"`
+}
+
+// ResolvedType returns the effective adapter kind. Load normally fills Type;
+// the fallback keeps hand-built configs (admin patches, tests) usable.
+func (p ProviderConfig) ResolvedType() string {
+	if p.Type != "" {
+		return p.Type
+	}
+	if preset, ok := providerPresets[p.Preset]; ok && preset.Type != "" {
+		return preset.Type
+	}
+	return "openai-compatible"
+}
+
+// Enabled reports whether the gateway should build this provider. A provider
+// with auth.type none needs no key; every other auth type needs a resolved
+// (non-placeholder) API key.
+func (p ProviderConfig) Enabled() bool {
+	if p.Auth.Type == "none" {
+		return true
+	}
+	return p.APIKey != "" && !isUnresolvedPlaceholder(p.APIKey)
 }
 
 type RateLimitConfig struct {
@@ -247,6 +312,7 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parsing config: %w", err)
 	}
 	cfg.unresolved = missing
+	cfg.providerExplicit = providerExplicitFields(expanded)
 	setDefaults(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -382,16 +448,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("at least one provider must be configured")
 	}
 	for name, p := range c.Providers {
-		isDisabled := p.APIKey == "" || (len(p.APIKey) > 3 && p.APIKey[:2] == "${")
-		if p.BaseURL == "" && !isDisabled {
-			return fmt.Errorf("providers.%s.base_url is required", name)
-		}
-		if p.Timeout <= 0 {
-			return fmt.Errorf("providers.%s.timeout must be > 0", name)
-		}
-		// models may be empty -> auto-discovery (Fase 8) will fetch upstream
-		if len(p.Models) == 0 && !isDisabled {
-			// allow empty for auto-discovery; no error
+		if err := validateProviderConfig(name, p); err != nil {
+			return err
 		}
 		for key, caps := range p.Capabilities {
 			if strings.TrimSpace(key) == "" {
@@ -416,7 +474,9 @@ func (c *Config) Validate() error {
 	// (allow_insecure) keeps the historical lenient behavior.
 	if !c.Admin.AllowInsecure {
 		for _, name := range c.FallbackChain {
-			if p := c.Providers[name]; isUnresolvedPlaceholder(p.APIKey) {
+			// auth.type none providers stay enabled with no key, so an
+			// unresolved placeholder there is irrelevant.
+			if p := c.Providers[name]; p.Auth.Type != "none" && isUnresolvedPlaceholder(p.APIKey) {
 				return fmt.Errorf("providers.%s.api_key is unresolved but the provider is in fallback_chain", name)
 			}
 		}
@@ -599,6 +659,127 @@ func isUnresolvedPlaceholder(v string) bool {
 	return len(v) > 3 && v[:2] == "${" && v[len(v)-1] == '}'
 }
 
+// validateProviderConfig checks one provider after setDefaults resolved its
+// preset and defaults. Wiring typos are fatal: they would otherwise turn into
+// requests to the wrong path or a leaked credential.
+func validateProviderConfig(name string, p ProviderConfig) error {
+	prefix := "providers." + name
+	if p.Preset != "" {
+		if _, ok := providerPresets[p.Preset]; !ok {
+			return fmt.Errorf("%s.preset is unknown: %q (supported: %s)", prefix, p.Preset, strings.Join(supportedProviderPresets, ", "))
+		}
+	}
+	if !isSupportedProviderType(p.Type) {
+		return fmt.Errorf("%s.type must be one of %s, got %q", prefix, strings.Join(supportedProviderTypes, ", "), p.Type)
+	}
+	if isUnresolvedPlaceholder(p.BaseURL) {
+		return fmt.Errorf("%s.base_url references an unset environment variable (%s)", prefix, p.BaseURL)
+	}
+	if p.BaseURL == "" && p.Enabled() {
+		return fmt.Errorf("%s.base_url is required", prefix)
+	}
+	if p.Timeout <= 0 {
+		return fmt.Errorf("%s.timeout must be > 0", prefix)
+	}
+	switch p.Auth.Type {
+	case "bearer", "header", "none":
+	default:
+		return fmt.Errorf("%s.auth.type must be one of bearer, header, none, got %q", prefix, p.Auth.Type)
+	}
+	if p.Auth.Type != "none" {
+		if !validHeaderName(p.Auth.Header) {
+			return fmt.Errorf("%s.auth.header %q is not a valid HTTP header name", prefix, p.Auth.Header)
+		}
+		if strings.ContainsAny(p.Auth.Scheme, "\r\n") {
+			return fmt.Errorf("%s.auth.scheme must not contain CR/LF", prefix)
+		}
+	}
+	for header, value := range p.Headers {
+		if !validHeaderName(header) {
+			return fmt.Errorf("%s.headers has an invalid HTTP header name %q", prefix, header)
+		}
+		if strings.ContainsAny(value, "\r\n") {
+			return fmt.Errorf("%s.headers[%q] must not contain CR/LF", prefix, header)
+		}
+		if p.Auth.Type != "none" && strings.EqualFold(header, p.Auth.Header) {
+			return fmt.Errorf("%s.headers[%q] collides with auth.header %q; configure only one", prefix, header, p.Auth.Header)
+		}
+	}
+	for key, value := range p.Query {
+		if strings.ContainsAny(value, "\r\n") {
+			return fmt.Errorf("%s.query[%q] must not contain CR/LF", prefix, key)
+		}
+	}
+	if err := validateProviderPaths(prefix, p.Paths); err != nil {
+		return err
+	}
+	if preset, ok := providerPresets[p.Preset]; ok {
+		if p.BaseURL == "" {
+			return fmt.Errorf("%s.base_url is required for preset %q", prefix, p.Preset)
+		}
+		for _, key := range preset.RequiredQuery {
+			if p.Query[key] == "" {
+				return fmt.Errorf("%s.query.%s is required for preset %q", prefix, key, p.Preset)
+			}
+		}
+	}
+	if p.Discover != nil && !*p.Discover && len(p.Models) == 0 {
+		return fmt.Errorf("%s.discover is false but models is empty; list models or enable discovery", prefix)
+	}
+	return nil
+}
+
+func validateProviderPaths(prefix string, paths ProviderPathsConfig) error {
+	for _, path := range []struct{ field, value string }{
+		{"paths.chat", paths.Chat},
+		{"paths.embeddings", paths.Embeddings},
+		{"paths.models", paths.Models},
+		{"paths.health", paths.Health},
+	} {
+		if path.value == "" {
+			continue
+		}
+		switch {
+		case !strings.HasPrefix(path.value, "/"):
+			return fmt.Errorf("%s.%s must begin with /, got %q", prefix, path.field, path.value)
+		case strings.Contains(path.value, ".."):
+			return fmt.Errorf("%s.%s must not contain .., got %q", prefix, path.field, path.value)
+		case strings.Contains(path.value, "://"):
+			return fmt.Errorf("%s.%s must be a path, not an absolute URL: %q", prefix, path.field, path.value)
+		}
+	}
+	return nil
+}
+
+// validHeaderName implements the RFC 7230 token rule used for HTTP header
+// field names: alphanumerics and !#$%&'*+-.^_`|~.
+func validHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	const punct = "!#$%&'*+-.^_`|~"
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		if strings.ContainsRune(punct, rune(c)) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isSupportedProviderType(t string) bool {
+	for _, supported := range supportedProviderTypes {
+		if t == supported {
+			return true
+		}
+	}
+	return false
+}
+
 // Supported upper bounds. They keep a typo (or an admin API patch) from
 // turning a limit into an effective denial of service or an unbounded cache.
 const (
@@ -695,8 +876,11 @@ func (c *Config) ValidateStrict() error {
 }
 
 func validateProviderBaseURL(name string, p ProviderConfig) error {
-	if p.BaseURL == "" || isUnresolvedPlaceholder(p.BaseURL) {
-		return nil // a disabled provider is allowed; Validate covers enabled ones
+	if p.BaseURL == "" {
+		return nil // Validate requires it for enabled providers
+	}
+	if isUnresolvedPlaceholder(p.BaseURL) {
+		return fmt.Errorf("providers.%s.base_url references an unset environment variable", name)
 	}
 	u, err := url.Parse(p.BaseURL)
 	if err != nil || u.Scheme == "" || u.Host == "" {
@@ -768,10 +952,7 @@ func setDefaults(cfg *Config) {
 		cfg.Server.WriteTimeout = 60 * time.Second
 	}
 	for name, p := range cfg.Providers {
-		if p.Timeout == 0 {
-			p.Timeout = 30 * time.Second
-			cfg.Providers[name] = p
-		}
+		cfg.Providers[name] = resolveProviderDefaults(name, p, cfg.providerExplicit[name])
 	}
 	if cfg.RateLimit.RequestsPerMinute == 0 {
 		cfg.RateLimit.RequestsPerMinute = 60

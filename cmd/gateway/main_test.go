@@ -1,16 +1,22 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/fcordero/llm-api-gateway/internal/cache"
-	"github.com/fcordero/llm-api-gateway/internal/config"
-	"github.com/fcordero/llm-api-gateway/internal/proxy"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 )
 
 func discardLogger() *slog.Logger {
@@ -226,4 +232,249 @@ func TestPricingCatalogPerMillionRuleNotScaledTwice(t *testing.T) {
 	if est.USD != 3 {
 		t.Fatalf("1M input tokens at 3 USD/M = %v, want 3", est.USD)
 	}
+}
+
+func loadConfigYAML(t *testing.T, content string) *config.Config {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	return cfg
+}
+
+const testAdminKey = "0123456789abcdef0123456789abcdef"
+
+func TestBuildProvidersDeterministicOrderAndKeylessPreset(t *testing.T) {
+	cfg := loadConfigYAML(t, `
+providers:
+  zeta:
+    type: openai-compatible
+    base_url: https://zeta.example/v1
+    api_key: zeta-secret
+    models: [zeta-model]
+  alpha:
+    preset: ollama
+    models: [qwen2.5]
+admin:
+  api_key: `+testAdminKey+`
+`)
+	providers, err := buildProviders(cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("buildProviders: %v", err)
+	}
+	if len(providers) != 2 {
+		t.Fatalf("got %d providers, want 2", len(providers))
+	}
+	if providers[0].Name() != "alpha" || providers[1].Name() != "zeta" {
+		t.Fatalf("provider order = [%s %s], want [alpha zeta]", providers[0].Name(), providers[1].Name())
+	}
+	for _, p := range providers {
+		if _, ok := p.(*provider.OpenAICompatible); !ok {
+			t.Fatalf("provider %s is %T, want *provider.OpenAICompatible", p.Name(), p)
+		}
+	}
+	if got := cfg.Providers["alpha"].APIKey; got != "" {
+		t.Fatalf("keyless ollama preset unexpectedly has api_key %q", got)
+	}
+	if got := cfg.Providers["alpha"].ResolvedType(); got != "openai-compatible" {
+		t.Fatalf("ollama resolved type = %q", got)
+	}
+	if got := cfg.Providers["zeta"].ResolvedType(); got != "openai-compatible" {
+		t.Fatalf("zeta resolved type = %q", got)
+	}
+}
+
+func TestBuildProvidersSkipsProviderWithoutKey(t *testing.T) {
+	cfg := loadConfigYAML(t, `
+providers:
+  live:
+    type: openai-compatible
+    base_url: https://live.example/v1
+    api_key: live-secret
+    models: [live-model]
+  keyless-bearer:
+    type: openai-compatible
+    base_url: http://127.0.0.1:11434/v1
+    models: [local-model]
+admin:
+  api_key: `+testAdminKey+`
+`)
+	providers, err := buildProviders(cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("buildProviders: %v", err)
+	}
+	if len(providers) != 1 || providers[0].Name() != "live" {
+		names := make([]string, len(providers))
+		for i, p := range providers {
+			names[i] = p.Name()
+		}
+		t.Fatalf("built providers = %v, want [live]", names)
+	}
+}
+
+func TestBuildProvidersCustomEndpointWiring(t *testing.T) {
+	type captured struct {
+		path, auth, org, apiVersion string
+	}
+	var got captured
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = captured{
+			path:       r.URL.Path,
+			auth:       r.Header.Get("Authorization"),
+			org:        r.Header.Get("X-Org"),
+			apiVersion: r.URL.Query().Get("api-version"),
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[]}`)
+	}))
+	defer srv.Close()
+
+	cfg := loadConfigYAML(t, fmt.Sprintf(`
+providers:
+  my-gateway:
+    type: openai-compatible
+    base_url: %s
+    api_key: custom-secret
+    models: [custom-model]
+    headers:
+      X-Org: platform
+    query:
+      api-version: "2024-10-21"
+    paths:
+      chat: /custom/chat
+      health: /custom/health
+admin:
+  api_key: %s
+`, srv.URL, testAdminKey))
+
+	providers, err := buildProviders(cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("buildProviders: %v", err)
+	}
+	if len(providers) != 1 || providers[0].Name() != "my-gateway" {
+		t.Fatalf("built providers = %v, want [my-gateway]", providerNames(providers))
+	}
+	if err := providers[0].HealthCheck(context.Background()); err != nil {
+		t.Fatalf("health check: %v", err)
+	}
+	want := captured{path: "/custom/health", auth: "Bearer custom-secret", org: "platform", apiVersion: "2024-10-21"}
+	if got != want {
+		t.Fatalf("custom wiring = %+v, want %+v", got, want)
+	}
+}
+
+func TestBuildProvidersOpenAIKindKeepsDefaultPaths(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[]}`)
+	}))
+	defer srv.Close()
+
+	cfg := loadConfigYAML(t, fmt.Sprintf(`
+providers:
+  openai:
+    api_key: openai-secret
+    base_url: %s
+    models: [gpt-4o]
+admin:
+  api_key: %s
+`, srv.URL, testAdminKey))
+
+	providers, err := buildProviders(cfg, discardLogger())
+	if err != nil {
+		t.Fatalf("buildProviders: %v", err)
+	}
+	if len(providers) != 1 || providers[0].Name() != "openai" {
+		t.Fatalf("built providers = %v, want [openai]", providerNames(providers))
+	}
+	if err := providers[0].HealthCheck(context.Background()); err != nil {
+		t.Fatalf("health check: %v", err)
+	}
+	if gotPath != "/models" {
+		t.Fatalf("openai default health path = %q, want /models", gotPath)
+	}
+}
+
+func TestBuildProvidersErrors(t *testing.T) {
+	t.Run("empty config", func(t *testing.T) {
+		_, err := buildProviders(&config.Config{}, discardLogger())
+		if err == nil {
+			t.Fatal("empty config built providers")
+		}
+		for _, want := range []string{"no providers enabled", "none", "accepted type values", "openai-compatible"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q does not contain %q", err, want)
+			}
+		}
+	})
+
+	t.Run("all disabled lists configured names and types", func(t *testing.T) {
+		cfg := &config.Config{Providers: map[string]config.ProviderConfig{
+			"local": {
+				Type:    "openai-compatible",
+				BaseURL: "http://127.0.0.1:11434/v1",
+				Auth:    config.ProviderAuthConfig{Type: "bearer"},
+			},
+		}}
+		_, err := buildProviders(cfg, discardLogger())
+		if err == nil {
+			t.Fatal("disabled provider was built")
+		}
+		for _, want := range []string{"local", "openai-compatible", "api_key is empty", "accepted type values"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q does not contain %q", err, want)
+			}
+		}
+	})
+
+	t.Run("unknown type", func(t *testing.T) {
+		cfg := &config.Config{Providers: map[string]config.ProviderConfig{
+			"weird": {Type: "weird", APIKey: "key", BaseURL: "https://weird.example/v1"},
+		}}
+		_, err := buildProviders(cfg, discardLogger())
+		if err == nil {
+			t.Fatal("unknown provider type was built")
+		}
+		for _, want := range []string{`"weird"`, "accepted type values", "openai-compatible"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q does not contain %q", err, want)
+			}
+		}
+	})
+}
+
+func TestBuildCapabilityTablesUsesResolvedTypeAndPreset(t *testing.T) {
+	cfg := &config.Config{Providers: map[string]config.ProviderConfig{
+		"my-groq": {Type: "openai-compatible", Preset: "groq"},
+		"claude":  {Type: "anthropic", Preset: "anthropic"},
+	}}
+	tables := buildCapabilityTables(cfg)
+	groq, ok := tables["my-groq"]
+	if !ok {
+		t.Fatal("my-groq table missing")
+	}
+	if groq.Kind != "openai-compatible" || groq.Preset != "groq" {
+		t.Fatalf("groq table kind/preset = %q/%q", groq.Kind, groq.Preset)
+	}
+	if set := groq.For("llama-3.3-70b-versatile"); !set.Tools || !set.JSONObject || !set.JSONSchema {
+		t.Fatalf("groq preset capabilities not applied: %+v", set)
+	}
+	if claude := tables["claude"]; claude.Kind != "anthropic" || claude.Preset != "anthropic" {
+		t.Fatalf("claude table kind/preset = %q/%q", claude.Kind, claude.Preset)
+	}
+}
+
+func providerNames(providers []provider.Provider) []string {
+	names := make([]string, len(providers))
+	for i, p := range providers {
+		names[i] = p.Name()
+	}
+	return names
 }

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/fcordero/llm-api-gateway/internal/config"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
 )
 
 // OverrideStore resolves per-tenant/model RPM overrides.

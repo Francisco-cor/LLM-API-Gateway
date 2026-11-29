@@ -1,4 +1,4 @@
-module github.com/fcordero/llm-api-gateway
+module github.com/Francisco-cor/LLM-API-Gateway
 
 go 1.26.0
 
