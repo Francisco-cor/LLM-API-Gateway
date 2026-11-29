@@ -38,6 +38,23 @@ const (
 	// keeps extending it; a client that stops reading trips it instead of
 	// holding a provider connection (and the goroutine) forever.
 	streamWriteTimeout = 60 * time.Second
+
+	// streamFirstChunkTimeout bounds how long a provider may take to send the
+	// first SSE event after accepting the request. A provider that returns
+	// headers and then stalls would otherwise pin the handler forever because
+	// nothing is written and http.Server.WriteTimeout cannot fire.
+	streamFirstChunkTimeout = 60 * time.Second
+
+	// streamIdleTimeout bounds the gap between upstream SSE chunks. Slow
+	// providers legitimately pause between tokens, but an unbounded pause is
+	// indistinguishable from a dead connection.
+	streamIdleTimeout = 120 * time.Second
+
+	// singleFlightBudget bounds a coalesced provider call after the leader's
+	// request context is detached. The call is shared by every waiter, so it
+	// cannot inherit any single caller's cancellation; it still needs its own
+	// deadline so an abandoned flight cannot run forever.
+	singleFlightBudget = 2 * time.Minute
 )
 
 // Handler serves POST /v1/chat/completions, routing each request to the
@@ -66,6 +83,9 @@ type Handler struct {
 	cache         cache.Cache
 	cacheTTL      time.Duration
 	cacheMaxTTL   time.Duration
+
+	streamFirstChunk time.Duration
+	streamIdle       time.Duration
 
 	// flight coalesces concurrent cache misses for the same key. It must live
 	// for the handler's lifetime, not per request.
@@ -127,6 +147,9 @@ func NewHandlerWithCache(registry *Registry, fallbackChain []string, log *slog.L
 		cache:         c,
 		cacheTTL:      ttl,
 		cacheMaxTTL:   defaultCacheMaxTTL,
+
+		streamFirstChunk: streamFirstChunkTimeout,
+		streamIdle:       streamIdleTimeout,
 	}
 	// pre-create breakers for known providers
 	for _, p := range registry.All() {
@@ -251,6 +274,35 @@ func (h *Handler) getHedgeConfig() hedgeConfig {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.hedgeCfg
+}
+
+// SetStreamTimeouts overrides the SSE stall bounds. The first value bounds the
+// wait for the first upstream chunk; the second bounds the gap between chunks.
+// Non-positive values restore the documented defaults.
+func (h *Handler) SetStreamTimeouts(firstChunk, idle time.Duration) {
+	if firstChunk <= 0 {
+		firstChunk = streamFirstChunkTimeout
+	}
+	if idle <= 0 {
+		idle = streamIdleTimeout
+	}
+	h.mu.Lock()
+	h.streamFirstChunk = firstChunk
+	h.streamIdle = idle
+	h.mu.Unlock()
+}
+
+func (h *Handler) getStreamTimeouts() (time.Duration, time.Duration) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	first, idle := h.streamFirstChunk, h.streamIdle
+	if first <= 0 {
+		first = streamFirstChunkTimeout
+	}
+	if idle <= 0 {
+		idle = streamIdleTimeout
+	}
+	return first, idle
 }
 
 func (h *Handler) getCache() (cache.Cache, time.Duration, time.Duration) {
@@ -440,7 +492,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			budgetReservation.Cancel()
 			budgetCommitted = true
 		}
-		h.serveCacheHit(w, req, requestID, fetch.payload)
+		if fetch.coalesced {
+			h.serveCoalesced(w, req, requestID, fetch.payload)
+		} else {
+			h.serveCacheHit(w, req, requestID, fetch.payload)
+		}
 		return
 	}
 
@@ -517,6 +573,9 @@ type chatFetch struct {
 	provider string
 	payload  []byte
 	executed bool
+	// coalesced means this request joined another caller's in-flight miss. It
+	// is not a cache hit and must not be reported as one.
+	coalesced bool
 }
 
 // fetchChat performs (or joins) the non-streaming provider call. Concurrent
@@ -533,8 +592,15 @@ func (h *Handler) fetchChat(ctx context.Context, req provider.ChatRequest, reque
 	}
 
 	var fetch chatFetch
-	payload, _, err := h.flight.LoadOrStore(c, key, ttl, func() ([]byte, error) {
-		resp, name, dispatchErr := h.dispatch(ctx, req, requestID)
+	payload, hit, err := h.flight.LoadOrStore(c, key, ttl, func() ([]byte, error) {
+		// This call is shared by every waiter, so it must not inherit the
+		// leader's request context: a leader that disconnects would cancel the
+		// provider call and turn every follower into a 499. Detach from that
+		// cancellation while keeping request values (tracing, logging), and
+		// enforce an explicit budget so the detached call cannot run forever.
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleFlightBudget)
+		defer cancel()
+		resp, name, dispatchErr := h.dispatch(flightCtx, req, requestID)
 		if dispatchErr != nil {
 			return nil, dispatchErr
 		}
@@ -547,7 +613,7 @@ func (h *Handler) fetchChat(ctx context.Context, req provider.ChatRequest, reque
 		fetch.provider = name
 		fetch.payload = data
 		if semantic, ok := c.(semanticVectorCache); ok && len(vector) > 0 {
-			semantic.SetSemanticVector(ctx, semanticNamespace, key, vector, data, ttl)
+			semantic.SetSemanticVector(flightCtx, semanticNamespace, key, vector, data, ttl)
 		}
 		return data, nil
 	})
@@ -559,8 +625,23 @@ func (h *Handler) fetchChat(ctx context.Context, req provider.ChatRequest, reque
 		return fetch, nil
 	}
 	fetch.provider = "cache"
+	if !hit {
+		fetch.coalesced = true
+	}
 	_ = json.Unmarshal(payload, &fetch.response)
 	return fetch, nil
+}
+
+// serveCoalesced serves a response produced by another caller's in-flight
+// miss. Reporting it as X-Cache: HIT inflated the cache hit ratio (the follower
+// never touched the cache) and misled clients about caching.
+func (h *Handler) serveCoalesced(w http.ResponseWriter, req provider.ChatRequest, requestID string, data []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Cache", "COALESCED")
+	w.Header().Set("X-Gateway-Provider", "cache")
+	metrics.CacheHits.WithLabelValues("coalesced").Inc()
+	h.log.Info("cache miss coalesced", "model", req.Model, "request_id", requestID)
+	_, _ = w.Write(data)
 }
 
 func (h *Handler) serveCacheHit(w http.ResponseWriter, req provider.ChatRequest, requestID string, data []byte) {
@@ -658,6 +739,19 @@ func (h *Handler) chatCostUSD(providerName, model string, usage provider.Usage) 
 	return estimate.USD, estimate.Known
 }
 
+// withStreamUsage forces stream_options.include_usage on the upstream request
+// without mutating a caller-owned option struct.
+func withStreamUsage(req provider.ChatRequest) provider.ChatRequest {
+	if req.StreamOptions == nil {
+		req.StreamOptions = &provider.StreamOptions{IncludeUsage: true}
+		return req
+	}
+	options := *req.StreamOptions
+	options.IncludeUsage = true
+	req.StreamOptions = &options
+	return req
+}
+
 func chatPromptTokens(req provider.ChatRequest) int {
 	chars := 0
 	for _, message := range req.Messages {
@@ -701,6 +795,14 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 		return false, usage, effectiveModel
 	}
 
+	// Billing needs the provider's real completion count. Without an explicit
+	// usage request OpenAI streams no usage block, so the budget would settle
+	// on the prompt + max_tokens estimate (or prompt-only) instead of what the
+	// model generated. Ask upstream; clients see the normal usage chunk.
+	if h.budgetMgr != nil {
+		req = withStreamUsage(req)
+	}
+
 	session, err := h.openStream(ctx, req, primary, requestID)
 	if err != nil {
 		metrics.ProviderErrors.WithLabelValues(primary.Name(), providerErrorCode(err)).Inc()
@@ -710,6 +812,13 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 	}
 	defer session.cancel()
 	effectiveModel = session.model
+
+	// The breaker permission acquired by openStream stays held until the
+	// stream reaches a terminal outcome. Settling on the first chunk (the
+	// previous behaviour) hid every post-header failure: a provider that
+	// returns headers plus one chunk and then dies never opened its circuit.
+	outcome := streamOutcomeRelease
+	defer func() { settleStreamOutcome(session.breaker, outcome) }()
 
 	streamStart := time.Now()
 	defer func() {
@@ -723,11 +832,6 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 		}
 	}()
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Gateway-Provider", session.provider.Name())
-
 	rc := http.NewResponseController(w)
 	// http.Server.WriteTimeout caps ordinary responses. A rolling deadline lets
 	// a live stream last as long as it keeps producing chunks, while a client
@@ -740,9 +844,21 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 		return err
 	}
 	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	// Install the deadline before committing SSE headers. Returning here with
+	// no status made net/http commit an implicit empty 200, which clients read
+	// as a successful completion.
 	if err := extendDeadline(); err != nil {
+		h.log.Error("cannot set stream write deadline", "provider", session.provider.Name(), "request_id", requestID, "error", err)
+		writeError(w, http.StatusInternalServerError, "server_error", "cannot configure stream write deadline")
 		return false, usage, effectiveModel
 	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	// Reverse proxies buffer text/event-stream unless told otherwise, which
+	// turns a token stream into one delayed response.
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("X-Gateway-Provider", session.provider.Name())
 
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
@@ -798,12 +914,30 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 		}
 	}
 
+	// A provider may hold the connection open without sending anything after
+	// the headers. Bound the gap between events; OpenStream already bounded the
+	// wait for the first one.
+	_, idleTimeout := h.getStreamTimeouts()
+	idleTimer := time.NewTimer(idleTimeout)
+	defer idleTimer.Stop()
+	resetIdle := func() {
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		idleTimer.Reset(idleTimeout)
+	}
+
 	if session.first != nil {
 		observeChunk(*session.first)
 		if err := writeChunk(*session.first); err != nil {
+			outcome = streamOutcomeCancel
 			return true, usage, effectiveModel
 		}
 		recordTTFT()
+		resetIdle()
 	}
 
 	for session.ch != nil || session.errCh != nil {
@@ -815,9 +949,11 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			}
 			observeChunk(chunk)
 			if err := writeChunk(chunk); err != nil {
+				outcome = streamOutcomeCancel
 				return true, usage, effectiveModel
 			}
 			recordTTFT()
+			resetIdle()
 		case streamErr, ok := <-session.errCh:
 			if !ok {
 				session.errCh = nil
@@ -827,8 +963,10 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 				continue
 			}
 			if errors.Is(streamErr, context.Canceled) || ctx.Err() != nil {
+				outcome = streamOutcomeCancel
 				return true, usage, effectiveModel
 			}
+			outcome = streamOutcomeFailure
 			metrics.ProviderErrors.WithLabelValues(session.provider.Name(), providerErrorCode(streamErr)).Inc()
 			h.log.Error("stream provider error", "provider", session.provider.Name(), "request_id", requestID, "error", streamErr)
 			// Emit the OpenAI error event but never [DONE]: [DONE] means the
@@ -842,7 +980,20 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			_ = writeEvent("error", payload)
 			session.cancel()
 			return true, usage, effectiveModel
+		case <-idleTimer.C:
+			metrics.ProviderErrors.WithLabelValues(session.provider.Name(), "timeout").Inc()
+			h.log.Error("stream idle timeout", "provider", session.provider.Name(), "request_id", requestID, "idle_timeout", idleTimeout)
+			payload, _ := json.Marshal(errorEnvelope{Error: errorBody{
+				Message: "upstream stream idle timeout",
+				Type:    "provider_error",
+				Code:    "stream_timeout",
+			}})
+			_ = writeEvent("error", payload)
+			session.cancel()
+			outcome = streamOutcomeFailure
+			return true, usage, effectiveModel
 		case <-ctx.Done():
+			outcome = streamOutcomeCancel
 			session.cancel()
 			return true, usage, effectiveModel
 		}
@@ -864,10 +1015,12 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			Code:    "stream_truncated",
 		}})
 		_ = writeEvent("error", payload)
+		outcome = streamOutcomeFailure
 		return true, usage, effectiveModel
 	}
 
 	_ = writeEvent("", []byte("[DONE]"))
+	outcome = streamOutcomeSuccess
 	h.log.Info("stream completed", "model", req.Model, "provider", session.provider.Name(), "request_id", requestID)
 	return true, usage, effectiveModel
 }
@@ -899,6 +1052,38 @@ type streamSession struct {
 	errCh    <-chan error
 	first    *provider.StreamChunk
 	cancel   context.CancelFunc
+	// breaker is the permission acquired for this provider in openStream. It
+	// stays held for the whole stream and is settled once at the terminal
+	// outcome, not when the first chunk arrives.
+	breaker *resilience.Breaker
+}
+
+// streamOutcome is how a stream ended, from the provider-health perspective.
+type streamOutcome int
+
+const (
+	// streamOutcomeRelease means the failure was local or caused by the
+	// client, so it says nothing about provider health.
+	streamOutcomeRelease streamOutcome = iota
+	streamOutcomeSuccess
+	streamOutcomeFailure
+	streamOutcomeCancel
+)
+
+func settleStreamOutcome(b *resilience.Breaker, outcome streamOutcome) {
+	if b == nil {
+		return
+	}
+	switch outcome {
+	case streamOutcomeSuccess:
+		b.RecordSuccess()
+	case streamOutcomeFailure:
+		b.RecordFailure()
+	case streamOutcomeCancel:
+		b.RecordCancel()
+	default:
+		b.Release()
+	}
 }
 
 // openStream waits for the first upstream event before committing the HTTP
@@ -943,7 +1128,12 @@ func (h *Handler) openStream(ctx context.Context, req provider.ChatRequest, prim
 		}
 		streamCtx, cancel := context.WithCancel(ctx)
 		ch, errCh := p.SendStream(streamCtx, mapped)
-		first, err := firstStreamChunk(streamCtx, p.Name(), ch, errCh)
+		// The provider accepted the request; bound the wait for its first event
+		// so a headers-then-stall upstream cannot pin the handler forever.
+		firstChunkTimeout, _ := h.getStreamTimeouts()
+		firstCtx, firstCancel := context.WithTimeout(streamCtx, firstChunkTimeout)
+		first, err := firstStreamChunk(firstCtx, p.Name(), ch, errCh)
+		firstCancel()
 		if err != nil {
 			cancel()
 			lastErr = err
@@ -957,8 +1147,7 @@ func (h *Handler) openStream(ctx context.Context, req provider.ChatRequest, prim
 			h.log.Warn("stream provider failed before first chunk, trying fallback", "provider", p.Name(), "request_id", requestID, "error", err)
 			continue
 		}
-		b.RecordSuccess()
-		return &streamSession{provider: p, model: mapped.Model, ch: ch, errCh: errCh, first: first, cancel: cancel}, nil
+		return &streamSession{provider: p, model: mapped.Model, ch: ch, errCh: errCh, first: first, cancel: cancel, breaker: b}, nil
 	}
 	if lastErr != nil {
 		return nil, lastErr
@@ -1079,12 +1268,17 @@ func (h *Handler) dispatch(ctx context.Context, req provider.ChatRequest, reques
 			continue
 		}
 		attempted[name] = true
-		if b := h.breakerFor(fallback.Name()); !b.Allow() {
-			h.log.Warn("circuit open, skipping fallback", "provider", fallback.Name(), "request_id", requestID, "state", b.StateReadOnly().String())
+		fallbackBreaker := h.breakerFor(fallback.Name())
+		if !fallbackBreaker.Allow() {
+			h.log.Warn("circuit open, skipping fallback", "provider", fallback.Name(), "request_id", requestID, "state", fallbackBreaker.StateReadOnly().String())
 			continue
 		}
 		mappedReq, capable := h.registry.RemapForFallbackWithCapabilities(req, fallback, reqs)
 		if !capable {
+			// The probe permission was already consumed by Allow above. A
+			// capability mismatch is not a provider failure, so release it or
+			// the breaker stays wedged in half-open until OpenTimeout.
+			fallbackBreaker.Release()
 			_, missing := h.registry.Supports(fallback.Name(), req.Model, reqs)
 			metrics.CapabilityMismatches.WithLabelValues(fallback.Name(), capabilityName(missing), "fallback_skipped").Inc()
 			h.log.Warn("fallback skipped: no model preserves the required capabilities",

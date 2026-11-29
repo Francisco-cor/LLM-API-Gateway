@@ -1,19 +1,25 @@
 package tests
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
@@ -482,14 +488,17 @@ func TestHandler_SingleflightCoalescesMisses(t *testing.T) {
 			t.Fatalf("response %d got %d: %s", i, w.Code, w.Body.String())
 		}
 	}
-	hits := 0
+	hits, coalesced := 0, 0
 	for _, w := range responses {
-		if w.Header().Get("X-Cache") == "HIT" {
+		switch w.Header().Get("X-Cache") {
+		case "HIT":
 			hits++
+		case "COALESCED":
+			coalesced++
 		}
 	}
-	if hits != 1 {
-		t.Fatalf("want exactly one HIT for the coalesced follower, got %d", hits)
+	if hits != 0 || coalesced != 1 {
+		t.Fatalf("want 0 HIT and 1 COALESCED for a shared miss, got hits=%d coalesced=%d", hits, coalesced)
 	}
 }
 
@@ -533,5 +542,662 @@ func TestHandler_HedgeDoesNotRetryAttemptedProviders(t *testing.T) {
 	if primary.calls.Load() != 1 || loser.calls.Load() != 1 || winner.calls.Load() != 1 {
 		t.Fatalf("providers called more than once (primary=%d loser=%d winner=%d): hedge loser was retried by fallback",
 			primary.calls.Load(), loser.calls.Load(), winner.calls.Load())
+	}
+}
+
+// getCountingCache exposes how many exact-cache lookups a request made. The
+// second lookup marks entry into the single-flight path; waiters that join a
+// running flight never run one of their own.
+type getCountingCache struct {
+	*cache.Memory
+	gets atomic.Int32
+}
+
+func (c *getCountingCache) Get(key string) ([]byte, bool) {
+	c.gets.Add(1)
+	return c.Memory.Get(key)
+}
+
+// blockingSendProvider holds Send until released and honours its context, so a
+// canceled leader propagates cancellation if the shared flight uses the
+// leader's context.
+type blockingSendProvider struct {
+	name    string
+	models  []string
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (p *blockingSendProvider) Name() string                      { return p.name }
+func (p *blockingSendProvider) Models() []string                  { return p.models }
+func (p *blockingSendProvider) HealthCheck(context.Context) error { return nil }
+
+func (p *blockingSendProvider) Send(ctx context.Context, _ provider.ChatRequest) (provider.ChatResponse, error) {
+	p.calls.Add(1)
+	select {
+	case p.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-p.release:
+		return provider.ChatResponse{ID: "shared-flight", Model: "gpt-4o"}, nil
+	case <-ctx.Done():
+		return provider.ChatResponse{}, ctx.Err()
+	}
+}
+
+func (p *blockingSendProvider) SendStream(context.Context, provider.ChatRequest) (<-chan provider.StreamChunk, <-chan error) {
+	ch := make(chan provider.StreamChunk)
+	errCh := make(chan error)
+	close(ch)
+	close(errCh)
+	return ch, errCh
+}
+
+// A leader that disconnects must not cancel the provider call every coalesced
+// follower is waiting on. The flight runs under a context detached from the
+// leader and bounded by its own budget.
+func TestHandler_SingleflightSurvivesLeaderCancel(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	c := &getCountingCache{Memory: cache.NewMemory(10)}
+	p := &blockingSendProvider{
+		name:    "openai",
+		models:  []string{"gpt-4o"},
+		started: make(chan struct{}, 1),
+		release: release,
+	}
+	handler := proxy.NewHandlerWithCache(proxy.NewRegistry([]provider.Provider{p}), []string{"openai"}, discardLogger(),
+		resilience.DefaultRetryConfig(), resilience.DefaultCircuitConfig(),
+		struct {
+			Enabled bool
+			Delay   time.Duration
+		}{}, nil, nil, nil, false, c, time.Minute)
+
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"same"}]}`)
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderW := httptest.NewRecorder()
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		handler.ServeHTTP(leaderW, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)).WithContext(leaderCtx))
+	}()
+
+	select {
+	case <-p.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("provider call never started")
+	}
+
+	followerW := httptest.NewRecorder()
+	followerDone := make(chan struct{})
+	go func() {
+		defer close(followerDone)
+		handler.ServeHTTP(followerW, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+	}()
+
+	// Leader: outer lookup + in-flight lookup. The follower's outer lookup is
+	// the third, after which it blocks joining the shared flight.
+	deadline := time.Now().Add(2 * time.Second)
+	for c.gets.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := c.gets.Load(); got < 3 {
+		t.Fatalf("follower never reached the flight (%d cache lookups)", got)
+	}
+	// The follower joins the group right after its outer lookup. Give it time
+	// to block inside the flight; cancelling before that would let it become a
+	// new leader instead of a waiter, and the test would pass either way.
+	time.Sleep(50 * time.Millisecond)
+
+	cancelLeader()
+	// Let the cancellation reach the shared call before releasing the provider;
+	// the old code returned context.Canceled here and failed every waiter.
+	time.Sleep(20 * time.Millisecond)
+	unblock()
+	<-followerDone
+	<-leaderDone
+
+	if followerW.Code != http.StatusOK {
+		t.Fatalf("follower got %d, want 200: %s", followerW.Code, followerW.Body.String())
+	}
+	if p.calls.Load() != 1 {
+		t.Fatalf("provider called %d times, want 1 (single-flight)", p.calls.Load())
+	}
+}
+
+// chunkThenErrorProvider emits one non-terminal chunk and then a retryable
+// upstream error, the post-header failure mode that used to bypass the breaker.
+type chunkThenErrorProvider struct {
+	name   string
+	models []string
+	calls  atomic.Int32
+}
+
+func (p *chunkThenErrorProvider) Name() string                      { return p.name }
+func (p *chunkThenErrorProvider) Models() []string                  { return p.models }
+func (p *chunkThenErrorProvider) HealthCheck(context.Context) error { return nil }
+
+func (p *chunkThenErrorProvider) Send(context.Context, provider.ChatRequest) (provider.ChatResponse, error) {
+	return provider.ChatResponse{}, &provider.ProviderError{ProviderName: p.name, StatusCode: http.StatusInternalServerError, Message: "send failed", Retryable: true}
+}
+
+func (p *chunkThenErrorProvider) SendStream(context.Context, provider.ChatRequest) (<-chan provider.StreamChunk, <-chan error) {
+	n := p.calls.Add(1)
+	ch := make(chan provider.StreamChunk, 1)
+	errCh := make(chan error, 1)
+	if n > 5 {
+		close(ch)
+		close(errCh)
+		return ch, errCh
+	}
+	ch <- streamChunk("chatcmpl-post-header", nil, nil)
+	close(ch)
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		errCh <- &provider.ProviderError{ProviderName: p.name, StatusCode: http.StatusInternalServerError, Message: "upstream died after first chunk", Retryable: true}
+		close(errCh)
+	}()
+	return ch, errCh
+}
+
+// Five streams that produce one chunk and then fail must open the circuit and
+// make the sixth request skip the provider. Before the fix success was
+// recorded on the first chunk and no later failure reached the breaker.
+func TestHandler_StreamPostChunkFailuresOpenCircuit(t *testing.T) {
+	p := &chunkThenErrorProvider{name: "openai", models: []string{"gpt-4o"}}
+	handler := proxy.NewHandlerWithResilience(proxy.NewRegistry([]provider.Provider{p}), []string{"openai"}, discardLogger(),
+		resilience.RetryConfig{MaxAttempts: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+		resilience.CircuitConfig{FailureThreshold: 5, OpenTimeout: time.Minute, HalfOpenMax: 1},
+		struct {
+			Enabled bool
+			Delay   time.Duration
+		}{})
+
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("stream %d got %d, want committed 200: %s", i+1, w.Code, w.Body.String())
+		}
+		got := w.Body.String()
+		if !strings.Contains(got, "event: error") || strings.Contains(got, "data: [DONE]") {
+			t.Fatalf("stream %d did not end as a provider failure: %s", i+1, got)
+		}
+	}
+	if got := p.calls.Load(); got != 5 {
+		t.Fatalf("provider called %d times, want 5", got)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("sixth request got %d, want 502 because the circuit is open: %s", w.Code, w.Body.String())
+	}
+	if got := p.calls.Load(); got != 5 {
+		t.Fatalf("open circuit still called the provider (%d calls)", got)
+	}
+}
+
+// A half-open probe consumed by the fallback loop must be released when the
+// fallback cannot serve the request. Leaking it wedges the breaker in
+// half-open and hides the provider's recovery.
+func TestHandler_CapabilityFallbackReleasesHalfOpenProbe(t *testing.T) {
+	primary := &mockProvider{
+		name:   "openai",
+		models: []string{"gpt-4o"},
+		err:    &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusInternalServerError, Message: "down", Retryable: true},
+	}
+	fallback := &mockProvider{
+		name:   "anthropic",
+		models: []string{"claude-sonnet-4-6"},
+		err:    &provider.ProviderError{ProviderName: "anthropic", StatusCode: http.StatusInternalServerError, Message: "down", Retryable: true},
+	}
+	noTools := false
+	tables := map[string]capability.Table{
+		"openai":    capability.NewTable("openai", "", nil),
+		"anthropic": capability.NewTable("anthropic", "", map[string]capability.Overrides{"claude-sonnet-4-6": {Tools: &noTools}}),
+	}
+	registry := proxy.NewRegistryWithCapabilities([]provider.Provider{primary, fallback}, nil, nil, tables)
+	handler := proxy.NewHandlerWithResilience(registry, []string{"openai", "anthropic"}, discardLogger(),
+		resilience.RetryConfig{MaxAttempts: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+		resilience.CircuitConfig{FailureThreshold: 5, OpenTimeout: 30 * time.Millisecond, HalfOpenMax: 1},
+		struct {
+			Enabled bool
+			Delay   time.Duration
+		}{})
+
+	plain := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(plain))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("warmup %d got %d, want 502: %s", i+1, w.Code, w.Body.String())
+		}
+	}
+	if fallback.callCount != 5 {
+		t.Fatalf("fallback called %d times during warmup, want 5", fallback.callCount)
+	}
+
+	// Both breakers are open; wait for them to become half-open.
+	time.Sleep(60 * time.Millisecond)
+
+	tools := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"fn","parameters":{"type":"object"}}}]}`)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(tools))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("capability-mismatch request got %d, want 502: %s", w.Code, w.Body.String())
+	}
+	if fallback.callCount != 5 {
+		t.Fatalf("incapable fallback was dispatched (%d calls)", fallback.callCount)
+	}
+
+	// The probe must have been released: the next plain request can use the
+	// fallback's half-open permission and close the circuit on success.
+	fallback.err = nil
+	fallback.resp = provider.ChatResponse{ID: "fallback-recovered", Model: "claude-sonnet-4-6"}
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(plain))
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("recovered fallback got %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("X-Gateway-Provider") != "anthropic" {
+		t.Fatalf("provider header %q, want anthropic", w.Header().Get("X-Gateway-Provider"))
+	}
+	if fallback.callCount != 6 {
+		t.Fatalf("fallback called %d times, want 6", fallback.callCount)
+	}
+}
+
+// sseChunk is a valid non-terminal upstream chunk. Streams that stall after it
+// are the "headers, then silence" failure mode.
+const sseChunk = `{"id":"chatcmpl-idle","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}`
+
+// newSSEGateway wires a real OpenAI-compatible provider against an httptest
+// upstream and serves the proxy handler from a second httptest server.
+func newSSEGateway(t *testing.T, upstreamURL string, firstChunk, idle time.Duration) *httptest.Server {
+	t.Helper()
+	p := provider.NewOpenAI("test-key", upstreamURL, 0, []string{"gpt-4o"})
+	handler := proxy.NewHandler(proxy.NewRegistry([]provider.Provider{p}), []string{"openai"}, discardLogger())
+	handler.SetStreamTimeouts(firstChunk, idle)
+	gw := httptest.NewServer(handler)
+	t.Cleanup(gw.Close)
+	return gw
+}
+
+// A provider that sends headers and then stalls before the first chunk must be
+// bounded, and the failure happens before SSE headers so it is a JSON 504, not
+// an empty 200.
+func TestStream_FirstChunkTimeoutReturnsGatewayTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	gw := newSSEGateway(t, upstream.URL, 60*time.Millisecond, time.Second)
+	req, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	start := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("first-chunk timeout took %v", elapsed)
+	}
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504: %s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("committed SSE Content-Type on a pre-stream failure: %q", ct)
+	}
+	if strings.Contains(string(body), "data:") {
+		t.Fatalf("empty stream body leaked: %s", body)
+	}
+}
+
+// Once headers are committed, a stalled upstream must end with event: error
+// and never [DONE].
+func TestStream_InterChunkTimeoutEmitsErrorWithoutDONE(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		fmt.Fprintf(w, "data: %s\n\n", sseChunk)
+		flusher.Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	gw := newSSEGateway(t, upstream.URL, time.Second, 80*time.Millisecond)
+	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	got := string(body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want committed 200: %s", resp.StatusCode, got)
+	}
+	if !strings.Contains(got, "event: error") || !strings.Contains(got, "stream_timeout") {
+		t.Fatalf("idle stream missing error event: %s", got)
+	}
+	if strings.Contains(got, "data: [DONE]") {
+		t.Fatalf("idle stream must not send [DONE]: %s", got)
+	}
+	if got := resp.Header.Get("X-Accel-Buffering"); got != "no" {
+		t.Fatalf("X-Accel-Buffering = %q, want no", got)
+	}
+	if got := resp.Header.Get("Connection"); strings.EqualFold(got, "keep-alive") {
+		t.Fatalf("SSE must not force Connection: keep-alive")
+	}
+}
+
+// deadlineFailingWriter advertises SetWriteDeadline but fails it, modelling an
+// HTTP wrapper that cannot expose it.
+type deadlineFailingWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (w *deadlineFailingWriter) SetWriteDeadline(time.Time) error {
+	return errors.New("deadline unsupported by wrapper")
+}
+
+// A failed SetWriteDeadline before SSE headers must produce a real JSON error,
+// not the implicit empty 200 net/http emits when a handler returns silently.
+func TestStream_DeadlineFailureReturnsJSONError(t *testing.T) {
+	p := &mockProvider{name: "openai", models: []string{"gpt-4o"}}
+	handler := proxy.NewHandler(proxy.NewRegistry([]provider.Provider{p}), []string{"openai"}, discardLogger())
+	w := &deadlineFailingWriter{ResponseRecorder: httptest.NewRecorder()}
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("SSE headers committed before the deadline failure: %q", w.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(w.Body.String(), "server_error") {
+		t.Fatalf("expected JSON error body, got %q", w.Body.String())
+	}
+}
+
+// A client disconnect must cancel the upstream provider request instead of
+// leaking the handler goroutine or the upstream connection.
+func TestStream_ClientDisconnectCancelsUpstream(t *testing.T) {
+	upstreamDone := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		fmt.Fprintf(w, "data: %s\n\n", sseChunk)
+		flusher.Flush()
+		<-r.Context().Done()
+		close(upstreamDone)
+	}))
+	defer upstream.Close()
+
+	gw := newSSEGateway(t, upstream.URL, 2*time.Second, 5*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, gw.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	reader := bufio.NewReader(resp.Body)
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("read first SSE line: %v", err)
+	}
+	cancel()
+	_ = resp.Body.Close()
+
+	select {
+	case <-upstreamDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client disconnect did not cancel the upstream request")
+	}
+}
+
+// recordingEmbedProvider is both Provider and Embedder; it records which model
+// the handler forwarded upstream.
+type recordingEmbedProvider struct {
+	name           string
+	models         []string
+	embedResp      provider.EmbeddingResponse
+	embedErr       error
+	supportsBase64 bool
+
+	calls atomic.Int32
+	mu    sync.Mutex
+	model string
+}
+
+func (p *recordingEmbedProvider) Name() string                      { return p.name }
+func (p *recordingEmbedProvider) Models() []string                  { return p.models }
+func (p *recordingEmbedProvider) HealthCheck(context.Context) error { return nil }
+
+func (p *recordingEmbedProvider) Send(context.Context, provider.ChatRequest) (provider.ChatResponse, error) {
+	return provider.ChatResponse{}, errors.New("chat not supported")
+}
+
+func (p *recordingEmbedProvider) SendStream(context.Context, provider.ChatRequest) (<-chan provider.StreamChunk, <-chan error) {
+	ch := make(chan provider.StreamChunk)
+	errCh := make(chan error)
+	close(ch)
+	close(errCh)
+	return ch, errCh
+}
+
+func (p *recordingEmbedProvider) SupportsEncodingFormat(string) bool { return p.supportsBase64 }
+
+func (p *recordingEmbedProvider) Embed(_ context.Context, req provider.EmbeddingRequest) (provider.EmbeddingResponse, error) {
+	p.calls.Add(1)
+	p.mu.Lock()
+	p.model = req.Model
+	p.mu.Unlock()
+	if p.embedErr != nil {
+		return provider.EmbeddingResponse{}, p.embedErr
+	}
+	// Echo the model actually received so callers can distinguish a remapped
+	// embedding model from the primary's model name.
+	resp := p.embedResp
+	resp.Model = req.Model
+	return resp, nil
+}
+
+func (p *recordingEmbedProvider) lastModel() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.model
+}
+
+func embeddingTables() map[string]capability.Table {
+	return map[string]capability.Table{
+		"openai": capability.NewTable("openai", "", nil),
+		"gemini": capability.NewTable("gemini", "", nil),
+	}
+}
+
+// A retryable primary failure must fall back to a model the fallback provider
+// actually owns and can embed with, never to the primary's model name.
+func TestEmbeddings_FallbackSelectsEmbeddingModel(t *testing.T) {
+	primary := &recordingEmbedProvider{
+		name:     "openai",
+		models:   []string{"text-embedding-3-small"},
+		embedErr: &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusServiceUnavailable, Message: "overloaded", Retryable: true},
+	}
+	fallback := &recordingEmbedProvider{
+		name:   "gemini",
+		models: []string{"gemini-2.0-flash", "text-embedding-004"},
+		embedResp: provider.EmbeddingResponse{
+			Object: "list",
+			Data:   []provider.EmbeddingData{{Object: "embedding", Index: 0, Embedding: []float32{0.1}}},
+			Usage:  provider.EmbeddingUsage{PromptTokens: 1, TotalTokens: 1},
+		},
+	}
+	registry := proxy.NewRegistryWithCapabilities([]provider.Provider{primary, fallback}, nil, nil, embeddingTables())
+	handler := proxy.NewEmbeddingsHandler(registry, []string{"openai", "gemini"}, discardLogger())
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"hello"}`))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if got := fallback.lastModel(); got != "text-embedding-004" {
+		t.Fatalf("fallback received model %q, want its embedding model text-embedding-004", got)
+	}
+	if got := w.Header().Get("X-Gateway-Provider"); got != "gemini" {
+		t.Fatalf("provider header %q, want gemini", got)
+	}
+}
+
+// base64 is a wire promise. A float-only fallback must be skipped rather than
+// silently returning float arrays to a caller that asked for base64.
+func TestEmbeddings_Base64SkipsFloatOnlyFallback(t *testing.T) {
+	primary := &recordingEmbedProvider{
+		name:           "openai",
+		models:         []string{"text-embedding-3-small"},
+		supportsBase64: true,
+		embedErr:       &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusServiceUnavailable, Message: "overloaded", Retryable: true},
+	}
+	fallback := &recordingEmbedProvider{
+		name:   "gemini",
+		models: []string{"text-embedding-004"},
+	}
+	registry := proxy.NewRegistryWithCapabilities([]provider.Provider{primary, fallback}, nil, nil, embeddingTables())
+	handler := proxy.NewEmbeddingsHandler(registry, []string{"openai", "gemini"}, discardLogger())
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"hello","encoding_format":"base64"}`))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if got := fallback.calls.Load(); got != 0 {
+		t.Fatalf("float-only fallback received %d base64 requests, want 0", got)
+	}
+	if w.Code == http.StatusNotFound || w.Code == http.StatusOK {
+		t.Fatalf("status = %d; want the primary's 503, not a 404 or silent success: %s", w.Code, w.Body.String())
+	}
+}
+
+// A fallback's 404 for its own model must not mask the primary's retryable
+// outage: the caller's model is valid, so the gateway must not answer 404.
+func TestEmbeddings_PrimaryRetryableErrorSurvivesFallback404(t *testing.T) {
+	primary := &recordingEmbedProvider{
+		name:     "openai",
+		models:   []string{"text-embedding-3-small"},
+		embedErr: &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusInternalServerError, Message: "boom", Retryable: true},
+	}
+	fallback := &recordingEmbedProvider{
+		name:     "gemini",
+		models:   []string{"text-embedding-004"},
+		embedErr: &provider.ProviderError{ProviderName: "gemini", StatusCode: http.StatusNotFound, Message: "model not found", Retryable: false},
+	}
+	registry := proxy.NewRegistryWithCapabilities([]provider.Provider{primary, fallback}, nil, nil, embeddingTables())
+	handler := proxy.NewEmbeddingsHandler(registry, []string{"openai", "gemini"}, discardLogger())
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"text-embedding-3-small","input":"hello"}`))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 from the primary's retryable error: %s", w.Code, w.Body.String())
+	}
+	if got := fallback.calls.Load(); got != 1 {
+		t.Fatalf("fallback called %d times, want 1 (it must be tried before deciding)", got)
+	}
+	if got := fallback.lastModel(); got != "text-embedding-004" {
+		t.Fatalf("fallback received model %q", got)
+	}
+}
+
+// conditionalUsageProvider reports usage only when the upstream request asks
+// for it, matching OpenAI's stream_options.include_usage contract.
+type conditionalUsageProvider struct {
+	name       string
+	models     []string
+	calls      atomic.Int32
+	includeReq atomic.Bool
+}
+
+func (p *conditionalUsageProvider) Name() string                      { return p.name }
+func (p *conditionalUsageProvider) Models() []string                  { return p.models }
+func (p *conditionalUsageProvider) HealthCheck(context.Context) error { return nil }
+
+func (p *conditionalUsageProvider) Send(context.Context, provider.ChatRequest) (provider.ChatResponse, error) {
+	return provider.ChatResponse{}, errors.New("chat not supported")
+}
+
+func (p *conditionalUsageProvider) SendStream(_ context.Context, req provider.ChatRequest) (<-chan provider.StreamChunk, <-chan error) {
+	p.calls.Add(1)
+	include := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
+	p.includeReq.Store(include)
+	finish := "stop"
+	chunk := provider.StreamChunk{
+		ID:      "chatcmpl-billing",
+		Object:  "chat.completion.chunk",
+		Model:   "gpt-4o",
+		Choices: []provider.StreamChoice{{Index: 0, FinishReason: &finish}},
+	}
+	if include {
+		chunk.Usage = &provider.Usage{PromptTokens: 5, CompletionTokens: 20, TotalTokens: 25}
+	}
+	ch := make(chan provider.StreamChunk, 1)
+	ch <- chunk
+	close(ch)
+	errCh := make(chan error)
+	close(errCh)
+	return ch, errCh
+}
+
+// A budgeted stream must settle with provider-reported completion tokens. The
+// provider here reports usage only when include_usage is requested, so a
+// max_tokens-based commit is visible in the remaining budget.
+func TestHandler_StreamBudgetRequestsProviderUsage(t *testing.T) {
+	p := &conditionalUsageProvider{name: "openai", models: []string{"gpt-4o"}}
+	manager := budget.New(4200, 0, nil)
+	handler := proxy.NewHandlerWithBudget(proxy.NewRegistry([]provider.Provider{p}), []string{"openai"}, discardLogger(), manager)
+
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":4096}`)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	req.Header.Set("X-Tenant-ID", "tenant-usage")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if !p.includeReq.Load() {
+		t.Fatal("upstream stream did not request include_usage while budget is enabled")
+	}
+	if got := w.Body.String(); !strings.Contains(got, "\"total_tokens\":25") {
+		t.Fatalf("provider usage chunk missing from stream: %s", got)
+	}
+	// 4200 - 4097 estimate leaves 103 tokens; a real 25-token commit leaves
+	// plenty. Only the estimate-based commit makes this 500-token reservation
+	// fail.
+	if _, err := manager.Reserve("tenant-usage", 500, 0); err != nil {
+		t.Fatalf("stream was billed on max_tokens instead of provider usage: %v", err)
 	}
 }
