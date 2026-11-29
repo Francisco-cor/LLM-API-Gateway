@@ -638,7 +638,7 @@ func buildCapabilityTables(cfg *config.Config) map[string]capability.Table {
 	}
 	tables := make(map[string]capability.Table, len(cfg.Providers))
 	for name, pc := range cfg.Providers {
-		tables[name] = capability.NewTable(name, pc.Capabilities)
+		tables[name] = capability.NewTable(pc.ResolvedType(), pc.Preset, pc.Capabilities)
 	}
 	return tables
 }

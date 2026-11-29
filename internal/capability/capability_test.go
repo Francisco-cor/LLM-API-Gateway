@@ -13,6 +13,7 @@ func TestDefaultsForProviderKinds(t *testing.T) {
 	tests := []struct {
 		name   string
 		kind   string
+		preset string
 		model  string
 		assert func(t *testing.T, set Set)
 	}{
@@ -86,16 +87,73 @@ func TestDefaultsForProviderKinds(t *testing.T) {
 				}
 			},
 		},
+		{
+			name:  "generic compatible default is chat and stream only",
+			kind:  "openai-compatible",
+			model: "some-model",
+			assert: func(t *testing.T, set Set) {
+				if !set.Chat || !set.Stream || set.Tools || set.JSONObject || set.JSONSchema {
+					t.Fatalf("generic defaults wrong: %+v", set)
+				}
+			},
+		},
+		{
+			name:   "groq preset adds tools and structured output",
+			kind:   "openai-compatible",
+			preset: "groq",
+			model:  "llama-3.3-70b-versatile",
+			assert: func(t *testing.T, set Set) {
+				if !set.Tools || !set.JSONObject || !set.JSONSchema {
+					t.Fatalf("groq preset defaults wrong: %+v", set)
+				}
+				if set.Vision || set.Audio || set.ParallelTools {
+					t.Fatalf("groq preset must stay conservative: %+v", set)
+				}
+			},
+		},
+		{
+			name:   "local presets stay chat and stream only",
+			kind:   "openai-compatible",
+			preset: "ollama",
+			model:  "qwen2.5",
+			assert: func(t *testing.T, set Set) {
+				if !set.Chat || !set.Stream || set.Tools || set.JSONObject {
+					t.Fatalf("ollama preset defaults wrong: %+v", set)
+				}
+			},
+		},
+		{
+			name:   "unknown preset falls back to compatible base",
+			kind:   "openai-compatible",
+			preset: "not-a-preset",
+			model:  "some-model",
+			assert: func(t *testing.T, set Set) {
+				if !set.Chat || !set.Stream || set.Tools || set.JSONObject {
+					t.Fatalf("unknown-preset defaults wrong: %+v", set)
+				}
+			},
+		},
+		{
+			name:   "compatible preset does not leak into a native kind",
+			kind:   "anthropic",
+			preset: "groq",
+			model:  "claude-sonnet-4-6",
+			assert: func(t *testing.T, set Set) {
+				if set.JSONObject || set.JSONSchema {
+					t.Fatalf("generic preset leaked into anthropic defaults: %+v", set)
+				}
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.assert(t, DefaultsFor(tc.kind, tc.model))
+			tc.assert(t, DefaultsFor(tc.kind, tc.preset, tc.model))
 		})
 	}
 }
 
 func TestOverridesAndSpecificity(t *testing.T) {
-	table := NewTable("openai", map[string]Overrides{
+	table := NewTable("openai", "", map[string]Overrides{
 		"default":     {Vision: boolPtr(false)},
 		"gpt-4*":      {Audio: boolPtr(false)},
 		"gpt-4o-*":    {ParallelTools: boolPtr(false)},
@@ -138,12 +196,39 @@ func TestOverridesAndSpecificity(t *testing.T) {
 }
 
 func TestGlobMatchesSlashes(t *testing.T) {
-	table := NewTable("openai", map[string]Overrides{
+	table := NewTable("openai", "", map[string]Overrides{
 		"meta-llama/*": {Tools: boolPtr(false)},
 	})
 	set := table.For("meta-llama/Llama-3-70B")
 	if set.Tools {
 		t.Error("glob with slash did not match")
+	}
+}
+
+func TestNewTableUsesKindAndPresetButOverridesWin(t *testing.T) {
+	table := NewTable("openai-compatible", "groq", map[string]Overrides{
+		"default": {Tools: boolPtr(false)},
+	})
+	if table.Kind != "openai-compatible" || table.Preset != "groq" {
+		t.Fatalf("table kind/preset = %q/%q", table.Kind, table.Preset)
+	}
+	set := table.For("llama-3.3-70b-versatile")
+	if set.Tools {
+		t.Fatal("explicit default override did not win over preset defaults")
+	}
+	if !set.Chat || !set.Stream || !set.JSONObject || !set.JSONSchema {
+		t.Fatalf("preset defaults not applied: %+v", set)
+	}
+}
+
+func TestNewTablePresetDoesNotLeakAcrossKinds(t *testing.T) {
+	table := NewTable("anthropic", "groq", nil)
+	set := table.For("claude-sonnet-4-6")
+	if set.JSONObject || set.JSONSchema {
+		t.Fatalf("generic preset leaked into native kind: %+v", set)
+	}
+	if !set.Tools || !set.Vision {
+		t.Fatalf("native anthropic defaults lost: %+v", set)
 	}
 }
 

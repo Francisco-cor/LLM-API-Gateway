@@ -400,7 +400,7 @@ func TestAdmin_GetProvidersIncludesCapabilities(t *testing.T) {
 		},
 		nil,
 		nil,
-		map[string]capability.Table{"openai": capability.NewTable("openai", nil)},
+		map[string]capability.Table{"openai": capability.NewTable("openai", "", nil)},
 	)
 	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "secret123", "", cfg, registry, nil, nil)
 	h := srv.Handler()
