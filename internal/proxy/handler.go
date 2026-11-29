@@ -84,6 +84,9 @@ type Handler struct {
 	cacheTTL      time.Duration
 	cacheMaxTTL   time.Duration
 
+	streamFirstChunk time.Duration
+	streamIdle       time.Duration
+
 	// flight coalesces concurrent cache misses for the same key. It must live
 	// for the handler's lifetime, not per request.
 	flight cache.Group
@@ -144,6 +147,9 @@ func NewHandlerWithCache(registry *Registry, fallbackChain []string, log *slog.L
 		cache:         c,
 		cacheTTL:      ttl,
 		cacheMaxTTL:   defaultCacheMaxTTL,
+
+		streamFirstChunk: streamFirstChunkTimeout,
+		streamIdle:       streamIdleTimeout,
 	}
 	// pre-create breakers for known providers
 	for _, p := range registry.All() {
@@ -268,6 +274,35 @@ func (h *Handler) getHedgeConfig() hedgeConfig {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.hedgeCfg
+}
+
+// SetStreamTimeouts overrides the SSE stall bounds. The first value bounds the
+// wait for the first upstream chunk; the second bounds the gap between chunks.
+// Non-positive values restore the documented defaults.
+func (h *Handler) SetStreamTimeouts(firstChunk, idle time.Duration) {
+	if firstChunk <= 0 {
+		firstChunk = streamFirstChunkTimeout
+	}
+	if idle <= 0 {
+		idle = streamIdleTimeout
+	}
+	h.mu.Lock()
+	h.streamFirstChunk = firstChunk
+	h.streamIdle = idle
+	h.mu.Unlock()
+}
+
+func (h *Handler) getStreamTimeouts() (time.Duration, time.Duration) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	first, idle := h.streamFirstChunk, h.streamIdle
+	if first <= 0 {
+		first = streamFirstChunkTimeout
+	}
+	if idle <= 0 {
+		idle = streamIdleTimeout
+	}
+	return first, idle
 }
 
 func (h *Handler) getCache() (cache.Cache, time.Duration, time.Duration) {
@@ -754,11 +789,6 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 		}
 	}()
 
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Gateway-Provider", session.provider.Name())
-
 	rc := http.NewResponseController(w)
 	// http.Server.WriteTimeout caps ordinary responses. A rolling deadline lets
 	// a live stream last as long as it keeps producing chunks, while a client
@@ -771,9 +801,21 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 		return err
 	}
 	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	// Install the deadline before committing SSE headers. Returning here with
+	// no status made net/http commit an implicit empty 200, which clients read
+	// as a successful completion.
 	if err := extendDeadline(); err != nil {
+		h.log.Error("cannot set stream write deadline", "provider", session.provider.Name(), "request_id", requestID, "error", err)
+		writeError(w, http.StatusInternalServerError, "server_error", "cannot configure stream write deadline")
 		return false, usage, effectiveModel
 	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	// Reverse proxies buffer text/event-stream unless told otherwise, which
+	// turns a token stream into one delayed response.
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("X-Gateway-Provider", session.provider.Name())
 
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
@@ -829,6 +871,22 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 		}
 	}
 
+	// A provider may hold the connection open without sending anything after
+	// the headers. Bound the gap between events; OpenStream already bounded the
+	// wait for the first one.
+	_, idleTimeout := h.getStreamTimeouts()
+	idleTimer := time.NewTimer(idleTimeout)
+	defer idleTimer.Stop()
+	resetIdle := func() {
+		if !idleTimer.Stop() {
+			select {
+			case <-idleTimer.C:
+			default:
+			}
+		}
+		idleTimer.Reset(idleTimeout)
+	}
+
 	if session.first != nil {
 		observeChunk(*session.first)
 		if err := writeChunk(*session.first); err != nil {
@@ -836,6 +894,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			return true, usage, effectiveModel
 		}
 		recordTTFT()
+		resetIdle()
 	}
 
 	for session.ch != nil || session.errCh != nil {
@@ -851,6 +910,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 				return true, usage, effectiveModel
 			}
 			recordTTFT()
+			resetIdle()
 		case streamErr, ok := <-session.errCh:
 			if !ok {
 				session.errCh = nil
@@ -876,6 +936,18 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			}})
 			_ = writeEvent("error", payload)
 			session.cancel()
+			return true, usage, effectiveModel
+		case <-idleTimer.C:
+			metrics.ProviderErrors.WithLabelValues(session.provider.Name(), "timeout").Inc()
+			h.log.Error("stream idle timeout", "provider", session.provider.Name(), "request_id", requestID, "idle_timeout", idleTimeout)
+			payload, _ := json.Marshal(errorEnvelope{Error: errorBody{
+				Message: "upstream stream idle timeout",
+				Type:    "provider_error",
+				Code:    "stream_timeout",
+			}})
+			_ = writeEvent("error", payload)
+			session.cancel()
+			outcome = streamOutcomeFailure
 			return true, usage, effectiveModel
 		case <-ctx.Done():
 			outcome = streamOutcomeCancel
@@ -1013,7 +1085,12 @@ func (h *Handler) openStream(ctx context.Context, req provider.ChatRequest, prim
 		}
 		streamCtx, cancel := context.WithCancel(ctx)
 		ch, errCh := p.SendStream(streamCtx, mapped)
-		first, err := firstStreamChunk(streamCtx, p.Name(), ch, errCh)
+		// The provider accepted the request; bound the wait for its first event
+		// so a headers-then-stall upstream cannot pin the handler forever.
+		firstChunkTimeout, _ := h.getStreamTimeouts()
+		firstCtx, firstCancel := context.WithTimeout(streamCtx, firstChunkTimeout)
+		first, err := firstStreamChunk(firstCtx, p.Name(), ch, errCh)
+		firstCancel()
 		if err != nil {
 			cancel()
 			lastErr = err

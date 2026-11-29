@@ -1,9 +1,12 @@
 package tests
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -810,5 +813,164 @@ func TestHandler_CapabilityFallbackReleasesHalfOpenProbe(t *testing.T) {
 	}
 	if fallback.callCount != 6 {
 		t.Fatalf("fallback called %d times, want 6", fallback.callCount)
+	}
+}
+
+// sseChunk is a valid non-terminal upstream chunk. Streams that stall after it
+// are the "headers, then silence" failure mode.
+const sseChunk = `{"id":"chatcmpl-idle","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}`
+
+// newSSEGateway wires a real OpenAI-compatible provider against an httptest
+// upstream and serves the proxy handler from a second httptest server.
+func newSSEGateway(t *testing.T, upstreamURL string, firstChunk, idle time.Duration) *httptest.Server {
+	t.Helper()
+	p := provider.NewOpenAI("test-key", upstreamURL, 0, []string{"gpt-4o"})
+	handler := proxy.NewHandler(proxy.NewRegistry([]provider.Provider{p}), []string{"openai"}, discardLogger())
+	handler.SetStreamTimeouts(firstChunk, idle)
+	gw := httptest.NewServer(handler)
+	t.Cleanup(gw.Close)
+	return gw
+}
+
+// A provider that sends headers and then stalls before the first chunk must be
+// bounded, and the failure happens before SSE headers so it is a JSON 504, not
+// an empty 200.
+func TestStream_FirstChunkTimeoutReturnsGatewayTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	gw := newSSEGateway(t, upstream.URL, 60*time.Millisecond, time.Second)
+	req, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	start := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("first-chunk timeout took %v", elapsed)
+	}
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("status = %d, want 504: %s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("committed SSE Content-Type on a pre-stream failure: %q", ct)
+	}
+	if strings.Contains(string(body), "data:") {
+		t.Fatalf("empty stream body leaked: %s", body)
+	}
+}
+
+// Once headers are committed, a stalled upstream must end with event: error
+// and never [DONE].
+func TestStream_InterChunkTimeoutEmitsErrorWithoutDONE(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		fmt.Fprintf(w, "data: %s\n\n", sseChunk)
+		flusher.Flush()
+		<-r.Context().Done()
+	}))
+	defer upstream.Close()
+
+	gw := newSSEGateway(t, upstream.URL, time.Second, 80*time.Millisecond)
+	resp, err := http.Post(gw.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	got := string(body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want committed 200: %s", resp.StatusCode, got)
+	}
+	if !strings.Contains(got, "event: error") || !strings.Contains(got, "stream_timeout") {
+		t.Fatalf("idle stream missing error event: %s", got)
+	}
+	if strings.Contains(got, "data: [DONE]") {
+		t.Fatalf("idle stream must not send [DONE]: %s", got)
+	}
+	if got := resp.Header.Get("X-Accel-Buffering"); got != "no" {
+		t.Fatalf("X-Accel-Buffering = %q, want no", got)
+	}
+	if got := resp.Header.Get("Connection"); strings.EqualFold(got, "keep-alive") {
+		t.Fatalf("SSE must not force Connection: keep-alive")
+	}
+}
+
+// deadlineFailingWriter advertises SetWriteDeadline but fails it, modelling an
+// HTTP wrapper that cannot expose it.
+type deadlineFailingWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (w *deadlineFailingWriter) SetWriteDeadline(time.Time) error {
+	return errors.New("deadline unsupported by wrapper")
+}
+
+// A failed SetWriteDeadline before SSE headers must produce a real JSON error,
+// not the implicit empty 200 net/http emits when a handler returns silently.
+func TestStream_DeadlineFailureReturnsJSONError(t *testing.T) {
+	p := &mockProvider{name: "openai", models: []string{"gpt-4o"}}
+	handler := proxy.NewHandler(proxy.NewRegistry([]provider.Provider{p}), []string{"openai"}, discardLogger())
+	w := &deadlineFailingWriter{ResponseRecorder: httptest.NewRecorder()}
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("SSE headers committed before the deadline failure: %q", w.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(w.Body.String(), "server_error") {
+		t.Fatalf("expected JSON error body, got %q", w.Body.String())
+	}
+}
+
+// A client disconnect must cancel the upstream provider request instead of
+// leaking the handler goroutine or the upstream connection.
+func TestStream_ClientDisconnectCancelsUpstream(t *testing.T) {
+	upstreamDone := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		fmt.Fprintf(w, "data: %s\n\n", sseChunk)
+		flusher.Flush()
+		<-r.Context().Done()
+		close(upstreamDone)
+	}))
+	defer upstream.Close()
+
+	gw := newSSEGateway(t, upstream.URL, 2*time.Second, 5*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, gw.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	reader := bufio.NewReader(resp.Body)
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("read first SSE line: %v", err)
+	}
+	cancel()
+	_ = resp.Body.Close()
+
+	select {
+	case <-upstreamDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client disconnect did not cancel the upstream request")
 	}
 }
