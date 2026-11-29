@@ -649,8 +649,37 @@ func (c *Config) Validate() error {
 		if c.Admin.APIKey == "" || isUnresolvedPlaceholder(c.Admin.APIKey) {
 			return fmt.Errorf("admin.api_key is required unless admin.allow_insecure is true: set ADMIN_API_KEY or enable insecure local mode")
 		}
+	} else {
+		// Insecure mode is a local-development escape hatch, not a license to
+		// expose an unauthenticated control plane. Enforce what the log claims.
+		if c.Admin.PprofEnabled {
+			return fmt.Errorf("admin.pprof_enabled requires a non-insecure admin key: set admin.api_key and admin.allow_insecure: false")
+		}
+		if !adminBindIsLoopback(c.Admin.BindAddress) {
+			return fmt.Errorf("admin.allow_insecure requires a loopback admin.bind_address (got %q); set admin.api_key or bind 127.0.0.1/::1", c.Admin.BindAddress)
+		}
 	}
 	return nil
+}
+
+// adminBindIsLoopback reports whether an admin bind address stays on the local
+// host. An empty address uses the service default (127.0.0.1). Hostnames other
+// than "localhost" are rejected conservatively because they are not verifiable
+// at load time.
+func adminBindIsLoopback(bind string) bool {
+	if bind == "" {
+		return true
+	}
+	host := bind
+	if h, _, err := net.SplitHostPort(bind); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // isUnresolvedPlaceholder reports whether os.Expand left a ${VAR} reference,

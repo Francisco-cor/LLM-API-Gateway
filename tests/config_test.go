@@ -172,6 +172,50 @@ admin:
 	}
 }
 
+func TestConfig_AllowInsecureRequiresLoopbackAndNoPprof(t *testing.T) {
+	base := `
+server:
+  port: 8080
+  read_timeout: 5s
+  write_timeout: 5s
+providers:
+  openai:
+    api_key: provider-test-key
+    base_url: https://api.openai.com/v1
+    timeout: 5s
+    models: [gpt-4o]
+fallback_chain: [openai]
+admin:
+  port: 8081
+  allow_insecure: true
+`
+	for name, tc := range map[string]struct {
+		extra string
+		ok    bool
+	}{
+		"loopback default": {extra: "", ok: true},
+		"loopback ipv4":    {extra: "  bind_address: 127.0.0.1\n", ok: true},
+		"loopback ipv6":    {extra: "  bind_address: \"::1\"\n", ok: true},
+		"all interfaces":   {extra: "  bind_address: 0.0.0.0\n"},
+		"hostname":         {extra: "  bind_address: admin.example.com\n"},
+		"pprof":            {extra: "  pprof_enabled: true\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			content := base
+			if tc.extra != "" {
+				content = strings.Replace(content, "  allow_insecure: true\n", "  allow_insecure: true\n"+tc.extra, 1)
+			}
+			_, err := loadConfig(t, content)
+			if tc.ok && err != nil {
+				t.Fatalf("valid insecure config rejected: %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("unsafe allow_insecure combination was accepted")
+			}
+		})
+	}
+}
+
 func TestConfig_UnresolvedCriticalSecretsFail(t *testing.T) {
 	admin := strings.Replace(baseConfigYAML(""),
 		"api_key: admin-test-key", "api_key: ${GATEWAY_TEST_UNRESOLVED_ADMIN_9f3}", 1)
