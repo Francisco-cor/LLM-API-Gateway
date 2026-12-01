@@ -158,3 +158,17 @@ func TestSetCacheMaxTTLZeroDisablesCap(t *testing.T) {
 		t.Fatalf("negative max TTL should disable the cap, got %v", got)
 	}
 }
+
+// Embeddings share the cache TTL contract: the constructor installs the 24h
+// default and a later zero disables the cap instead of restoring it.
+func TestEmbeddingsSetCacheMaxTTLZeroDisablesCap(t *testing.T) {
+	handler := NewEmbeddingsHandler(NewRegistry(nil), nil, quietLogger())
+	if _, _, max := handler.getCache(); max != defaultCacheMaxTTL {
+		t.Fatalf("constructor max TTL = %v, want %v", max, defaultCacheMaxTTL)
+	}
+	handler.SetCacheMaxTTL(0)
+	_, _, max := handler.getCache()
+	if max != 0 {
+		t.Fatalf("SetCacheMaxTTL(0) stored %v, want 0 (no cap)", max)
+	}
+}

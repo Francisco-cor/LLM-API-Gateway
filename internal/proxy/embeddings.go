@@ -116,11 +116,9 @@ func (h *EmbeddingsHandler) ledgerWriter() *ledger.Writer {
 func (h *EmbeddingsHandler) getCache() (cache.Cache, time.Duration, time.Duration) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	max := h.cacheMaxTTL
-	if max == 0 {
-		max = defaultCacheMaxTTL
-	}
-	return h.cache, h.cacheTTL, max
+	// A non-positive max disables the X-Cache-TTL cap, matching the chat
+	// handler and cache.ClampTTL. The 24h default is set by the constructor.
+	return h.cache, h.cacheTTL, h.cacheMaxTTL
 }
 
 func (h *EmbeddingsHandler) SetFallbackChain(chain []string) {
