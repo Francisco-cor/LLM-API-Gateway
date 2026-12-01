@@ -265,13 +265,27 @@ serviceMonitor:
   interval: 15s
   scrapeTimeout: 5s
   path: /metrics
+  # Value pinned on the scraped series' `job` label via a relabeling. The
+  # shipped rules (deploy/prometheus/rules/gateway.yaml) filter on it, so change
+  # both sides together or the alerts silently never fire.
+  job: gateway
   labels: {}
   annotations: {}
   # Empty by default: the operator applies its own namespace selection. Set
   # matchNames / any if the ServiceMonitor lives in another namespace.
   namespaceSelector: {}
+  # Appended after the job relabeling above, so a job override here wins.
   relabelings: []
   metricRelabelings: []
+
+# Renders deploy/prometheus/rules/gateway.yaml as a PrometheusRule
+# (monitoring.coreos.com/v1). Requires the Prometheus Operator CRD; disabled by
+# default so a plain `helm install` works on clusters without it.
+prometheusRule:
+  enabled: false
+  # Extra labels, e.g. the label your Prometheus ruleSelector matches.
+  labels: {}
+  annotations: {}
 
 networkPolicy:
   enabled: false
