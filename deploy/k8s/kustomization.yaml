@@ -1,6 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-namespace: llm-gateway
+namespace: portico
 resources:
   - namespace.yaml
   - serviceaccount.yaml
@@ -11,11 +11,11 @@ resources:
   - servicemonitor.yaml
   - networkpolicy.yaml
   - configmap.yaml
-  # Example placeholder secret; the Deployment consumes `llm-gateway-secrets`,
+  # Example placeholder secret; the Deployment consumes `portico-secrets`,
   # which must be created from a real (git-ignored) secret.yaml.
   - secret.example.yaml
 labels:
   - pairs:
-      app: llm-api-gateway
+      app: portico
     includeSelectors: true
     includeTemplates: true

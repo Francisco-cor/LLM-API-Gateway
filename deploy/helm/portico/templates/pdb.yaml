@@ -2,9 +2,9 @@
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "llm-api-gateway.fullname" . }}
+  name: {{ include "portico.fullname" . }}
   labels:
-    {{- include "llm-api-gateway.labels" . | nindent 4 }}
+    {{- include "portico.labels" . | nindent 4 }}
 spec:
   {{- with .Values.podDisruptionBudget.maxUnavailable }}
   maxUnavailable: {{ . }}
@@ -13,5 +13,5 @@ spec:
   {{- end }}
   selector:
     matchLabels:
-      {{- include "llm-api-gateway.selectorLabels" . | nindent 6 }}
+      {{- include "portico.selectorLabels" . | nindent 6 }}
 {{- end }}

@@ -1,14 +1,14 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: llm-api-gateway
+  name: portico
   labels:
-    app: llm-api-gateway
+    app: portico
 spec:
   replicas: 3
   selector:
     matchLabels:
-      app: llm-api-gateway
+      app: portico
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -17,11 +17,11 @@ spec:
   template:
     metadata:
       labels:
-        app: llm-api-gateway
+        app: portico
       # No prometheus.io/* annotations: metrics are scraped through the
       # ServiceMonitor, and keeping both causes double scraping.
     spec:
-      serviceAccountName: llm-api-gateway
+      serviceAccountName: portico
       automountServiceAccountToken: false
       # Must stay >= the app's shutdown drain window so in-flight requests and
       # the readiness flip can complete before SIGKILL.
@@ -39,17 +39,17 @@ spec:
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
-              app: llm-api-gateway
+              app: portico
       containers:
-        - name: gateway
+        - name: portico
           # Replace the tag with the release digest in production:
-          #   image: ghcr.io/francisco-cor/llm-api-gateway@sha256:<digest>
-          image: ghcr.io/francisco-cor/llm-api-gateway:v1.2.0
+          #   image: ghcr.io/francisco-cor/portico@sha256:<digest>
+          image: ghcr.io/francisco-cor/portico:v1.4.0
           imagePullPolicy: IfNotPresent
           # The ConfigMap is mounted as a directory (no subPath) so the file
           # watcher can reload it in place. Rollout is not required for config
           # edits; secret changes still require a pod restart.
-          command: ["./gateway"]
+          command: ["./portico"]
           args: ["-config", "/app/config/config.yaml"]
           ports:
             - name: http
@@ -68,37 +68,37 @@ spec:
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: llm-gateway-secrets
+                  name: portico-secrets
                   key: openai-api-key
                   optional: true
             - name: ANTHROPIC_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: llm-gateway-secrets
+                  name: portico-secrets
                   key: anthropic-api-key
                   optional: true
             - name: GEMINI_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: llm-gateway-secrets
+                  name: portico-secrets
                   key: gemini-api-key
                   optional: true
             - name: GATEWAY_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: llm-gateway-secrets
+                  name: portico-secrets
                   key: gateway-api-key
                   optional: false
             - name: REDIS_URL
               valueFrom:
                 secretKeyRef:
-                  name: llm-gateway-secrets
+                  name: portico-secrets
                   key: redis-url
                   optional: true
             - name: ADMIN_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: llm-gateway-secrets
+                  name: portico-secrets
                   key: admin-api-key
                   optional: false
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -156,7 +156,7 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: llm-gateway-config
+            name: portico-config
         - name: tmp
           emptyDir: {}
         - name: cache

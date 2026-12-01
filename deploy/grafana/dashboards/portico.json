@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "RED, provider health, fallback, tokens, cost and streaming health for llm-api-gateway.",
+  "description": "RED, provider health, fallback, tokens, cost and streaming health for portico.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -31,7 +31,7 @@
       "title": "Runbook",
       "tooltip": "Incident and metrics runbook",
       "type": "link",
-      "url": "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#5-diagnóstico-rápido-con-métricas"
+      "url": "https://github.com/Francisco-cor/portico/blob/main/docs/RUNBOOK.md#5-diagnóstico-rápido-con-métricas"
     }
   ],
   "panels": [
@@ -784,7 +784,7 @@
       },
       "id": 24,
       "options": {
-        "content": "### Fallback and hedge visibility\n\nThe gateway exports capability skips (`gateway_capability_mismatches_total{action=\"fallback_skipped\"}`) and provider errors, but it does **not** export fallback-attempt or hedge counters yet (RUNBOOK §5, roadmap R-27/R-28). Read failover from the provider-error and provider-traffic panels: a dropping primary rate plus rising fallback rate is traffic moving down the chain.\n\n[Runbook — métricas y diagnóstico](https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#5-diagnóstico-rápido-con-métricas)"
+        "content": "### Fallback and hedge visibility\n\nThe gateway exports capability skips (`gateway_capability_mismatches_total{action=\"fallback_skipped\"}`) and provider errors, but it does **not** export fallback-attempt or hedge counters yet (RUNBOOK §5, roadmap R-27/R-28). Read failover from the provider-error and provider-traffic panels: a dropping primary rate plus rising fallback rate is traffic moving down the chain.\n\n[Runbook — métricas y diagnóstico](https://github.com/Francisco-cor/portico/blob/main/docs/RUNBOOK.md#5-diagnóstico-rápido-con-métricas)"
       },
       "title": "",
       "type": "text"
@@ -1413,7 +1413,7 @@
   "refresh": "30s",
   "schemaVersion": 39,
   "tags": [
-    "llm-api-gateway",
+    "portico",
     "gateway",
     "llm"
   ],
@@ -1498,8 +1498,8 @@
   },
   "timepicker": {},
   "timezone": "browser",
-  "title": "LLM API Gateway",
-  "uid": "llm-api-gateway",
+  "title": "Portico",
+  "uid": "portico",
   "version": 1,
   "weekStart": ""
 }

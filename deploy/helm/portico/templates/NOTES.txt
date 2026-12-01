@@ -1,6 +1,6 @@
-{{- $fullName := include "llm-api-gateway.fullname" . -}}
-{{- $adminName := include "llm-api-gateway.adminServiceName" . -}}
-LLM API Gateway {{ .Chart.AppVersion }} is installed as {{ $fullName }} in namespace {{ .Release.Namespace }}.
+{{- $fullName := include "portico.fullname" . -}}
+{{- $adminName := include "portico.adminServiceName" . -}}
+Portico {{ .Chart.AppVersion }} is installed as {{ $fullName }} in namespace {{ .Release.Namespace }}.
 
 {{- if .Values.existingSecret }}
 

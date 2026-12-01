@@ -2,7 +2,7 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
   external_labels:
-    monitor: llm-api-gateway
+    monitor: portico
 
 # Mount deploy/prometheus/rules at /etc/prometheus/rules (read-only).
 rule_files:
@@ -16,21 +16,22 @@ alerting:
   #     - targets: ["alertmanager:9093"]
 
 scrape_configs:
-  # Compose dev profile.
-  - job_name: gateway
+  # Compose dev profile. The job label is the data-plane role name, kept stable
+  # for the shipped dashboards, recording rules and alerts.
+  - job_name: portico
     metrics_path: /metrics
     scrape_interval: 5s
     static_configs:
-      - targets: ["gateway:8080"]
+      - targets: ["portico:8080"]
 
   # Compose prod profile. Remove the unused job if you only run one profile;
   # in 3.x an unreachable static target is reported as "down" but does not stop
   # Prometheus.
-  - job_name: gateway-prod
+  - job_name: portico-prod
     metrics_path: /metrics
     scrape_interval: 5s
     static_configs:
-      - targets: ["gateway-prod:8080"]
+      - targets: ["portico-prod:8080"]
 
   - job_name: prometheus
     static_configs:

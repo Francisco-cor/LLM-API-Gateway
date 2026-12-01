@@ -49,7 +49,7 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test with race and package-wide coverage
-        run: go test ./... -count=1 -race -shuffle=on -timeout 10m -coverpkg=github.com/Francisco-cor/LLM-API-Gateway/... -coverprofile=coverage.out
+        run: go test ./... -count=1 -race -shuffle=on -timeout 10m -coverpkg=github.com/Francisco-cor/portico/... -coverprofile=coverage.out
       - name: Enforce coverage floor
         run: |
           total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')
@@ -244,7 +244,7 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: true
       - name: Build gateway
-        run: go build -trimpath -o bin/gateway ./cmd/gateway
+        run: go build -trimpath -o bin/portico ./cmd/portico
       - name: Official OpenAI SDK conformance (Python + Node)
         # Versions are pinned in tests/conformance/run.sh. The upstream is a
         # stdlib fake; the gateway binary is the real data plane.
@@ -278,13 +278,13 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           sudo apt-get install -y shellcheck
       - name: Helm lint
-        run: helm lint --strict deploy/helm/llm-api-gateway
+        run: helm lint --strict deploy/helm/portico
       - name: Render chart and validate manifests
         # PrometheusRule and ServiceMonitor CRDs are not installed here, hence
         # -ignore-missing-schemas; the render still has to be strict YAML.
         run: |
           set -euo pipefail
-          helm template gw deploy/helm/llm-api-gateway \
+          helm template gw deploy/helm/portico \
             --set serviceMonitor.enabled=true \
             --set prometheusRule.enabled=true > "$RUNNER_TEMP/render.yaml"
           kubeconform -strict -ignore-missing-schemas -summary "$RUNNER_TEMP/render.yaml"
@@ -293,9 +293,9 @@ jobs:
         run: |
           docker run --rm -v "$PWD/deploy/prometheus:/p:ro" \
             --entrypoint promtool prom/prometheus:v3.5.0 \
-            check rules /p/rules/gateway.yaml
+            check rules /p/rules/portico.yaml
       - name: Chart rules match the canonical copy
-        run: cmp deploy/prometheus/rules/gateway.yaml deploy/helm/llm-api-gateway/files/rules/gateway.yaml
+        run: cmp deploy/prometheus/rules/portico.yaml deploy/helm/portico/files/rules/portico.yaml
       - name: Compose config renders on a clean clone
         run: |
           docker compose config -q
@@ -323,7 +323,7 @@ jobs:
           context: .
           push: false
           load: true
-          tags: llm-api-gateway:ci
+          tags: portico:ci
           build-args: |
             VERSION=ci
             COMMIT=${{ github.sha }}
@@ -332,7 +332,7 @@ jobs:
       - name: Trivy image scan (OS packages, blocking)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: llm-api-gateway:ci
+          image-ref: portico:ci
           format: table
           vuln-type: os
           severity: HIGH,CRITICAL
@@ -343,7 +343,7 @@ jobs:
       - name: Trivy Go modules scan (blocking)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: llm-api-gateway:ci
+          image-ref: portico:ci
           format: table
           vuln-type: library
           severity: HIGH,CRITICAL
@@ -352,7 +352,7 @@ jobs:
       - name: SBOM (syft via anchore)
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
-          image: llm-api-gateway:ci
+          image: portico:ci
           format: spdx-json
           output-file: sbom-ci.spdx.json
           artifact-name: sbom-ci.spdx.json

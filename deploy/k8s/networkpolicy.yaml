@@ -3,9 +3,9 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: llm-api-gateway-default-deny
+  name: portico-default-deny
   labels:
-    app: llm-api-gateway
+    app: portico
 spec:
   podSelector: {}
   policyTypes:
@@ -15,13 +15,13 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: llm-api-gateway
+  name: portico
   labels:
-    app: llm-api-gateway
+    app: portico
 spec:
   podSelector:
     matchLabels:
-      app: llm-api-gateway
+      app: portico
   policyTypes:
     - Ingress
     - Egress
@@ -44,13 +44,13 @@ spec:
           port: 8080
     # Admin control plane. Only takes effect once admin.bind_address is
     # 0.0.0.0 (default is loopback + kubectl port-forward). The source must be
-    # a namespace labeled llm-gateway.io/role=operations: the gateway namespace
+    # a namespace labeled portico.io/role=operations: the gateway namespace
     # ships with it (namespace.yaml), and any operator namespace must add it:
-    #   kubectl label namespace <operators> llm-gateway.io/role=operations
+    #   kubectl label namespace <operators> portico.io/role=operations
     - from:
         - namespaceSelector:
             matchLabels:
-              llm-gateway.io/role: operations
+              portico.io/role: operations
       ports:
         - protocol: TCP
           port: 8081

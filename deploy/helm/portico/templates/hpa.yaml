@@ -2,14 +2,14 @@
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: {{ include "llm-api-gateway.fullname" . }}
+  name: {{ include "portico.fullname" . }}
   labels:
-    {{- include "llm-api-gateway.labels" . | nindent 4 }}
+    {{- include "portico.labels" . | nindent 4 }}
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: {{ include "llm-api-gateway.fullname" . }}
+    name: {{ include "portico.fullname" . }}
   # Keep minReplicas >= podDisruptionBudget.minAvailable so evictions can
   # always make progress.
   minReplicas: {{ .Values.autoscaling.minReplicas }}

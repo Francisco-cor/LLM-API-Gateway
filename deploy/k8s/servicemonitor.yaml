@@ -1,14 +1,14 @@
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: llm-api-gateway
+  name: portico
   labels:
-    app: llm-api-gateway
+    app: portico
     release: prometheus
 spec:
   selector:
     matchLabels:
-      app: llm-api-gateway
+      app: portico
   endpoints:
     - port: metrics
       path: /metrics
@@ -19,4 +19,4 @@ spec:
   # Adjust the value (or set `any: true`) to the namespace where this is deployed.
   namespaceSelector:
     matchLabels:
-      kubernetes.io/metadata.name: llm-gateway
+      kubernetes.io/metadata.name: portico
