@@ -2,12 +2,13 @@
 
 [![CI](https://github.com/Francisco-cor/LLM-API-Gateway/actions/workflows/ci.yaml/badge.svg)](https://github.com/Francisco-cor/LLM-API-Gateway/actions/workflows/ci.yaml)
 [![Go 1.26](https://img.shields.io/badge/go-1.26-blue.svg)](go.mod)
+[![Version: 1.3.0](https://img.shields.io/badge/version-1.3.0-blue.svg)](VERSION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **One OpenAI-compatible endpoint in front of OpenAI, Anthropic and Gemini.** Point an OpenAI SDK at the gateway, keep your client code, and get fallback, streaming, rate limits, budgets, caching and observability without adopting a Python proxy stack.
 
-> **Status: `v1.2.0` — production-oriented beta with a generic provider layer, not a finished product.**
-> The data plane is solid and tested. Provider, routing and budget configuration still lives in YAML, but an **opt-in Postgres control plane** now provides tenant/API-key CRUD, an append-only audit trail and revision-based propagation to every replica. An **opt-in usage ledger** records provider-billed events asynchronously. There is still no reconciliation, invoicing or config CRUD; the Helm chart ships in `deploy/helm/llm-api-gateway`. The honest gap list and the plan are in **[`docs/ROADMAP.md`](docs/ROADMAP.md)**. If you need self-service keys or billing today, read [“When this is not for you”](#when-this-is-not-for-you) first.
+> **Status: `v1.3.0` — production-oriented beta with a generic provider layer, not a finished product.**
+> The data plane is solid and tested. Provider, routing and budget configuration still lives in YAML, but an **opt-in Postgres control plane** provides tenant/API-key CRUD, an append-only audit trail, revision-based propagation to every replica and key rotation with an overlap window. An **opt-in usage ledger** records provider-billed events asynchronously, dead-letters anything it cannot write and reconciles against budget counters. This round hardened identity (`internal/tenant`, peer-based limits when auth is off), made the auth throttle unable to lock out a valid credential, added an optional bearer token for `/metrics` and shipped deployment gates in CI. There is still **no config CRUD, operator UI or invoicing**; the Helm chart ships in `deploy/helm/llm-api-gateway`. The honest gap list and the plan are in **[`docs/ROADMAP.md`](docs/ROADMAP.md)**. If you need a self-service UI or billing today, read [“When this is not for you”](#when-this-is-not-for-you) first.
 
 ---
 
@@ -144,29 +145,29 @@ More runnable clients: [`examples/curl`](examples/curl), [`examples/openai-pytho
 
 | Capability | Status | Notes |
 |---|---|---|
-| OpenAI chat completions | Yes | Text, multimodal content parts (OpenAI passthrough), tools, tool results, `response_format` incl. `json_schema`, audio fields, logprobs, `seed`, `n`, `stop`, `max_completion_tokens`. Unknown request fields are tolerated and ignored; only the model/messages shape is validated. |
+| OpenAI chat completions | Yes | Text, multimodal content parts, tools, tool results, `response_format` incl. `json_schema`, audio fields, `stop`, `max_completion_tokens`. `seed`, `logprobs`, `n` and penalties are OpenAI passthroughs: Anthropic rejects `n>1`, `seed`, non-zero penalties, `logprobs` and non-text `response_format` with `400 unsupported_parameter`; Gemini rejects `n>1`. A rejected fallback never masks the primary provider error. Unknown request fields are tolerated and ignored; only the model/messages shape is validated. |
 | Tools, streaming, usage | Yes | Provider-native tool contracts; `index` on choices and tool-call deltas; real provider usage in the final SSE chunk when `stream_options.include_usage` is set; rolling 60 s write deadline and a configurable per-provider `stream_idle_timeout` (90 s default); **truncated streams emit `event: error` and no `[DONE]`** |
 | Embeddings | Yes (OpenAI, Gemini) | Anthropic has no embeddings API; embeddings have their own budget/retry/cache path |
 | Models endpoint | Yes | Configured registry, wildcard/regex matching, optional auto-discovery via upstream `/models` |
 | Providers | 3 native + any OpenAI-compatible | `openai`, `anthropic`, `gemini` adapters, plus `type: openai-compatible` with presets for Groq, DeepSeek, OpenRouter, Together, Fireworks, Mistral, xAI, Ollama, vLLM, LM Studio, llama.cpp and Azure. See [`docs/PROVIDERS.md`](docs/PROVIDERS.md) |
 | Routing | Yes | Exact, glob, regex, weighted canary, `model_aliases` on fallback, capability-aware selection |
-| Resilience | Yes | Retry 3× with jitter, circuit breaker 5 failures → 30 s open → 1 half-open probe, hedge 300 ms for **non-streaming**, fallback before first SSE chunk; fallback never drops a required capability |
+| Resilience | Yes | Retry 3× with jitter, circuit breaker 5 failures → 30 s open → 1 half-open probe, hedge 300 ms for **non-streaming** with a 60 s `resilience.hedge.timeout` budget, fallback before first SSE chunk. A first-chunk timeout settles as a provider failure: it opens the breaker and tries fallback, and the gateway returns 504 only when every candidate expires. Fallback never drops a required capability |
 | Rate limiting | Yes | 16-shard token bucket, TTL cleanup; **separate token bucket measured in tokens** (`tokens_per_minute`/`token_burst`), per-tenant/model overrides with isolated buckets, Redis Lua, local fallback on Redis failure; `X-RateLimit-Limit/Remaining/Reset` on successful and 429 responses |
-| Budget | Yes | Atomic monthly token/USD reservation with **leases** (TTL + reconciliation), UTC months, versioned per-million pricing catalog, cached-token rates, `require_shared_store` fail-closed mode, `insufficient_quota` / `budget_unavailable` |
-| Usage ledger (opt-in) | Yes | Append-only `usage_events` in Postgres 15+: async bounded writer, batched idempotent inserts (`event_id` plus tenant/`Idempotency-Key`), startup migrations under an advisory lock, queue/write metrics. Periodic ledger↔budget reconciliation exports drift ratios and ships a Prometheus alert. Never blocks the request and is not read in the hot path |
-| Cache | Yes | Exact LRU or Redis, byte budget (`max_bytes`), TTL cap (`max_ttl`), `X-Cache-Skip` / `X-Cache-TTL`, **single-flight** for concurrent chat misses, semantic cache with one embedding per request, real Redis stats. Streams are never cached and there is no runtime memory fallback if Redis dies |
+| Budget | Yes | Atomic monthly token/USD reservation with **leases** (TTL + reconciliation), UTC months, versioned per-million pricing catalog, cached-token rates (Anthropic cache reads and cache writes are priced separately), `require_shared_store` fail-closed mode, `insufficient_quota` / `budget_unavailable` |
+| Usage ledger (opt-in) | Yes | Append-only `usage_events` in Postgres 15+: async bounded writer, idempotent inserts by `event_id` (migration 0003 removes the global `(tenant, Idempotency-Key)` unique, so two billable requests may share a key), startup migrations under an advisory lock, queue/write metrics. Events that cannot be written are dead-lettered to the log (`event_id`, tenant, provider, model, tokens, cost; never prompts) and counted; replay is documented in RUNBOOK §4.13. Periodic ledger↔budget reconciliation exports drift ratios and ships a Prometheus alert. Never blocks the request and is not read in the hot path |
+| Cache | Yes | Exact LRU or Redis, byte budget (`max_bytes`), TTL cap (`max_ttl`; `0` disables the cap, as does `SetCacheMaxTTL(0)`), `X-Cache-Skip` / `X-Cache-TTL`, **single-flight** for concurrent chat misses, semantic cache with one embedding per request, real Redis stats. Streams are never cached and there is no runtime memory fallback if Redis dies |
 | Admin | Yes | Redacted config, validated reload, provider list, hot knobs, live key rotation, `ETag`/`If-Match`, audit records, `SIGHUP`, 1 s file watcher with retry/backoff |
 | Health | Yes | `/health`, `/health/providers`, `/livez`, `/readyz` with drain semantics and cached provider checks; readiness survives client disconnects |
-| Observability | Yes | Prometheus metrics (incl. stream TTFT/duration), OTLP/gRPC traces, `slog` with `request_id`/tenant/provider/latency; **`/metrics` is unauthenticated** |
-| Auth | Yes | Static tenant keys, mandatory scopes (fail-closed), expiry, HMAC-SHA256 pepper (`auth.key_pepper` / `AUTH_KEY_PEPPER`), 32-char minimum in production, per-IP 401 throttle |
+| Observability | Yes | 23 `gateway_*` metric families (incl. stream TTFT/duration, ledger and control-plane state), OTLP/gRPC traces, `slog` with `request_id`/tenant/provider/latency; `/metrics` is public by default and optionally requires `Authorization: Bearer` when `server.metrics_token` is set |
+| Auth | Yes | Static tenant keys and Postgres control-plane keys, mandatory scopes (fail-closed), expiry, HMAC-SHA256 pepper (`auth.key_pepper` / `AUTH_KEY_PEPPER`), 32-char minimum in production, per-IP 401 throttle that validates the credential first (a valid key is never throttled for another client's failures), `server.trusted_proxies` for client-IP resolution, admin bound to loopback by default in K8s/Helm |
 | Idempotency | Yes | `Idempotency-Key` on non-streaming chat/embeddings; successful responses replayed, `409` on key reuse or in-flight duplicate; bounded local store, shared through Redis when configured |
 | Conformance | Yes | Official `openai` Python and Node SDKs against the real gateway + fake upstream: chat, streaming usage, tools, embeddings, models, 404 mapping, idempotency (`make conformance`) |
 | HTTP hardening | Yes | **8 MiB** request cap (vision/audio), 8 MiB upstream cap, trailing-JSON rejection, CORS allowlist, `nosniff`/`DENY`/`no-referrer`; config and admin stay strict on unknown fields |
-| Deployment | Helm + manifests | Dockerfile (non-root, read-only root FS), production Helm chart (`deploy/helm/llm-api-gateway`) with probes/HPA/PDB/ServiceMonitor/NetworkPolicy/ServiceAccount, raw K8s manifests as an example, Grafana dashboard and Prometheus alerts; multi-arch image, SBOM and cosign signing on tag. **No Terraform** |
-| Control plane (opt-in) | Yes | Postgres tenants/API keys with admin CRUD, SHA-256 key hashes, atomic rotation with configurable overlap, audit trail and a revision counter replicas poll (`control_plane.reload_interval`, default 5s) for key creation/revocation without restart. YAML remains the source for providers/routing; static keys merge with DB keys |
-| Persistence / tenancy / billing | **Partial** | Opt-in Postgres control plane (tenants/keys) and append-only usage ledger; no provider/route CRUD, no reconciliation or invoicing. See roadmap |
+| Deployment | Helm + manifests | Dockerfile (non-root, read-only root FS) with base images pinned by digest, production Helm chart (`deploy/helm/llm-api-gateway`) with probes/HPA/PDB/ServiceMonitor/PrometheusRule/NetworkPolicy/ServiceAccount, raw K8s manifests as an example, Grafana dashboard and Prometheus alerts, **`make deploy-validate`** (helm/kubeconform/promtool/compose/actionlint/shellcheck), CI with a real Postgres, multi-arch image, SBOM and cosign signing on tag. **No Terraform** |
+| Control plane (opt-in) | Yes | Postgres tenants/API keys with admin CRUD, SHA-256 key hashes, atomic rotation with configurable overlap, an audit trail and a revision counter replicas poll (`control_plane.reload_interval`, default 5s) for key creation/revocation without restart. Rotation refuses an already expired source key. YAML remains the source for providers/routing; static keys merge with DB keys |
+| Persistence / tenancy / billing | **Partial** | Opt-in Postgres control plane (tenants/keys) and append-only usage ledger with dead-letter and reconciliation; no provider/route config CRUD, operator UI or invoicing. See roadmap |
 
-Not implemented: `/v1/responses`, audio transcription, files/batches, Realtime, fine-tuning, prompt guardrails, PII redaction, native Bedrock/Vertex, UI, and the Postgres control plane (tenant/key CRUD, config versioning and reconciliation). Azure OpenAI works today through the generic provider preset.
+Not implemented: provider/route config CRUD and versioning, an operator UI, `/v1/responses`, audio transcription, files/batches, Realtime, fine-tuning, prompt guardrails, PII redaction, native Bedrock/Vertex and invoicing. Azure OpenAI works today through the generic provider preset.
 
 ---
 
@@ -220,6 +221,8 @@ Config is YAML with `${ENV}` expansion and strict unknown-field rejection at the
 | Key | Meaning |
 |---|---|
 | `server.port`, `server.read_timeout`, `server.write_timeout` | Listen port and HTTP timeouts (`8080`, `30s`, `60s`). `ReadHeaderTimeout` is 5 s, `IdleTimeout` 120 s. Bind/port require a restart to change. |
+| `server.trusted_proxies` | CIDRs (or IPs) of ingress/load-balancer peers allowed to set the client IP from `X-Forwarded-For`. Untrusted peers are keyed by their TCP address, so a spoofed header cannot mint a rate-limit or auth-throttle bucket. Hot-reloadable |
+| `server.metrics_token` | 16–512 characters, no whitespace (prefer `metrics_token: ${METRICS_TOKEN}`). When set, `GET /metrics` requires `Authorization: Bearer <token>`; `GET /admin/config` redacts it as `***`. Restart-only |
 | `providers.<name>.api_key` | Expanded from `${ENV}` at load. Empty/unexpanded disables the provider. |
 | `providers.<name>.base_url` | Upstream base URL. Strict mode requires `https` and rejects metadata/private/loopback hosts unless `allow_private: true` (for a trusted local Ollama/vLLM). |
 | `providers.<name>.allow_private` | Opt-in for `http` and private addresses in strict mode. Metadata endpoints remain blocked. |
@@ -230,14 +233,14 @@ Config is YAML with `${ENV}` expansion and strict unknown-field rejection at the
 | `fallback_chain` | Ordered providers to try on retryable 429/5xx. |
 | `model_aliases` | Model remap when falling back, e.g. `gpt-4o: [claude-sonnet-4-6]`. |
 | `routing.weighted` | Canary/blue-green weights per model. |
-| `resilience.retry/circuit/hedge` | `max_attempts`, `base_delay`, `max_delay`; `failure_threshold`, `open_timeout`; `hedge.enabled/delay`. |
+| `resilience.retry/circuit/hedge` | `max_attempts`, `base_delay`, `max_delay`; `failure_threshold`, `open_timeout`; `hedge.enabled/delay/timeout` (`timeout` defaults to 60 s and bounds the whole hedged dispatch). |
 | `rate_limit.*` | `enabled`, `requests_per_minute`, `burst`, `redis_url`, `token_aware`, `tokens_per_minute`, `token_burst`, `overrides`. Token limits are in **tokens**, not requests. |
 | `rate_limit.overrides[]` | `tenant`, `model_pattern`, `rpm`, `burst`; most specific rule wins and each matched override gets an isolated bucket. |
 | `rate_limit.budget.*` | `enabled`, `monthly_tokens`, `monthly_usd`, `cost_per_token_usd`, `require_shared_store`, `reservation_ttl`, `pricing.catalog`. |
 | `rate_limit.budget.pricing.catalog[]` | Rates **per 1M tokens**: input, output, embedding, optional `cache_read_*`/`cache_write_*`. Wildcards allowed. |
 | `cache.*` | `enabled`, `ttl`, `max_size`, `max_bytes`, `max_ttl`, `semantic_enabled`, `semantic_threshold`, `semantic_embedding_model`, `semantic_top_k`, `semantic_max_entries`. |
 | `idempotency.*` | `enabled`, `ttl`, `max_entries`, `max_bytes`, `entry_max_bytes`, `wait_timeout`, `lock_ttl`. Stores successful non-streaming chat/embeddings responses by `Idempotency-Key`; Redis shares them across replicas when configured. |
-| `ledger.*` | `enabled`, `postgres_url`, `queue_size`, `batch_size`, `flush_interval`, `write_timeout`, `max_attempts`, `retry_delay`, `reconcile_interval`, `reconcile_threshold`, `disable_reconciliation`. Append-only usage ledger; startup runs embedded migrations. Reconciliation compares the current UTC month against budget counters and exports drift metrics. Changing this section requires a restart. |
+| `ledger.*` | `enabled`, `postgres_url`, `queue_size`, `batch_size`, `flush_interval`, `write_timeout`, `max_attempts`, `retry_delay`, `reconcile_interval`, `reconcile_threshold`, `disable_reconciliation`. Append-only usage ledger; startup runs embedded migrations. Unwritable events are dead-lettered and counted, not silently discarded. Ingestion is idempotent by `event_id` only (no dedupe by `Idempotency-Key` since migration 0003). Reconciliation compares the current UTC month against budget counters and exports drift metrics. Changing this section requires a restart. |
 | `control_plane.*` | `enabled`, `postgres_url`, `reload_interval` (250ms–5m, default 5s). Postgres tenants/API keys with admin CRUD and revision-based propagation. Requires `auth.enabled: true`; static `auth.keys` still work for bootstrap/break-glass. Changing this section requires a restart. |
 | `health.*` | `readiness_cache_ttl`, `check_timeout`, `provider_timeout`, `skip_expensive_checks`. |
 | `auth.enabled/keys` | Static keys with `tenant`, mandatory `scopes`, `expires_at`. |
@@ -257,6 +260,7 @@ Environment variables:
 | `GATEWAY_API_KEY` | if `auth.enabled` | Tenant key in the production profile |
 | `ADMIN_API_KEY` | production | Admin auth; empty + `allow_insecure: false` refuses to start |
 | `AUTH_KEY_PEPPER` | recommended | HMAC pepper for tenant-key hashes (equivalent to `auth.key_pepper`) |
+| `METRICS_TOKEN` | optional | Bearer token for `/metrics` when referenced as `server.metrics_token: ${METRICS_TOKEN}` |
 | `REDIS_URL` | optional / strict with limits | Distributed rate limit, budget, cache |
 | `LEDGER_POSTGRES_URL` | optional | Append-only usage ledger database (Postgres 15+) |
 | `CONTROL_PLANE_POSTGRES_URL` | optional | Tenant/API-key control plane database (can be the same Postgres) |
@@ -307,7 +311,7 @@ Built-in defaults already mark embedding and audio-only models as non-chat and r
 | `GET /health`, `/livez` | 200 while the process is alive; `ready` flips false during drain |
 | `GET /readyz` | 503 when draining or zero healthy providers; provider result cached |
 | `GET /health/providers` | 200 + per-provider map; `overall: degraded` when any status is not `healthy` (including `skipped`) |
-| `GET /metrics` | Prometheus exposition; **not authenticated** |
+| `GET /metrics` | Prometheus exposition; public unless `server.metrics_token` is set, in which case a Bearer token is required |
 | `GET /admin/config` | Redacted config + `ETag` |
 | `POST /admin/reload` | Re-read the config file; validation failure → 400 with old config active |
 | `PATCH /admin/config` | Hot knobs exposed by the admin API (rate limit, cache, health, resilience, routing, logging); send `If-Match` to get 409 instead of overwriting a concurrent change. Changes are **in-memory only**; edit the YAML file and reload to persist them (this avoids writing resolved secrets to disk and works with a read-only ConfigMap). auth/CORS/providers are changed by editing the file and reloading. |
@@ -318,11 +322,13 @@ Built-in defaults already mark embedding and audio-only models as non-chat and r
 
 The Postgres control plane is opt-in with `control_plane.enabled` and requires `auth.enabled: true`. It adds `/admin/tenants` and `/admin/tenants/{slug}/keys`; the data plane loads the active key snapshot at startup and polls `control_plane_state.revision`. A mutation refreshes the local snapshot immediately and other replicas converge within `control_plane.reload_interval`. If Postgres is unreachable at startup the process fails closed; if it fails later, the last snapshot keeps working and the poll logs warnings. Postgres is never queried in the request path.
 
-The usage ledger is opt-in with `ledger.enabled`. It is not on the request path: `gateway_ledger_events_total{result}` and `gateway_ledger_queue_depth` expose queue health, and a full queue drops events (never blocks a completion). When the budget is enabled, a periodic reconciliation compares the ledger with budget counters for the UTC month and exports `gateway_ledger_reconciliation_drift_ratio{tenant}`; `LedgerBudgetDrift` alerts above 0.5%. Run its migrations by starting the gateway against the database; `usage_events` is append-only. Ledger settings require a restart.
+The usage ledger is opt-in with `ledger.enabled`. It is not on the request path: `gateway_ledger_events_total{result}` and `gateway_ledger_queue_depth` expose queue health, and a full queue dead-letters the event to the log instead of blocking a completion. When the budget is enabled, a periodic reconciliation compares the ledger with budget counters for the UTC month and exports `gateway_ledger_reconciliation_drift_ratio{tenant}`; `LedgerBudgetDrift` alerts above 0.5%. `LedgerDeadLetters` fires on any dead-letter in 5 minutes; the replay procedure is in RUNBOOK §4.13. Migration 0003 removed the global `(tenant, Idempotency-Key)` unique, so ingestion idempotency is `event_id` only and two requests reusing an Idempotency-Key produce two rows. Run its migrations by starting the gateway against the database; `usage_events` is append-only. Ledger settings require a restart.
 
-Hot reload covers providers, fallback, aliases, weights, capability overrides, limits, token limits, overrides, budget, pricing, cache, idempotency policy, auth (including `auth.enabled` and the pepper), CORS, `logging.level`, the admin API key, health options and resilience. `PATCH /admin/config` exposes the subset listed above; auth, CORS and providers require a file reload (`SIGHUP`/`POST /admin/reload`). It does **not** cover `server.*`, `admin.port`, `admin.bind_address`, `admin.pprof_enabled`, `ledger.*`, `control_plane.*` or `logging.format`; those require a restart and a reload that tries to change them is rejected (format only logs a warning and keeps the current handler). The file watcher retries a failed apply with backoff; a Redis outage does not block the rest of the reload.
+With `server.metrics_token` set, `GET /metrics` requires `Authorization: Bearer <token>` (compared as SHA-256 in constant time); `/livez`, `/readyz` and `/health*` stay public for probes. The token is redacted in `/admin/config`.
 
-Runbooks for Redis outage, usage-ledger lag/drops, provider 429/5xx, open circuits, exhausted budget, truncated streams, strict mode, admin key rotation, ETag conflicts, scopes and profiling: [`docs/RUNBOOK.md`](docs/RUNBOOK.md). Proposed SLOs and alert thresholds are there too; they are not measured yet.
+Hot reload covers providers, fallback, aliases, weights, capability overrides, limits, token limits, overrides, budget, pricing, cache, idempotency policy, auth (including `auth.enabled` and the pepper), CORS, `logging.level`, `server.trusted_proxies`, the admin API key, health options and resilience. `PATCH /admin/config` exposes the subset listed above; auth, CORS and providers require a file reload (`SIGHUP`/`POST /admin/reload`). It does **not** cover `server.port`, `server.read_timeout`/`write_timeout`, `server.metrics_token`, `admin.port`, `admin.bind_address`, `admin.pprof_enabled`, `ledger.*`, `control_plane.*` or `logging.format`; those require a restart and a reload that tries to change them is applied partially and reported as deferred warnings (format only logs a warning and keeps the current handler). The file watcher retries a failed apply with backoff; a Redis outage does not block the rest of the reload.
+
+Runbooks for Redis outage, usage-ledger lag/dead-letters, provider 429/5xx, open circuits, exhausted budget, truncated streams, strict mode, admin key rotation, ETag conflicts, scopes and profiling: [`docs/RUNBOOK.md`](docs/RUNBOOK.md). The alert rules shipped in [`deploy/prometheus/rules/gateway.yaml`](deploy/prometheus/rules/gateway.yaml) are documented there; SLOs are still proposed and not measured yet.
 
 ---
 
@@ -355,43 +361,46 @@ go test ./tests -run '^$' -bench='Benchmark(Limiter|Cache|BuildKey)' -benchmem -
 ```bash
 go test ./... -race -cover
 go test ./tests/contract -run TestContract -v
-REDIS_URL=redis://127.0.0.1:6379/0 go test -tags=integration ./... -count=1
+REDIS_URL=redis://127.0.0.1:6379/0 REQUIRE_REDIS=1 \
+  LEDGER_POSTGRES_URL='postgres://gateway:gateway@127.0.0.1:5432/gateway?sslmode=disable' \
+  REQUIRE_POSTGRES=1 go test -tags=integration ./... -count=1
 go vet ./...
+make deploy-validate
 make bench
 make vulncheck
 ```
 
-The contract suite runs against `httptest`-backed providers with no external network: response shape, SSE `[DONE]` and truncated-stream errors, the 400/404/413/429/502/503 mapping, unknown-model 404, tolerant unknown fields, validation and `Retry-After`. The Redis integration suite is opt-in with `-tags=integration` and requires `REDIS_URL`; if no integration-tagged files are present, the command still succeeds and runs the normal suite.
+The contract suite runs against `httptest`-backed providers with no external network: response shape, SSE `[DONE]` and truncated-stream errors, the 400/404/413/429/502/503/504 mapping, unknown-model 404, tolerant unknown fields, validation and `Retry-After`. The integration suite is opt-in with `-tags=integration`; `REQUIRE_REDIS=1`/`REQUIRE_POSTGRES=1` turn an unreachable datastore into a failure instead of a skip (0 SKIPs in this round).
 
-CI runs tests with `-race`, measures module coverage with `-coverpkg=<module>/...`, enforces a **65 % floor**, runs golangci-lint v2 and govulncheck, and builds the image. This round measured **66.8 %** (`go test ./... -race -coverpkg=github.com/Francisco-cor/LLM-API-Gateway/...`, 2026-11-29, Go 1.26). The pattern is module-qualified because a relative `./...` also instruments the standard library on current Go. Coverage is a floor, not a quality claim.
+CI runs tests with `-race`, measures module coverage with `-coverpkg=<module>/...`, enforces a **65 % floor**, runs golangci-lint v2, govulncheck and the Redis+Postgres integration job (`REQUIRE_REDIS=1`, `REQUIRE_POSTGRES=1`), validates deployment assets with `make deploy-validate`, checks `go.mod`/`go.sum` are tidy and builds the image. This round measured **67.8 %** (`go test ./... -race -coverpkg=github.com/Francisco-cor/LLM-API-Gateway/...`, 2026-12-01, `main` @ `e469ffb`, Go 1.26 in Docker). The pattern is module-qualified because a relative `./...` also instruments the standard library on current Go. Coverage is a floor, not a quality claim.
 
 ---
 
 ## Comparison (honest)
 
-| | This gateway `v1.2.0` | LiteLLM Proxy | Portkey / hosted gateways |
+| | This gateway `v1.3.0` | LiteLLM Proxy | Portkey / hosted gateways |
 |---|---|---|---|
 | Language / deploy | Go single binary + Redis | Python; Postgres/Redis; container | Hosted/self-hosted hybrid |
 | OpenAI compatibility | Chat, embeddings, models, SSE, tools, `json_schema` passthrough | Broad, many endpoints | Broad |
 | Providers | 3 native + any OpenAI-compatible endpoint (presets included) | Many | Many |
-| Control plane | YAML for providers/routing + opt-in Postgres tenant/key CRUD and usage ledger; **no config CRUD/UI** | DB-backed virtual keys, budgets, UI | Managed control plane, guardrails, analytics |
-| Multi-tenant billing | Monthly counters + append-only usage ledger; **no invoicing/reconciliation** | Yes | Yes |
+| Control plane | YAML for providers/routing + Postgres tenant/key CRUD, audit, ledger and ledger↔budget reconciliation; **no provider/route config CRUD or UI** | DB-backed virtual keys, budgets, UI | Managed control plane, guardrails, analytics |
+| Multi-tenant billing | Monthly counters + append-only usage ledger + reconciliation; **no invoicing** | Yes | Yes |
 | Cache | Exact + opt-in semantic, single-flight | Exact + semantic + Redis | Yes |
-| Resilience | Retry, circuit, hedge (non-stream), fallback | Retry/fallback/routing | Retry/fallback/routing |
-| Observability | Prometheus + OTLP + structured logs | Prometheus/OTEL + integrations | Hosted analytics |
-| Ops packaging | Docker + Helm chart + Compose (dashboards/alerts included) | Helm/compose | SaaS or Helm |
-| Best fit | Go teams that want a small, inspectable data plane and are willing to build the control plane | Teams that want batteries-included tenancy today | Teams that want a vendor-managed platform |
+| Resilience | Retry, circuit, hedge (non-stream, 60 s budget), fallback, first-chunk fallback | Retry/fallback/routing | Retry/fallback/routing |
+| Observability | Prometheus (23 families) + OTLP + structured logs + dashboards/alerts | Prometheus/OTEL + integrations | Hosted analytics |
+| Ops packaging | Docker + Helm chart + Compose (dashboards/alerts included, `make deploy-validate`) | Helm/compose | SaaS or Helm |
+| Best fit | Go teams that want a small, inspectable data plane and can keep providers/routing in YAML | Teams that want batteries-included tenancy today | Teams that want a vendor-managed platform |
 
-Choose this if you value a small Go codebase you can read end to end, want to own the routing/resilience logic, and are prepared to invest in the remaining control-plane work (roadmap phases 2–3). Do not choose it if you need tenant CRUD, invoicing, SSO, 20+ providers or compliance features this week.
+Choose this if you value a small Go codebase you can read end to end, want to own the routing/resilience logic, and can keep provider/route configuration in YAML while the remaining quotas, config CRUD and UI work lands (roadmap). Do not choose it if you need provider/route CRUD, an operator UI, SSO, invoicing, 20+ native providers or compliance features this week.
 
 ### When this is not for you
 
-- You need **a UI, invoices or automated reconciliation** — tenant/key CRUD is API-only and the ledger records events, but there is no billing UI or reconciliation job.
+- You need **an operator UI, invoices or SSO** — tenant/key CRUD is API-only, the ledger records events and reconciles against budget counters, but there is no billing UI or invoicing.
 - You handle **regulated PII** — no classification/redaction, cache stores response bodies unencrypted.
 - You need **native Bedrock/Vertex** — not implemented; any OpenAI-compatible endpoint (including Azure) works today.
 - You need **active-active multi-region** — state is local + optional Redis; no global control plane.
 - You cannot run Redis but need **global** rate limits across replicas — the local fallback multiplies limits. Strict mode refuses this configuration.
-- You need **full control-plane persistence** — tenant/key CRUD, config versioning and multi-replica config propagation still require the Postgres control plane on the roadmap.
+- You need **provider/route config CRUD or config versioning** — those still live in YAML; tenant/key CRUD, audit and revocation propagation are shipped.
 
 The plan to close these gaps, with acceptance criteria and effort, is in **[`docs/ROADMAP.md`](docs/ROADMAP.md)**.
 
