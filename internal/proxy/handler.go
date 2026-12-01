@@ -590,7 +590,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.budgetMgr != nil {
 		var pricingKnown bool
 		actualUSD, pricingKnown = h.chatCostUSD(providerName, effectiveModel, resp.Usage)
-		metrics.ObserveCost(providerName, effectiveModel, actualUSD, pricingKnown)
+		metrics.ObserveCost(providerName, h.registry.MetricModel(providerName, effectiveModel), actualUSD, pricingKnown)
 		if budgetReservation != nil {
 			if err := budgetReservation.CommitWithRetry(resp.Usage.TotalTokens, actualUSD, 3); err != nil {
 				h.log.Warn("budget adjustment exceeded estimate", "tenant", tenantID, "error", err)
@@ -918,7 +918,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			metrics.ObserveTokens(session.provider.Name(), usage.PromptTokens, usage.CompletionTokens)
 			if h.budgetMgr != nil {
 				usd, known := h.chatCostUSD(session.provider.Name(), effectiveModel, usage)
-				metrics.ObserveCost(session.provider.Name(), effectiveModel, usd, known)
+				metrics.ObserveCost(session.provider.Name(), h.registry.MetricModel(session.provider.Name(), effectiveModel), usd, known)
 			}
 		}
 	}()

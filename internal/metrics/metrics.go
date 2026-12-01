@@ -27,7 +27,7 @@ var (
 
 	CostsUSDTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "gateway_cost_usd_total",
-		Help: "Estimated provider cost in USD, split by pricing provenance",
+		Help: "Estimated provider cost in USD, split by pricing provenance (model is the configured model or matching pattern)",
 	}, []string{"provider", "model", "pricing"}) // pricing=known|fallback
 
 	ProviderErrors = promauto.NewCounterVec(prometheus.CounterOpts{
