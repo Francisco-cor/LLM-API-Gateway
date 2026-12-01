@@ -12,10 +12,10 @@ import (
 // tenant, model and URL-scoped strings; anything longer is not a legitimate
 // key and would only grow the bucket maps and Redis keyspace.
 //
-// Proxy call sites still derive the identity from the wire Authorization
-// header when auth is off, so a client can mint fresh buckets by varying it.
-// Switching them to auth.TenantFromContext/remote host is proxy-owned follow-up
-// work; the caps below bound the damage in the meantime.
+// Proxy call sites derive the identity from the authenticated tenant context
+// or, when auth is off, from the peer address. Client-supplied credentials and
+// the X-Tenant-ID header are never used, so a client cannot mint fresh buckets
+// by varying them.
 const MaxIdentityBytes = 256
 
 const (

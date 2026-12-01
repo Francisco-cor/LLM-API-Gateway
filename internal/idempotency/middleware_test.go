@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
 )
 
 func newTestMiddleware(t *testing.T, status int, calls *atomic.Int64) http.Handler {
@@ -29,14 +31,14 @@ func newTestMiddleware(t *testing.T, status int, calls *atomic.Int64) http.Handl
 	return Middleware(m, next)
 }
 
-func post(t *testing.T, h http.Handler, path, key, tenant, body string) *httptest.ResponseRecorder {
+func post(t *testing.T, h http.Handler, path, key, tenantID, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	if key != "" {
 		req.Header.Set(headerKey, key)
 	}
-	if tenant != "" {
-		req.Header.Set("X-Tenant-ID", tenant)
+	if tenantID != "" {
+		req = req.WithContext(tenant.WithContext(req.Context(), tenantID))
 	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)

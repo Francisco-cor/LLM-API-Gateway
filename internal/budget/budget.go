@@ -36,10 +36,8 @@ var ErrUnavailable = errors.New("budget backend unavailable")
 // tenant (auth-disabled deployments or hand-built requests). It makes the
 // empty-tenant case an explicit shared account instead of an unlimited one.
 //
-// Proxy call sites still pass the wire X-Tenant-ID header straight into
-// Check/Reserve/Adjust; switching them to auth.TenantFromContext is owned by
-// the proxy branch. Until that lands, a caller can select a tenant by header,
-// but a missing header is accounted under this bucket rather than bypassed.
+// Proxy call sites derive the tenant from tenant.OrAnonymous, so the wire
+// X-Tenant-ID header cannot select another tenant's budget.
 const AnonymousTenant = "anonymous"
 
 // maxTenantBytes bounds tenant identities kept verbatim in the in-process map

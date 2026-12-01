@@ -24,6 +24,7 @@ import (
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
 )
 
 func discardLogger() *slog.Logger {
@@ -45,7 +46,7 @@ func TestHandler_BudgetReservationBlocksConcurrentQuotaOverrun(t *testing.T) {
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
 	for i := 0; i < 2; i++ {
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
-		req.Header.Set("X-Tenant-ID", "tenant-a")
+		req = req.WithContext(tenant.WithContext(req.Context(), "tenant-a"))
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, req)
 		if w.Code != http.StatusOK {
@@ -53,7 +54,7 @@ func TestHandler_BudgetReservationBlocksConcurrentQuotaOverrun(t *testing.T) {
 		}
 	}
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
-	req.Header.Set("X-Tenant-ID", "tenant-a")
+	req = req.WithContext(tenant.WithContext(req.Context(), "tenant-a"))
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	if w.Code != http.StatusTooManyRequests {
@@ -351,7 +352,7 @@ func TestHandler_StreamBudgetCommitsRealUsage(t *testing.T) {
 
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
-	req.Header.Set("X-Tenant-ID", "tenant-stream")
+	req = req.WithContext(tenant.WithContext(req.Context(), "tenant-stream"))
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
@@ -1181,7 +1182,7 @@ func TestHandler_StreamBudgetRequestsProviderUsage(t *testing.T) {
 
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":4096}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
-	req.Header.Set("X-Tenant-ID", "tenant-usage")
+	req = req.WithContext(tenant.WithContext(req.Context(), "tenant-usage"))
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 

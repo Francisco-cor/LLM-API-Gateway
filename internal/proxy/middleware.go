@@ -13,14 +13,15 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/auth"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -92,12 +93,23 @@ func (r *statusRecorder) ReadFrom(src io.Reader) (int64, error) {
 	return io.Copy(r.ResponseWriter, src)
 }
 
-// RequestID ensures every request carries an X-Request-ID header, generating
-// one if the caller didn't supply it, and reflects it back in the response.
+// requestIDPattern bounds client-supplied request ids to a short, log-safe
+// ASCII alphabet. Values outside it are replaced so a client cannot inject
+// control characters or unbounded strings into responses, logs or
+// usage_events.request_id.
+var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,128}$`)
+
+func validRequestID(id string) bool {
+	return requestIDPattern.MatchString(id)
+}
+
+// RequestID ensures every request carries a valid X-Request-ID header,
+// generating one when the caller omitted it or supplied an invalid value, and
+// reflects the accepted id in the response.
 func RequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-ID")
-		if id == "" {
+		if !validRequestID(id) {
 			id = generateRequestID()
 			r.Header.Set("X-Request-ID", id)
 		}
@@ -122,8 +134,8 @@ func Logging(log *slog.Logger, next http.Handler) http.Handler {
 			"latency_ms", time.Since(start).Milliseconds(),
 			"request_id", r.Header.Get("X-Request-ID"),
 		}
-		if tenant := r.Header.Get("X-Tenant-ID"); tenant != "" {
-			attrs = append(attrs, "tenant", tenant)
+		if tenantID := r.Header.Get(tenant.Header); tenantID != "" {
+			attrs = append(attrs, "tenant", tenantID)
 		}
 		if prov := rec.Header().Get("X-Gateway-Provider"); prov != "" {
 			attrs = append(attrs, "provider", prov)
@@ -271,8 +283,9 @@ func Tracing(serviceName string) func(http.Handler) http.Handler {
 	}
 }
 
-// RateLimit enforces a per-API-key token bucket, identifying clients by their
-// Authorization header (falling back to remote address if absent).
+// RateLimit enforces a per-client token bucket. Authenticated requests are
+// keyed by the tenant from the auth context; unauthenticated requests are keyed
+// by peer address, never by client-supplied credentials.
 func RateLimit(limiter ratelimit.Backend, next http.Handler) http.Handler {
 	return RateLimitWithOverrides(limiter, nil, next)
 }
@@ -318,7 +331,7 @@ func RateLimitWithEnabled(limiter ratelimit.Backend, overrides *ratelimit.Overri
 				}
 				if json.Unmarshal(body, &meta) == nil && meta.Model != "" {
 					var matched bool
-					rpm, burst, matched = overrides.ResolveScoped(r.Header.Get("X-Tenant-ID"), meta.Model)
+					rpm, burst, matched = overrides.ResolveScoped(tenant.FromContext(r.Context()), meta.Model)
 					if matched {
 						// Each override gets its own bucket. Otherwise a call to a
 						// model with a high RPM limit would refill the shared bucket
@@ -378,17 +391,16 @@ func metricPath(path string) string {
 	}
 }
 
-// clientRateLimitKey hashes credentials before they enter a long-lived bucket
-// map or Redis key. This preserves per-client isolation without retaining raw
-// bearer tokens in process memory or external storage.
+// clientRateLimitKey hashes the bucket identity before it enters a long-lived
+// bucket map or Redis key, so raw credentials never persist in process memory
+// or external storage.
+//
+// The authenticated tenant is the only per-client identity. Without auth the
+// gateway is in open mode, where both X-Tenant-ID and Authorization are
+// attacker-controlled; keying on either would let a client mint unlimited
+// buckets. Those requests are therefore keyed by peer address instead.
 func clientRateLimitKey(r *http.Request) string {
-	// The authenticated tenant is authoritative. Without auth the gateway is
-	// running in open/dev mode, so X-Tenant-ID is attacker-controlled and must
-	// not be allowed to mint a fresh bucket per request.
-	identity := auth.TenantFromContext(r.Context())
-	if identity == "" {
-		identity = r.Header.Get("Authorization")
-	}
+	identity := tenant.FromContext(r.Context())
 	if identity == "" {
 		identity = remoteHost(r.RemoteAddr)
 	}

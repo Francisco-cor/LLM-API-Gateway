@@ -22,6 +22,7 @@ import (
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -395,7 +396,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	requestID := r.Header.Get("X-Request-ID")
-	tenant := r.Header.Get("X-Tenant-ID")
+	tenantID := tenant.OrAnonymous(r.Context())
 	ctx := r.Context()
 
 	// Token budget: tokens per minute, with a bucket sized in tokens. This is
@@ -458,7 +459,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		metrics.CacheHits.WithLabelValues("miss").Inc()
 	}
 
-	budgetReservation, estimatedTokens, estimatedUSD, err := h.reserveChatBudget(tenant, req)
+	budgetReservation, estimatedTokens, estimatedUSD, err := h.reserveChatBudget(tenantID, req)
 	if err != nil {
 		writeBudgetError(w, err)
 		return
@@ -482,7 +483,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			attribute.Int("tokens.prompt", usage.PromptTokens),
 			attribute.Int("tokens.completion", usage.CompletionTokens),
 		)
-		tokens, usd := h.finishStreamBudget(tenant, budgetReservation, started, usage, effectiveModel, estimatedTokens, estimatedUSD, providerName)
+		tokens, usd := h.finishStreamBudget(tenantID, budgetReservation, started, usage, effectiveModel, estimatedTokens, estimatedUSD, providerName)
 		if started {
 			if writer := h.ledgerWriter(); writer != nil {
 				event := newUsageEvent(r, startedAt)
@@ -568,7 +569,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		metrics.ObserveCost(providerName, req.Model, actualUSD, pricingKnown)
 		if budgetReservation != nil {
 			if err := budgetReservation.CommitWithRetry(resp.Usage.TotalTokens, actualUSD, 3); err != nil {
-				h.log.Warn("budget adjustment exceeded estimate", "tenant", tenant, "error", err)
+				h.log.Warn("budget adjustment exceeded estimate", "tenant", tenantID, "error", err)
 			}
 			budgetCommitted = true
 		}
@@ -717,7 +718,7 @@ func (h *Handler) serveCacheHit(w http.ResponseWriter, req provider.ChatRequest,
 	_, _ = w.Write(data)
 }
 
-func (h *Handler) reserveChatBudget(tenant string, req provider.ChatRequest) (*budget.Reservation, int, float64, error) {
+func (h *Handler) reserveChatBudget(tenantID string, req provider.ChatRequest) (*budget.Reservation, int, float64, error) {
 	if h.budgetMgr == nil {
 		return nil, 0, 0, nil
 	}
@@ -732,7 +733,7 @@ func (h *Handler) reserveChatBudget(tenant string, req provider.ChatRequest) (*b
 		return nil, 0, 0, err
 	}
 	usd := estimate.USD
-	reservation, err := h.budgetMgr.Reserve(tenant, tokens, usd)
+	reservation, err := h.budgetMgr.Reserve(tenantID, tokens, usd)
 	return reservation, tokens, usd, err
 }
 
@@ -741,7 +742,7 @@ func (h *Handler) reserveChatBudget(tenant string, req provider.ChatRequest) (*b
 // estimate: the stream may have produced billable tokens, so cancelling would
 // under-charge, and we have no better number to use. The warning is deliberate
 // so this path is visible in production.
-func (h *Handler) finishStreamBudget(tenant string, reservation *budget.Reservation, started bool, usage provider.Usage, effectiveModel string, estimatedTokens int, estimatedUSD float64, providerName string) (int, float64) {
+func (h *Handler) finishStreamBudget(tenantID string, reservation *budget.Reservation, started bool, usage provider.Usage, effectiveModel string, estimatedTokens int, estimatedUSD float64, providerName string) (int, float64) {
 	if !started {
 		if reservation != nil {
 			reservation.Cancel()
@@ -758,14 +759,14 @@ func (h *Handler) finishStreamBudget(tenant string, reservation *budget.Reservat
 	} else {
 		tokens = estimatedTokens
 		h.log.Warn("stream ended without provider usage; committing reservation estimate",
-			"tenant", tenant,
+			"tenant", tenantID,
 			"model", effectiveModel,
 			"estimated_tokens", estimatedTokens,
 		)
 	}
 	if reservation != nil {
 		if err := reservation.CommitWithRetry(tokens, usd, 3); err != nil {
-			h.log.Warn("stream budget adjustment exceeded estimate", "tenant", tenant, "error", err)
+			h.log.Warn("stream budget adjustment exceeded estimate", "tenant", tenantID, "error", err)
 		}
 	}
 	return tokens, usd

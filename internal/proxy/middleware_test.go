@@ -3,6 +3,7 @@ package proxy
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -107,5 +108,58 @@ func TestRateLimitHeadersOnAllowedAndRejected(t *testing.T) {
 	}
 	if got := third.Header().Get("Retry-After"); got != "1" {
 		t.Fatalf("Retry-After = %q, want 1", got)
+	}
+}
+
+func TestRequestIDValidatesClientValue(t *testing.T) {
+	tests := []struct {
+		name      string
+		header    string
+		wantValid bool
+	}{
+		{name: "empty", header: "", wantValid: false},
+		{name: "valid", header: "req-0123456789abcdef", wantValid: true},
+		{name: "minimum length", header: "12345678", wantValid: true},
+		{name: "too short", header: "1234567", wantValid: false},
+		{name: "maximum length", header: strings.Repeat("a", 128), wantValid: true},
+		{name: "too long", header: strings.Repeat("a", 129), wantValid: false},
+		{name: "crlf", header: "valid-id\r\nX-Injected: yes", wantValid: false},
+		{name: "spaces", header: "valid id with spaces", wantValid: false},
+		{name: "one kilobyte", header: strings.Repeat("a", 1024), wantValid: false},
+		{name: "punctuation", header: "req/0123456789", wantValid: false},
+		{name: "unicode", header: "req-áéíóú", wantValid: false},
+		{name: "allowed alphabet", header: "a.b_c:d-e", wantValid: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen string
+			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seen = r.Header.Get("X-Request-ID")
+				w.WriteHeader(http.StatusNoContent)
+			})
+			req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			if tc.header != "" {
+				req.Header.Set("X-Request-ID", tc.header)
+			}
+			w := httptest.NewRecorder()
+			RequestID(next).ServeHTTP(w, req)
+
+			got := w.Header().Get("X-Request-ID")
+			if got != seen {
+				t.Fatalf("response id %q != request id %q", got, seen)
+			}
+			if !validRequestID(got) {
+				t.Fatalf("response id %q is not a valid generated id", got)
+			}
+			if tc.wantValid {
+				if got != tc.header {
+					t.Fatalf("valid id %q was rewritten to %q", tc.header, got)
+				}
+				return
+			}
+			if got == tc.header {
+				t.Fatalf("invalid id %q was echoed", tc.header)
+			}
+		})
 	}
 }
