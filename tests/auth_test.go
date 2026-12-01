@@ -171,26 +171,35 @@ func TestAuth_FailedAttemptsAreRateLimitedPerIP(t *testing.T) {
 		return w
 	}
 
-	// Two failures fill the bucket for this IP.
+	// Two failures fill the bucket for this IP; the attempt that crosses the
+	// threshold is the first one answered with 429.
 	if got := do("203.0.113.9:1111", "bad"); got.Code != http.StatusUnauthorized {
 		t.Fatalf("first failure got %d, want 401", got.Code)
 	}
-	if got := do("203.0.113.9:1112", "bad"); got.Code != http.StatusUnauthorized {
-		t.Fatalf("second failure got %d, want 401", got.Code)
-	}
-	// Even a valid key is rejected while the IP is blocked.
-	blocked := do("203.0.113.9:1113", "valid-key")
+	blocked := do("203.0.113.9:1112", "bad")
 	if blocked.Code != http.StatusTooManyRequests {
-		t.Fatalf("blocked IP with valid key got %d, want 429", blocked.Code)
+		t.Fatalf("threshold failure got %d, want 429", blocked.Code)
 	}
 	if blocked.Header().Get("Retry-After") == "" {
 		t.Fatal("429 response is missing Retry-After")
+	}
+	// A valid key is never throttled by other clients' failures, even when the
+	// IP bucket is exhausted: it proves the credential and clears the bucket.
+	valid := do("203.0.113.9:1113", "valid-key")
+	if valid.Code != http.StatusNoContent {
+		t.Fatalf("valid key on a blocked IP got %d, want 204", valid.Code)
+	}
+	if valid.Header().Get("Retry-After") != "" {
+		t.Fatal("accepted valid key must not carry Retry-After")
 	}
 	// Other clients are unaffected.
 	if got := do("198.51.100.7:2222", "valid-key"); got.Code != http.StatusNoContent {
 		t.Fatalf("different IP got %d, want 204", got.Code)
 	}
 	// A successful authentication resets the counter for its IP.
+	if got := do("203.0.113.9:1114", "bad"); got.Code != http.StatusUnauthorized {
+		t.Fatalf("new failure after reset got %d, want 401", got.Code)
+	}
 	if got := do("198.51.100.7:2223", "bad"); got.Code != http.StatusUnauthorized {
 		t.Fatalf("new failure got %d, want 401", got.Code)
 	}
@@ -230,11 +239,12 @@ func TestAuth_TrustedProxyKeepsClientBucketsSeparate(t *testing.T) {
 	if got := do("10.0.0.10:5555", "203.0.113.10", ""); got.Code != http.StatusUnauthorized {
 		t.Fatalf("client A first failure got %d, want 401", got.Code)
 	}
-	if got := do("10.0.0.10:5556", "203.0.113.10", "bad"); got.Code != http.StatusUnauthorized {
-		t.Fatalf("client A second failure got %d, want 401", got.Code)
+	if got := do("10.0.0.10:5556", "203.0.113.10", "bad"); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("client A threshold failure got %d, want 429", got.Code)
 	}
-	if got := do("10.0.0.10:5557", "203.0.113.10", "valid-key"); got.Code != http.StatusTooManyRequests {
-		t.Fatalf("blocked client A got %d, want 429", got.Code)
+	// A valid key from client A is accepted even though A's bucket is blocked.
+	if got := do("10.0.0.10:5557", "203.0.113.10", "valid-key"); got.Code != http.StatusNoContent {
+		t.Fatalf("valid key from blocked client A got %d, want 204", got.Code)
 	}
 	// Client B shares the proxy but not the bucket, so it must still work.
 	if got := do("10.0.0.10:5558", "203.0.113.11", "valid-key"); got.Code != http.StatusNoContent {
@@ -244,6 +254,59 @@ func TestAuth_TrustedProxyKeepsClientBucketsSeparate(t *testing.T) {
 	// the right-most untrusted hop is the one the proxy appended.
 	if got := do("10.0.0.10:5559", "198.51.100.99, 203.0.113.12", "valid-key"); got.Code != http.StatusNoContent {
 		t.Fatalf("client C through a preserved spoofed prefix got %d, want 204", got.Code)
+	}
+}
+
+// TestAuth_ValidKeyNotThrottledByAnotherClientBehindProxy is the regression
+// test for the ingress topology: 20 failures from client A (one XFF) must not
+// block client B's valid key (another XFF) behind the same proxy peer, and a
+// valid key from A itself must not be throttled either.
+func TestAuth_ValidKeyNotThrottledByAnotherClientBehindProxy(t *testing.T) {
+	store := auth.New([]config.APIKeyConfig{{Key: "valid-key", Tenant: "a", Scopes: []string{"chat:write"}}})
+	trusted := &config.TrustedProxySet{}
+	if err := trusted.Set([]string{"10.0.0.0/8"}); err != nil {
+		t.Fatalf("parse trusted proxies: %v", err)
+	}
+	wrapped := auth.MiddlewareWithOptions(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), auth.Options{FailureLimit: 20, FailureWindow: time.Minute, TrustedProxies: trusted})
+
+	do := func(xff, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req.RemoteAddr = "10.0.0.5:4000"
+		req.Header.Set("X-Forwarded-For", xff)
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		w := httptest.NewRecorder()
+		wrapped.ServeHTTP(w, req)
+		return w
+	}
+
+	for i := 0; i < 20; i++ {
+		want := http.StatusUnauthorized
+		if i == 19 {
+			want = http.StatusTooManyRequests
+		}
+		if got := do("198.51.100.10", "bad"); got.Code != want {
+			t.Fatalf("client A attempt %d got %d, want %d", i, got.Code, want)
+		}
+	}
+	// The anti-brute-force purpose survives: A still gets 429 on bad keys.
+	if got := do("198.51.100.10", "still-bad"); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("blocked client A got %d, want 429", got.Code)
+	}
+	// B's valid key is unaffected by A's exhausted bucket.
+	if got := do("198.51.100.11", "valid-key"); got.Code != http.StatusNoContent {
+		t.Fatalf("client B valid key got %d, want 204", got.Code)
+	}
+	// A valid credential always wins over the throttle, even for client A.
+	if got := do("198.51.100.10", "valid-key"); got.Code != http.StatusNoContent {
+		t.Fatalf("client A valid key got %d, want 204", got.Code)
+	}
+	// The valid key reset A's bucket: the next bad key is a plain 401.
+	if got := do("198.51.100.10", "bad-again"); got.Code != http.StatusUnauthorized {
+		t.Fatalf("failure after a valid key got %d, want 401", got.Code)
 	}
 }
 
@@ -274,13 +337,50 @@ func TestAuth_UntrustedPeerForwardedForIgnored(t *testing.T) {
 	if got := do("203.0.113.1", "bad"); got != http.StatusUnauthorized {
 		t.Fatalf("first failure got %d, want 401", got)
 	}
-	if got := do("203.0.113.2", "bad"); got != http.StatusUnauthorized {
-		t.Fatalf("second failure got %d, want 401", got)
+	if got := do("203.0.113.2", "bad"); got != http.StatusTooManyRequests {
+		t.Fatalf("threshold failure got %d, want 429", got)
 	}
 	// Rotating the spoofed header must not create a fresh bucket for the same
-	// socket peer.
-	if got := do("203.0.113.3", "valid-key"); got != http.StatusTooManyRequests {
+	// socket peer: every further bad key is throttled.
+	if got := do("203.0.113.3", "bad"); got != http.StatusTooManyRequests {
 		t.Fatalf("spoofed XFF bypassed the limiter: got %d, want 429", got)
+	}
+}
+
+// TestAuth_ForwardedForIgnoredWithoutTrustedProxies covers the default
+// deployment: trusted_proxies is empty, so X-Forwarded-For is never believed
+// and cannot be used to evade or poison the per-IP throttle.
+func TestAuth_ForwardedForIgnoredWithoutTrustedProxies(t *testing.T) {
+	store := auth.New([]config.APIKeyConfig{{Key: "valid-key", Tenant: "a", Scopes: []string{"chat:write"}}})
+	wrapped := auth.MiddlewareWithOptions(store, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), auth.Options{FailureLimit: 2, FailureWindow: time.Minute})
+
+	do := func(xff, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req.RemoteAddr = "198.51.100.7:1234"
+		req.Header.Set("X-Forwarded-For", xff)
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		w := httptest.NewRecorder()
+		wrapped.ServeHTTP(w, req)
+		return w
+	}
+
+	if got := do("203.0.113.1", "bad"); got.Code != http.StatusUnauthorized {
+		t.Fatalf("first failure got %d, want 401", got.Code)
+	}
+	if got := do("203.0.113.2", "bad"); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("threshold failure got %d, want 429", got.Code)
+	}
+	// A new spoofed client IP must not open a fresh bucket.
+	if got := do("203.0.113.3", "bad"); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("spoofed XFF bypassed the limiter: got %d, want 429", got.Code)
+	}
+	// The valid key still passes; spoofing is irrelevant to a real credential.
+	if got := do("203.0.113.4", "valid-key"); got.Code != http.StatusNoContent {
+		t.Fatalf("valid key with spoofed XFF got %d, want 204", got.Code)
 	}
 }
 

@@ -4,6 +4,10 @@ server:
   port: 8080
   read_timeout: 30s
   write_timeout: 60s
+  # CIDRs of ingress/proxy pods trusted to set X-Forwarded-For for the auth
+  # throttle. Auth is disabled here; empty trusts no proxy. Ingress pod example:
+  # trusted_proxies: ["10.244.0.0/16", "10.245.0.0/16"]
+  trusted_proxies: []
 
 providers:
   openai:

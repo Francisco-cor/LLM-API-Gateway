@@ -91,29 +91,36 @@ func MiddlewareWithOptions(store *Store, next http.Handler, opts Options) http.H
 			writeForbiddenRoute(w, r.URL.Path)
 			return
 		}
+		// Validate the credential before consulting the failure limiter. A
+		// valid key clears its bucket and is always accepted: clients behind
+		// the same ingress/proxy peer must not be throttled by each other's
+		// failures. Only a failed attempt can cross the threshold.
 		ip := clientIP(r, opts.TrustedProxies)
-		if blocked, retryAfter := failures.blocked(ip); blocked {
-			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds()+0.5)))
-			writeJSONError(w, http.StatusTooManyRequests, "too_many_authentication_failures", "invalid_api_key", "too many failed authentication attempts, retry later")
-			return
-		}
 		authz := r.Header.Get("Authorization")
+		var key *Key
+		authErr := ""
 		if authz == "" {
-			failures.record(ip)
-			writeAuthError(w, "missing Authorization header")
-			return
+			authErr = "missing Authorization header"
+		} else {
+			parts := strings.SplitN(authz, " ", 2)
+			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+				authErr = "Authorization must be Bearer <token>"
+			} else {
+				var ok bool
+				key, ok = store.Authenticate(strings.TrimSpace(parts[1]))
+				if !ok {
+					authErr = "invalid or expired API key"
+				}
+			}
 		}
-		parts := strings.SplitN(authz, " ", 2)
-		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		if authErr != "" {
 			failures.record(ip)
-			writeAuthError(w, "Authorization must be Bearer <token>")
-			return
-		}
-		rawKey := strings.TrimSpace(parts[1])
-		key, ok := store.Authenticate(rawKey)
-		if !ok {
-			failures.record(ip)
-			writeAuthError(w, "invalid or expired API key")
+			if blocked, retryAfter := failures.blocked(ip); blocked {
+				w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds()+0.5)))
+				writeJSONError(w, http.StatusTooManyRequests, "too_many_authentication_failures", "invalid_api_key", "too many failed authentication attempts, retry later")
+				return
+			}
+			writeAuthError(w, authErr)
 			return
 		}
 		failures.reset(ip)

@@ -24,14 +24,21 @@ Data plane:
 {{- if .Values.admin.enabled }}
 
 Admin Service:
-  http://{{ $adminName }}:{{ .Values.admin.port }} (ClusterIP; restrict it with
-  NetworkPolicy or an mTLS proxy). For one-off access:
-  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ $adminName }} {{ .Values.admin.port }}:{{ .Values.admin.port }}
+  http://{{ $adminName }}:{{ .Values.admin.port }} (ClusterIP)
+  WARNING: the Service only reaches the listener when
+  config.admin.bind_address is 0.0.0.0. This chart defaults it to 127.0.0.1.
+  Change it in values.yaml and restrict port {{ .Values.admin.port }} with a
+  NetworkPolicy or an mTLS proxy before exposing the Service, and rotate the
+  admin key on reload. For one-off access without changing the bind address
+  (port-forward works with loopback):
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ $fullName }} {{ .Values.admin.port }}:{{ .Values.admin.port }}
   curl -H "Authorization: Bearer $ADMIN_API_KEY" http://127.0.0.1:{{ .Values.admin.port }}/admin/config
 {{- else }}
 
-Admin Service is disabled. Use a port-forward for one-off operations:
+Admin Service is disabled and the admin binds 127.0.0.1 by default.
+Use a port-forward for one-off operations (it works with loopback):
   kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ $fullName }} {{ .Values.admin.port }}:{{ .Values.admin.port }}
+  curl -H "Authorization: Bearer $ADMIN_API_KEY" http://127.0.0.1:{{ .Values.admin.port }}/admin/config
 {{- end }}
 
 Observability:

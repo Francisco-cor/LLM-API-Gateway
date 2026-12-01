@@ -16,7 +16,7 @@
 | Redis | `6379` | rate limit distribuido, cache, budget | `internal/redisstore` |
 | Postgres | — | control plane opt-in (tenants/API keys, auditoría, revisión) y ledger de uso append-only | `internal/controlplane`, `internal/ledger`, `migrations/` |
 
-**Gotcha de Docker Compose:** `docker-compose.yaml` publica `8081`, pero `config.yaml` no define `admin.port`/`admin.bind_address`; el default es `127.0.0.1:8081` **dentro del contenedor**. Desde el host no se alcanza. Para operar el admin en local usa `config.dev.yaml` o define `admin.bind_address: 0.0.0.0` en un perfil propio y protégelo con red/firewall. En Kubernetes, `deploy/k8s/configmap.yaml` fija `0.0.0.0` y el Service `llm-api-gateway-admin` es `ClusterIP`.
+**Gotcha de Docker Compose:** `docker-compose.yaml` publica `8081`, pero `config.yaml` no define `admin.port`/`admin.bind_address`; el default es `127.0.0.1:8081` **dentro del contenedor**. Desde el host no se alcanza. Para operar el admin en local usa `config.dev.yaml` o define `admin.bind_address: 0.0.0.0` en un perfil propio y protégelo con red/firewall. En Kubernetes, `deploy/k8s/configmap.yaml` fija `127.0.0.1` y el base no crea Service admin: opera con `kubectl -n llm-gateway port-forward deploy/llm-api-gateway 8081:8081` (funciona con loopback). Para exponerlo en la red del cluster, cambia a `0.0.0.0` solo con una NetworkPolicy/mTLS que restrinja el 8081 y el namespace de operadores etiquetado `llm-gateway.io/role=operations`.
 
 ---
 
@@ -102,7 +102,7 @@ curl -sS -X POST http://127.0.0.1:8081/admin/reload \
   -H "Authorization: Bearer $ADMIN_API_KEY"
 ```
 
-**Importante:** `POST /admin/reload`, `SIGHUP` y el watcher **no** pueden cambiar `server.port`, `server.read_timeout`/`write_timeout`, `admin.port`, `admin.bind_address`, `admin.pprof_enabled`, `ledger.*`, `control_plane.*` ni `logging.format`: se rechazan con un error claro (`... requires restart`). `logging.format` es la excepción: registra un warning y mantiene el handler actual. La **admin key sí se rota en caliente** (§4.6). También se recargan `auth.enabled`, la pepper, CORS, `logging.level`, rate limit (incluido token bucket), cache, resiliencia, rutas, health, budget, pricing y proveedores. `PATCH /admin/config` solo expone rate limit, cache, health, resiliencia, routing y logging; auth/CORS/proveedores se cambian editando el archivo y recargando. **El PATCH es solo en memoria**: no reescribe el YAML (evita filtrar secretos resueltos y funciona con ConfigMap read-only); para persistir, edita el archivo y recarga.
+**Importante:** `server.port`, `server.read_timeout`/`write_timeout`, `admin.port`, `admin.bind_address`, `admin.pprof_enabled`, `ledger.*`, `control_plane.*` y `logging.format` requieren reinicio. Al recargar **se aplica el resto de la configuración** y esos campos se reportan como deferred/warnings; el proceso sigue con el valor anterior hasta el reinicio (no es un error). `POST /admin/reload` los devuelve en `warnings`; `SIGHUP` y el watcher solo los registran en el log. `logging.format` mantiene el handler actual con un warning y no aparece en `warnings`. La **admin key sí se rota en caliente** (§4.6). También se recargan `auth.enabled`, la pepper, CORS, `logging.level`, rate limit (incluido token bucket), cache, resiliencia, rutas, health, budget, pricing y proveedores. `PATCH /admin/config` solo expone rate limit, cache, health, resiliencia, routing y logging; auth/CORS/proveedores se cambian editando el archivo y recargando. **El PATCH es solo en memoria**: no reescribe el YAML (evita filtrar secretos resueltos y funciona con ConfigMap read-only); para persistir, edita el archivo y recarga.
 
 ### 3.1 Modo strict
 
@@ -381,13 +381,37 @@ Con `auth.enabled: true`:
 - El tenant se deriva **solo** de la key autenticada: se ignora y se sobrescribe cualquier `X-Tenant-ID` del cliente. Con auth desactivada, `X-Tenant-ID` es controlado por el cliente y solo es aceptable en desarrollo.
 - Las keys deben tener ≥ 32 caracteres si `admin.allow_insecure` es false. En dev se permite una key corta; en strict nunca.
 
-### 4.11 Cuerpos grandes (413)
+### 4.11 429 `too_many_authentication_failures` (throttle de credenciales)
+
+**Síntomas:** clientes con una API key **válida** reciben 429 con `{"error":{"code":"too_many_authentication_failures"}}` y `Retry-After`, a menudo varios a la vez; el rate limit propio del tenant no está agotado.
+
+**Causa:** el limiter de credenciales fallidas cuenta 401 por IP y ventana (20 fallos/minuto por defecto, estado local a cada proceso). Solo bloquea intentos con credencial inválida, pero el bucket es por IP de origen. Si todo el tráfico entra por ingress-nginx y `server.trusted_proxies` está vacío, `RemoteAddr` es la IP del pod del ingress para todos los clientes: 20 fallos anónimos llenan el bucket y cualquier cliente de esa réplica empieza a recibir 429 hasta que expire la ventana. Mira el cuerpo/`code` para distinguirlo del rate limit (`rate_limit_exceeded`) y del budget (`insufficient_quota`).
+
+**Comprobación:** el 429 de auth incluye `Retry-After`; el de rate limit también, así que confirma el `code` del cuerpo. Para ver la IP con la que se contabiliza cada petición, usa el log de acceso del ingress o reproduce con `curl -i` desde dos orígenes distintos.
+
+**Mitigación:** declara los CIDR de los pods/servicio de ingress-nginx (o del balanceador que preserve `X-Forwarded-For`) en `server.trusted_proxies`:
+
+```bash
+# CIDR de pods de ingress-nginx (ajusta namespace/selector a tu instalación)
+kubectl -n ingress-nginx get pods -o wide -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}'
+# o el ClusterIP del Service del controller
+kubectl -n ingress-nginx get svc ingress-nginx-controller -o jsonpath='{.spec.clusterIP}{"\n"}'
+```
+
+```yaml
+server:
+  trusted_proxies: ["10.244.0.0/16"]   # ejemplo: CIDR de pods de ingress-nginx
+```
+
+El gateway solo lee `X-Forwarded-For` cuando el peer TCP pertenece a esa lista; sin ella, la cabecera se ignora y no se puede spoofear un bucket ajeno. Tras el cambio cada cliente tiene su propio bucket y **una key válida nunca se bloquea por fallos de otro cliente**: un acierto resetea el contador. El mismo campo y semántica aplican al admin (`:8081`). Si no puedes fijar el CIDR del ingress (rango dinámico), usa una subred dedicada para el controller y ese rango; el throttle sigue siendo local a cada réplica.
+
+### 4.12 Cuerpos grandes (413)
 
 Chat y embeddings aceptan hasta **8 MiB** (`MaxBytesReader`), pensado para visión/audio. Por encima, la respuesta es **413** `invalid_request_error` con `request body too large (max 8MiB)`, antes de parsear el JSON. El PATCH de admin mantiene su propio límite de 1 MiB. El data plane tolera campos desconocidos; el plano de control (config, admin) sigue rechazándolos.
 
 ---
 
-### 4.12 Ledger de uso retrasado, con errores o descartando eventos
+### 4.13 Ledger de uso retrasado, con errores o descartando eventos
 
 **Síntomas:** `gateway_ledger_events_total{result="dropped"}`, `{result="failed"}` o `{result="deadletter"}` sube; `gateway_ledger_write_errors_total` sube; `usage_events` deja de crecer; logs `usage ledger batch dropped after write failures` o `usage ledger event dead-lettered` (con `reason="queue_full"`, `"write_failed"` o `"shutdown"`); alerta `LedgerDeadLetters`.
 
@@ -439,11 +463,11 @@ kubectl -n <ns> logs deploy/llm-api-gateway --since=24h \
    on conflict (event_id) do nothing;
    ```
    `idempotency_key`, `api_key_id` y `latency_ms` no forman parte del dead-letter: usa `null`/`''` (o recupéralos del log de la petición por `request_id` si te hacen falta para auditoría).
-4. Verifica el recuento y la reconciliación (§4.14) tras el replay. Un reenvío con el mismo `event_id` no duplica ni vuelve a cobrar: la fila ya commiteada se ignora.
+4. Verifica el recuento y la reconciliación (§4.15) tras el replay. Un reenvío con el mismo `event_id` no duplica ni vuelve a cobrar: la fila ya commiteada se ignora.
 
 **No hagas:** `truncate usage_events` en producción (es el registro de facturación), ni reintentes inserts a mano sin `event_id`/`ON CONFLICT (event_id)`: el writer ya es idempotente y el replay solo lo es si conservas el `event_id` original.
 
-### 4.13 Control plane Postgres: arranque, propagación de claves y tenants suspendidos
+### 4.14 Control plane Postgres: arranque, propagación de claves y tenants suspendidos
 
 **Síntomas:** el proceso no arranca con `control plane setup failed`/`ping control plane postgres`; un key recién creado por el admin devuelve 401; una key revocada sigue funcionando; logs `control plane revision poll failed` o `control plane credentials reloaded`.
 
@@ -472,7 +496,7 @@ curl -s localhost:8080/metrics | grep gateway_control_plane_
 
 **No hagas:** editar `api_keys.key_hash` a mano (usa la API), borrar `audit_log` (es append-only), ni reutilizar un `slug` para otro tenant.
 
-### 4.14 Reconciliación ledger↔budget
+### 4.15 Reconciliación ledger↔budget
 
 **Síntomas:** `gateway_ledger_reconciliation_drift_ratio{tenant}` por encima de `ledger.reconcile_threshold` (0.005 por defecto) durante 2h; logs `usage ledger and budget drifted` con `drift_usd`, `ledger_usd` y `budget_usd`; alerta `LedgerBudgetDrift`.
 
@@ -493,7 +517,7 @@ psql "$LEDGER_POSTGRES_URL" -c "
 
 **Causas habituales:**
 
-- `dropped`/`failed`/`deadletter` en `gateway_ledger_events_total`: faltan eventos en el ledger. Revisa la cola y Postgres y recupera los dead-letter (§4.12).
+- `dropped`/`failed`/`deadletter` en `gateway_ledger_events_total`: faltan eventos en el ledger. Revisa la cola y Postgres y recupera los dead-letter (§4.13).
 - El ledger va por detrás por el `flush_interval` (1s por defecto): la alerta exige 2h, así que un pico puntual no debería dispararla.
 - Diferencias de precio: el budget y el ledger usan el mismo `chatCostUSD` en la misma petición; si cambiaste el catálogo entre el commit y el evento, el drift es temporal.
 - Streams sin bloque de usage: el budget commitea la estimación y el ledger registra el mismo importe; no debería divergir.
@@ -551,7 +575,7 @@ max(gateway_control_plane_revision) - min(gateway_control_plane_revision)
 # ledger: eventos descartados por minuto
 sum(rate(gateway_ledger_events_total{result="dropped"}[5m]))
 
-# ledger: eventos con copia de recuperación en el log (replay §4.12)
+# ledger: eventos con copia de recuperación en el log (replay §4.13)
 sum(increase(gateway_ledger_events_total{result="deadletter"}[5m]))
 
 # coste por hora y por modelo

@@ -266,17 +266,6 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 
 		ip := s.clientIP(r)
-		if s.failures != nil {
-			if blocked, retry := s.failures.blocked(ip); blocked {
-				s.audit(r, "auth_blocked", "", "too many failed admin authentication attempts")
-				w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds()+0.5)))
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusTooManyRequests)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many failed authentication attempts"})
-				return
-			}
-		}
-
 		token, hasBearer := bearerToken(r.Header.Get("Authorization"))
 		if !hasBearer {
 			// also allow X-Admin-API-Key header when no Bearer credential was
@@ -290,8 +279,19 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		providedSum := sha256.Sum256([]byte(token))
 		expectedSum := sha256.Sum256([]byte(apiKey))
 		if subtle.ConstantTimeCompare(providedSum[:], expectedSum[:]) != 1 {
+			// Record the failure first: an operator who presents the right key
+			// must never inherit another client's lockout, but repeated bad
+			// credentials from this IP still cross the threshold and get 429.
 			if s.failures != nil {
 				s.failures.record(ip)
+				if blocked, retry := s.failures.blocked(ip); blocked {
+					s.audit(r, "auth_blocked", "", "too many failed admin authentication attempts")
+					w.Header().Set("Retry-After", strconv.Itoa(int(retry.Seconds()+0.5)))
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many failed authentication attempts"})
+					return
+				}
 			}
 			s.audit(r, "auth_failure", actorFingerprint(token), "invalid admin api key")
 			w.Header().Set("Content-Type", "application/json")
