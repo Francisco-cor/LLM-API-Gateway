@@ -82,7 +82,8 @@ var (
 	}, []string{"provider"})
 
 	// LedgerEvents follows the append-only usage ledger: queued, written,
-	// dropped (queue full), rejected (writer closed), failed (sink gave up).
+	// dropped (queue full), rejected (writer closed), failed (sink gave up) and
+	// deadletter (a per-event error log with enough data to replay the row).
 	LedgerEvents = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "gateway_ledger_events_total",
 		Help: "Usage ledger events by outcome",

@@ -194,6 +194,18 @@ groups:
           description: "Relative USD drift is {{ $value }} for the current UTC month. The ledger lags the budget by the flush interval; a sustained drift means lost ledger events, different prices or wrong month attribution. Check gateway_ledger_events_total{result=\"dropped\"|\"failed\"} and gateway_ledger_write_errors_total."
           runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#414-reconciliación-ledgerbudget"
 
+      - alert: LedgerDeadLetters
+        expr: increase(gateway_ledger_events_total{job=~"gateway(-prod)?",result="deadletter"}[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Usage ledger events were dead-lettered"
+          description: "{{ $value | humanize }} events were dropped from usage_events in the last 5m (queue full, write failures or shutdown). Each one is logged at error level with event_id, tenant, tokens and cost; replay them per RUNBOOK §4.12."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#412-ledger-de-uso-retrasado-con-errores-o-descartando-eventos"
+
       - alert: IdempotencyConflictSpike
         expr: gateway:idempotency_anomaly_rate5m > 0.05
         for: 15m
