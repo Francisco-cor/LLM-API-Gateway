@@ -801,8 +801,10 @@ func (h *Handler) finishStreamBudget(tenantID string, reservation *budget.Reserv
 	return tokens, usd
 }
 
-// chatCostUSD prices chat usage, splitting provider cache hits out of the
-// prompt so they are billed at the cache rate when the catalog defines one.
+// chatCostUSD prices chat usage, splitting provider cache reads and writes out
+// of the prompt so they are billed at their catalog rates when defined.
+// pricing.splitCacheTokens clamps the split to the prompt, so malformed
+// provider details cannot underflow the uncached count.
 func (h *Handler) chatCostUSD(providerName, model string, usage provider.Usage) (float64, bool) {
 	if h.budgetMgr == nil {
 		return 0, false
@@ -814,14 +816,12 @@ func (h *Handler) chatCostUSD(providerName, model string, usage provider.Usage) 
 			prompt = 0
 		}
 	}
-	cached := 0
+	cached, created := 0, 0
 	if usage.PromptTokensDetails != nil {
 		cached = usage.PromptTokensDetails.CachedTokens
+		created = usage.PromptTokensDetails.CacheCreationTokens
 	}
-	if cached > prompt {
-		cached = prompt
-	}
-	estimate, err := h.budgetMgr.CostForChatWithCacheTokens(providerName, model, prompt, usage.CompletionTokens, cached, 0)
+	estimate, err := h.budgetMgr.CostForChatWithCacheTokens(providerName, model, prompt, usage.CompletionTokens, cached, created)
 	if err != nil {
 		h.log.Warn("provider/model price unavailable; using fallback estimate", "provider", providerName, "model", model, "error", err)
 		return h.budgetMgr.CostForTokens(usage.TotalTokens), false
