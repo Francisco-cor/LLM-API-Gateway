@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -92,12 +93,23 @@ func (r *statusRecorder) ReadFrom(src io.Reader) (int64, error) {
 	return io.Copy(r.ResponseWriter, src)
 }
 
-// RequestID ensures every request carries an X-Request-ID header, generating
-// one if the caller didn't supply it, and reflects it back in the response.
+// requestIDPattern bounds client-supplied request ids to a short, log-safe
+// ASCII alphabet. Values outside it are replaced so a client cannot inject
+// control characters or unbounded strings into responses, logs or
+// usage_events.request_id.
+var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,128}$`)
+
+func validRequestID(id string) bool {
+	return requestIDPattern.MatchString(id)
+}
+
+// RequestID ensures every request carries a valid X-Request-ID header,
+// generating one when the caller omitted it or supplied an invalid value, and
+// reflects the accepted id in the response.
 func RequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-ID")
-		if id == "" {
+		if !validRequestID(id) {
 			id = generateRequestID()
 			r.Header.Set("X-Request-ID", id)
 		}
