@@ -586,6 +586,25 @@ patrón de reintentos.
 
 **No existe** hoy una métrica de budget restante, de tamaño de cola, de Redis up/down ni de latencia separada del upstream. No inventes paneles con esos nombres; están en el backlog (R-14, R-27, R-28).
 
+### 5.1 Scrape autenticado de `/metrics`
+
+`/metrics` es público por defecto, igual que en versiones anteriores. Para exigir credencial, define `server.metrics_token` (16–512 caracteres, sin espacios; mejor desde el entorno: `metrics_token: ${METRICS_TOKEN}`) y **reinicia** el gateway: el wrapper se construye al arrancar y un cambio por reload se reporta como restart-only. El token se compara por SHA-256 en tiempo constante, no se registra y `GET /admin/config` lo devuelve redactado (`***`).
+
+Prometheus con `bearer_token_file` (el token en un fichero 0600, no en la config):
+
+```yaml
+scrape_configs:
+  - job_name: gateway
+    metrics_path: /metrics
+    bearer_token_file: /etc/prometheus/secrets/metrics-token
+    static_configs:
+      - targets: ["llm-gateway.monitoring.svc:8080"]
+```
+
+Con el chart de Helm basta `serviceMonitor.bearerTokenSecret: {name: <secret>, key: metrics-token}`: el template renderiza el bloque `authorization` del `ServiceMonitor`. El Secret debe contener el mismo valor que `server.metrics_token`; el chart ya mapea `METRICS_TOKEN` desde `secretEnv` (referencia opcional).
+
+Sin `Authorization: Bearer <token>` el endpoint responde `401 {"error":"metrics authentication required"}`. `/livez` y `/readyz` siguen siendo públicos para las probes del orquestador. No expongas `/metrics` por el Ingress: aunque actives el token, limita el scrape a la red de monitorización con una NetworkPolicy.
+
 ---
 
 ## 6. SLOs propuestos

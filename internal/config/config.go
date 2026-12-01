@@ -201,6 +201,12 @@ type ServerConfig struct {
 	// socket peer is always used, which is safe but collapses all clients
 	// behind a shared proxy into one bucket.
 	TrustedProxies []string `yaml:"trusted_proxies"`
+	// MetricsToken optionally protects GET /metrics. When set, scrapers must
+	// send Authorization: Bearer <token>; empty keeps the endpoint public for
+	// backwards compatibility. It is a secret: inject it from the environment
+	// (${METRICS_TOKEN}) and never commit it. Restart-only, because the
+	// handler wrapper is built at startup.
+	MetricsToken string `yaml:"metrics_token"`
 }
 
 type ProviderConfig struct {
@@ -527,6 +533,22 @@ func (c *Config) Validate() error {
 	}
 	if _, err := ParseTrustedProxies(c.Server.TrustedProxies); err != nil {
 		return err
+	}
+	if token := c.Server.MetricsToken; token != "" {
+		// A missing ${METRICS_TOKEN} must not turn the literal placeholder into
+		// a predictable scrape password.
+		if isUnresolvedPlaceholder(token) {
+			return fmt.Errorf("server.metrics_token references an unset environment variable (%s)", token)
+		}
+		if strings.TrimSpace(token) == "" {
+			return fmt.Errorf("server.metrics_token must not be blank; leave it unset to keep /metrics public")
+		}
+		if strings.ContainsAny(token, " \t\r\n") {
+			return fmt.Errorf("server.metrics_token must not contain whitespace")
+		}
+		if len(token) < 16 || len(token) > 512 {
+			return fmt.Errorf("server.metrics_token must be 16..512 characters, got %d", len(token))
+		}
 	}
 	allowedLevels := map[string]bool{"debug": true, "info": true, "warn": true, "error": true}
 	if c.Logging.Level != "" && !allowedLevels[c.Logging.Level] {
@@ -1413,6 +1435,11 @@ func (c *Config) DeferredRestartFields(prev *Config) []string {
 	if c.Server.WriteTimeout != prev.Server.WriteTimeout {
 		add("server.write_timeout", prev.Server.WriteTimeout, c.Server.WriteTimeout)
 	}
+	if c.Server.MetricsToken != prev.Server.MetricsToken {
+		// Never echo the secret itself: warnings are logged and returned by the
+		// admin API.
+		add("server.metrics_token", "<redacted>", "<redacted>")
+	}
 	if c.Admin.Port != prev.Admin.Port {
 		add("admin.port", prev.Admin.Port, c.Admin.Port)
 	}
@@ -1443,6 +1470,7 @@ func (c *Config) ApplyReloadable(prev *Config) []string {
 	c.Server.Port = prev.Server.Port
 	c.Server.ReadTimeout = prev.Server.ReadTimeout
 	c.Server.WriteTimeout = prev.Server.WriteTimeout
+	c.Server.MetricsToken = prev.Server.MetricsToken
 	c.Admin.Port = prev.Admin.Port
 	c.Admin.BindAddress = prev.Admin.BindAddress
 	c.Admin.PprofEnabled = prev.Admin.PprofEnabled

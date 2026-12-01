@@ -357,7 +357,7 @@ func main() {
 	mux.Handle("GET /health/providers", healthProviders)
 	mux.Handle("GET /livez", proxy.NewLivenessHandler(health))
 	mux.Handle("GET /readyz", readiness)
-	mux.Handle("GET /metrics", proxy.NewMetricsHandler())
+	mux.Handle("GET /metrics", proxy.RequireMetricsToken(cfg.Server.MetricsToken, proxy.NewMetricsHandler()))
 
 	var handler http.Handler = mux
 	// Idempotency sits inside auth/rate-limit so keys are tenant-scoped and a
@@ -381,6 +381,9 @@ func main() {
 	handler = cors.Wrap(handler)
 	if cfg.Auth.Enabled {
 		log.Info("auth enabled", "keys", len(cfg.Auth.Keys), "pepper", cfg.Auth.KeyPepper != "")
+	}
+	if cfg.Server.MetricsToken != "" {
+		log.Info("metrics scrape authentication enabled")
 	}
 	handler = proxy.Metrics(handler)
 	handler = proxy.Tracing("llm-api-gateway")(handler)

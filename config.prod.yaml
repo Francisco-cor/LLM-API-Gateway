@@ -6,6 +6,8 @@ server:
   port: 8080
   read_timeout: 30s
   write_timeout: 60s
+  # Optional bearer token for GET /metrics (16..512 chars, no spaces); restart required.
+  # metrics_token: ${METRICS_TOKEN}
 
 providers:
   openai:
