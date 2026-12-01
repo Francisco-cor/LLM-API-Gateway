@@ -38,6 +38,12 @@ jobs:
         run: go mod download
       - name: Verify modules
         run: go mod verify
+      - name: Verify go.mod and go.sum are tidy
+        # Fails when a dependency was imported or dropped without committing
+        # the corresponding module files.
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
       - name: Format check
         run: test -z "$(gofmt -l cmd internal tests)"
       - name: Vet
