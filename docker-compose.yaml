@@ -47,8 +47,12 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
-      - GATEWAY_API_KEY=${GATEWAY_API_KEY:?GATEWAY_API_KEY is required}
-      - ADMIN_API_KEY=${ADMIN_API_KEY:?ADMIN_API_KEY is required}
+      # Required by the prod profile: config.prod.yaml + GATEWAY_ENV=prod make
+      # strict validation reject an empty or short key at startup. They stay
+      # optional for Compose interpolation so `docker compose config` works on
+      # a clean clone (`:?` would abort every service, even unstarted ones).
+      - GATEWAY_API_KEY=${GATEWAY_API_KEY:-}
+      - ADMIN_API_KEY=${ADMIN_API_KEY:-}
       - REDIS_URL=redis://:${REDIS_PASSWORD:-llmgw-dev}@redis:6379/0
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4317
       - OTEL_TRACES_EXPORTER=otlp
