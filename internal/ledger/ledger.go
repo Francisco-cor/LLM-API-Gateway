@@ -125,7 +125,8 @@ func NewWriter(sink Sink, log *slog.Logger, opts Options) *Writer {
 }
 
 // Record enqueues an event without blocking. It returns false when the writer
-// is shutting down or the queue is full; both are counted in metrics.
+// is shutting down or the queue is full; a full queue counts and dead-letters
+// the event instead of stalling the caller.
 func (w *Writer) Record(event Event) bool {
 	if w == nil || w.sink == nil {
 		return false
@@ -149,13 +150,43 @@ func (w *Writer) Record(event Event) bool {
 		return true
 	default:
 		metrics.LedgerEvents.WithLabelValues("dropped").Inc()
-		w.log.Warn("usage ledger queue full; event dropped",
-			"request_id", event.RequestID,
-			"tenant", event.Tenant,
-			"model", event.Model,
-		)
+		w.deadLetter(event, "queue_full")
 		return false
 	}
+}
+
+// maxDeadLetterText caps the string fields so one dropped event cannot turn
+// into a multi-megabyte log line.
+const maxDeadLetterText = 256
+
+// deadLetter writes the event to the log before it disappears. The line is the
+// replay source: it carries the columns a manual insert needs, and the insert
+// is idempotent on event_id.
+func (w *Writer) deadLetter(event Event, reason string) {
+	w.log.Error("usage ledger event dead-lettered",
+		"event_id", event.EventID,
+		"request_id", truncateText(event.RequestID),
+		"tenant", truncateText(event.Tenant),
+		"provider", truncateText(event.Provider),
+		"model", truncateText(event.Model),
+		"prompt_tokens", event.PromptTokens,
+		"completion_tokens", event.CompletionTokens,
+		"total_tokens", event.TotalTokens,
+		"cost_usd", event.CostUSD,
+		"status_code", event.StatusCode,
+		"stream", event.Stream,
+		"cache_hit", event.CacheHit,
+		"created_at", event.CreatedAt.UTC(),
+		"reason", truncateText(reason),
+	)
+	metrics.LedgerEvents.WithLabelValues("deadletter").Inc()
+}
+
+func truncateText(value string) string {
+	if len(value) <= maxDeadLetterText {
+		return value
+	}
+	return value[:maxDeadLetterText]
 }
 
 func (w *Writer) run() {
@@ -225,6 +256,13 @@ func (w *Writer) writeBatch(batch []Event, shutdown bool) {
 				"attempts", attempt,
 				"error", err,
 			)
+			reason := "write_failed"
+			if shutdown {
+				reason = "shutdown"
+			}
+			for _, event := range batch {
+				w.deadLetter(event, reason)
+			}
 			return
 		}
 		w.log.Warn("usage ledger write failed; retrying",
