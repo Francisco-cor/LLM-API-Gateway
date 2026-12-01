@@ -124,3 +124,37 @@ func TestOpenStream_AllFirstChunkTimeoutsReturnGatewayTimeout(t *testing.T) {
 		t.Fatalf("breaker for the stalled provider = %s, want open", got)
 	}
 }
+
+// SetCacheMaxTTL follows the documented contract: the constructor installs the
+// 24h default, and a later zero (or negative) value removes the cap instead of
+// restoring that default.
+func TestSetCacheMaxTTLZeroDisablesCap(t *testing.T) {
+	handler := NewHandler(NewRegistry(nil), nil, quietLogger())
+	if _, _, max := handler.getCache(); max != defaultCacheMaxTTL {
+		t.Fatalf("constructor max TTL = %v, want %v", max, defaultCacheMaxTTL)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("X-Cache-TTL", "100h")
+
+	handler.SetCacheMaxTTL(0)
+	_, configured, max := handler.getCache()
+	if max != 0 {
+		t.Fatalf("SetCacheMaxTTL(0) stored %v, want 0 (no cap)", max)
+	}
+	if got := handler.resolveCacheTTL(req, configured, max); got != 100*time.Hour {
+		t.Fatalf("X-Cache-TTL 100h with no cap = %v, want 100h", got)
+	}
+
+	handler.SetCacheMaxTTL(time.Hour)
+	_, configured, max = handler.getCache()
+	if got := handler.resolveCacheTTL(req, configured, max); got != time.Hour {
+		t.Fatalf("X-Cache-TTL 100h capped at 1h = %v, want 1h", got)
+	}
+
+	handler.SetCacheMaxTTL(-time.Second)
+	_, configured, max = handler.getCache()
+	if got := handler.resolveCacheTTL(req, configured, max); got != 100*time.Hour {
+		t.Fatalf("negative max TTL should disable the cap, got %v", got)
+	}
+}

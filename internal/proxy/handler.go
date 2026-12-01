@@ -343,11 +343,10 @@ func (h *Handler) getStreamTimeouts() (time.Duration, time.Duration) {
 func (h *Handler) getCache() (cache.Cache, time.Duration, time.Duration) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	max := h.cacheMaxTTL
-	if max == 0 {
-		max = defaultCacheMaxTTL
-	}
-	return h.cache, h.cacheTTL, max
+	// cacheMaxTTL is initialized to defaultCacheMaxTTL by the constructor. A
+	// non-positive value here is the documented "no cap" contract, so it must
+	// not be silently replaced by the default again.
+	return h.cache, h.cacheTTL, h.cacheMaxTTL
 }
 
 func (h *Handler) getCircuitConfig() resilience.CircuitConfig {
