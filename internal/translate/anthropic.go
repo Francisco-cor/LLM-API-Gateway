@@ -432,8 +432,11 @@ func FromAnthropic(resp AnthropicResponse) types.ChatResponse {
 		CompletionTokens: completionTokens,
 		TotalTokens:      promptTokens + completionTokens,
 	}
-	if resp.Usage.CacheReadInputTokens > 0 {
-		usage.PromptTokensDetails = &types.PromptTokensDetails{CachedTokens: resp.Usage.CacheReadInputTokens}
+	if resp.Usage.CacheCreationInputTokens > 0 || resp.Usage.CacheReadInputTokens > 0 {
+		usage.PromptTokensDetails = &types.PromptTokensDetails{
+			CachedTokens:        resp.Usage.CacheReadInputTokens,
+			CacheCreationTokens: resp.Usage.CacheCreationInputTokens,
+		}
 	}
 
 	return types.ChatResponse{
