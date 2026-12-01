@@ -417,6 +417,11 @@ func (s *Service) RotateKey(ctx context.Context, actor, slug, id string, overlap
 		if err != nil {
 			return sanitizeError(err)
 		}
+		// Copying a past expiry would issue a key that Credentials() never
+		// serves: fail before touching the source or inserting anything.
+		if expiresAt != nil && !expiresAt.After(time.Now()) {
+			return fmt.Errorf("%w: source key expired at %s; create a new key instead", ErrInvalid, expiresAt.UTC().Format(time.RFC3339))
+		}
 		if _, err := tx.Exec(ctx, `update api_keys set revoked_at = $2 where id = $1`, id, retireAt); err != nil {
 			return sanitizeError(err)
 		}
