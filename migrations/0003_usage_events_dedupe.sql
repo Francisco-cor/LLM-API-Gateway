@@ -1,0 +1,11 @@
+-- Ingest idempotency comes from event_id, not from the request key: the writer
+-- retries a batch after a network failure and ON CONFLICT (event_id) DO NOTHING
+-- absorbs the duplicate.
+--
+-- The unique (tenant, idempotency_key) index was global and permanent, while
+-- idempotency.ttl expires after 10m and the key is scoped per route. It
+-- silently absorbed billable events: a retry after the TTL, the same key on
+-- chat and embeddings, a retry with idempotency disabled, or a zero-cost
+-- cache-hit event occupying the key. Request-level dedupe needs a separate
+-- column with an explicit time window; the ledger stays append-only for now.
+drop index if exists usage_events_idempotency_idx;

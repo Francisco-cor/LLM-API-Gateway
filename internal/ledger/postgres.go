@@ -58,12 +58,12 @@ insert into usage_events (
     $8, $9, $10, $11::numeric, $12,
     $13, $14, $15, $16
 )
-on conflict do nothing`
+on conflict (event_id) do nothing`
 
-// WriteEvents inserts a batch atomically. ON CONFLICT DO NOTHING makes a retry
-// after a partial network failure idempotent, and also absorbs a second event
-// carrying the same (tenant, Idempotency-Key) pair so a replay cannot
-// double-bill.
+// WriteEvents inserts a batch atomically. ON CONFLICT (event_id) DO NOTHING
+// makes a retry after a partial network failure idempotent. Events that reuse
+// an Idempotency-Key are distinct requests and are kept: there is no
+// request-level dedupe in the schema.
 func (s *PostgresSink) WriteEvents(ctx context.Context, events []Event) error {
 	if len(events) == 0 {
 		return nil
