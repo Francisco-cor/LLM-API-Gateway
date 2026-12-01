@@ -171,3 +171,107 @@ func TestControlPlaneTenantAndKeyLifecycle(t *testing.T) {
 		t.Fatal("audit_log contains plaintext key material")
 	}
 }
+
+func TestControlPlaneRotateKeyRefusesExpiredSource(t *testing.T) {
+	url := postgresURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	service, err := controlplane.Open(ctx, url, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer service.Close()
+	if err := service.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatalf("query pool: %v", err)
+	}
+	defer pool.Close()
+	if _, err := pool.Exec(ctx, "truncate audit_log, api_keys, tenants restart identity cascade"); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "update control_plane_state set revision = 0"); err != nil {
+		t.Fatalf("reset revision: %v", err)
+	}
+
+	slug := "expired-rot"
+	if _, err := service.CreateTenant(ctx, "tester", slug, "Expired rotation"); err != nil {
+		t.Fatalf("CreateTenant: %v", err)
+	}
+	keyCount := func() int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `
+			select count(*) from api_keys k
+			join tenants t on t.id = k.tenant_id
+			where t.slug = $1`, slug).Scan(&n); err != nil {
+			t.Fatalf("count keys: %v", err)
+		}
+		return n
+	}
+
+	// Create a valid key and then age it in the database, bypassing the
+	// future-expiry check in CreateKey.
+	future := time.Now().Add(time.Hour)
+	source, err := service.CreateKey(ctx, "tester", slug, "prod", []string{"chat:write"}, &future)
+	if err != nil {
+		t.Fatalf("CreateKey: %v", err)
+	}
+	if _, err := pool.Exec(ctx, "update api_keys set expires_at = $2 where id = $1", source.ID, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatalf("age key: %v", err)
+	}
+
+	before := keyCount()
+	rotated, err := service.RotateKey(ctx, "tester", slug, source.ID, 0)
+	if !errors.Is(err, controlplane.ErrInvalid) {
+		t.Fatalf("RotateKey error = %v, want ErrInvalid", err)
+	}
+	if rotated.ID != "" || rotated.Plaintext != "" {
+		t.Fatalf("expired rotation returned a credential: %+v", rotated)
+	}
+	if !strings.Contains(err.Error(), "expired") || !strings.Contains(err.Error(), "create a new key") {
+		t.Fatalf("error %q is not actionable", err)
+	}
+	if after := keyCount(); after != before {
+		t.Fatalf("keys after refused rotation = %d, want %d", after, before)
+	}
+	credentials, err := service.Credentials(ctx)
+	if err != nil {
+		t.Fatalf("Credentials: %v", err)
+	}
+	store := auth.New(nil)
+	store.ReloadCredentials(credentials)
+	if _, ok := store.Authenticate(source.Plaintext); ok {
+		t.Fatal("expired source key authenticates")
+	}
+
+	// A live key still rotates, and the replacement inherits its expiry and
+	// authenticates immediately.
+	validExpiry := time.Now().Add(24 * time.Hour)
+	valid, err := service.CreateKey(ctx, "tester", slug, "live", []string{"chat:write"}, &validExpiry)
+	if err != nil {
+		t.Fatalf("CreateKey valid: %v", err)
+	}
+	replacement, err := service.RotateKey(ctx, "tester", slug, valid.ID, 0)
+	if err != nil {
+		t.Fatalf("RotateKey valid: %v", err)
+	}
+	if replacement.ExpiresAt == nil || !replacement.ExpiresAt.Equal(*valid.ExpiresAt) {
+		t.Fatalf("replacement expiry = %v, want %v", replacement.ExpiresAt, valid.ExpiresAt)
+	}
+	credentials, err = service.Credentials(ctx)
+	if err != nil {
+		t.Fatalf("Credentials after valid rotation: %v", err)
+	}
+	store.ReloadCredentials(credentials)
+	if _, ok := store.Authenticate(replacement.Plaintext); !ok {
+		t.Fatal("replacement key does not authenticate")
+	}
+	if _, ok := store.Authenticate(valid.Plaintext); ok {
+		t.Fatal("source key still authenticates after a zero-overlap rotation")
+	}
+}
