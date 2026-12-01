@@ -175,6 +175,29 @@ paths:
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '405':
+          description: |
+            Method not allowed. The method-aware mux replies with a plain-text
+            `Method Not Allowed` body for any method other than `POST`. The
+            JSON error envelope is not used on this path.
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: Method Not Allowed
+        '500':
+          description: |
+            The gateway could not configure the streaming write deadline
+            before committing SSE headers (`server_error`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  message: cannot configure stream write deadline
+                  type: server_error
+                  code: server_error
         '502':
           $ref: '#/components/responses/ProviderError'
         '503':
@@ -236,6 +259,27 @@ paths:
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '405':
+          description: |
+            Method not allowed. The method-aware mux replies with a plain-text
+            `Method Not Allowed` body for any method other than `POST`.
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: Method Not Allowed
+        '500':
+          description: |
+            An unexpected server-side failure (`server_error`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                error:
+                  message: server error
+                  type: server_error
+                  code: server_error
         '502':
           $ref: '#/components/responses/ProviderError'
         '503':
@@ -1001,7 +1045,7 @@ components:
           example:
             error:
               message: 'no provider configured: model "unknown"'
-              type: model_not_found
+              type: invalid_request_error
               code: model_not_found
     PayloadTooLarge:
       description: Body exceeds 8 MiB.
@@ -1082,8 +1126,8 @@ components:
             auth:
               value:
                 error:
-                  message: provider rejected the configured credentials
-                  type: provider_auth_error
+                  message: provider rejected the gateway credentials
+                  type: provider_error
                   code: provider_auth_error
     ServiceUnavailable:
       description: |
@@ -1116,7 +1160,9 @@ components:
                   type: provider_error
                   code: provider_unavailable
     GatewayTimeout:
-      description: The request context or provider call timed out.
+      description: |
+        The request context timed out, or every provider stalled past the
+        first-chunk deadline before the stream committed its headers.
       content:
         application/json:
           schema:
