@@ -34,7 +34,7 @@ func postgresURL(t *testing.T) string {
 	return url
 }
 
-func TestLedgerPostgresMigrateWriteAndIdempotency(t *testing.T) {
+func TestLedgerPostgresMigrateWriteAndDedupe(t *testing.T) {
 	url := postgresURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -62,6 +62,18 @@ func TestLedgerPostgresMigrateWriteAndIdempotency(t *testing.T) {
 		t.Fatalf("truncate: %v", err)
 	}
 
+	// 0003 removes the global (tenant, idempotency_key) unique index; only the
+	// event_id index remains for ingest idempotency.
+	var indexCount int
+	if err := pool.QueryRow(ctx,
+		"select count(*) from pg_indexes where schemaname = current_schema() and indexname = 'usage_events_idempotency_idx'",
+	).Scan(&indexCount); err != nil {
+		t.Fatalf("index lookup: %v", err)
+	}
+	if indexCount != 0 {
+		t.Fatal("usage_events_idempotency_idx still exists; migration 0003 did not apply")
+	}
+
 	base := ledger.Event{
 		RequestID:        "req-1",
 		IdempotencyKey:   "idem-1",
@@ -84,7 +96,7 @@ func TestLedgerPostgresMigrateWriteAndIdempotency(t *testing.T) {
 	second.IdempotencyKey = "idem-2"
 	// Same event_id as the first: a retry after a network error.
 	retry := first
-	// Same Idempotency-Key but a new event id: a replayed request.
+	// Same Idempotency-Key but a new event id: a separate, billable request.
 	replay := base
 	replay.EventID = ledger.NewEventID()
 	replay.RequestID = "req-3"
@@ -93,15 +105,23 @@ func TestLedgerPostgresMigrateWriteAndIdempotency(t *testing.T) {
 		t.Fatalf("WriteEvents: %v", err)
 	}
 
-	var rows, prompt, completion int
-	var cost float64
-	var requestID, provider string
+	var rows, retried int
 	if err := pool.QueryRow(ctx, "select count(*) from usage_events").Scan(&rows); err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if rows != 2 {
-		t.Fatalf("rows = %d, want 2 (retry and replay must be absorbed)", rows)
+	if rows != 3 {
+		t.Fatalf("rows = %d, want 3 (retry absorbed, replay kept)", rows)
 	}
+	if err := pool.QueryRow(ctx, "select count(*) from usage_events where event_id = $1", first.EventID).Scan(&retried); err != nil {
+		t.Fatalf("retry count: %v", err)
+	}
+	if retried != 1 {
+		t.Fatalf("rows for event_id = %d, want 1", retried)
+	}
+
+	var requestID, provider string
+	var prompt, completion int
+	var cost float64
 	if err := pool.QueryRow(ctx,
 		"select request_id, provider, prompt_tokens, completion_tokens, cost_usd::float8 from usage_events where event_id = $1",
 		first.EventID,
@@ -113,6 +133,15 @@ func TestLedgerPostgresMigrateWriteAndIdempotency(t *testing.T) {
 	}
 	if cost != 0.000123 {
 		t.Fatalf("cost = %v, want 0.000123", cost)
+	}
+
+	if err := pool.QueryRow(ctx,
+		"select request_id from usage_events where event_id = $1", replay.EventID,
+	).Scan(&requestID); err != nil {
+		t.Fatalf("select replay: %v", err)
+	}
+	if requestID != "req-3" {
+		t.Fatalf("replay request_id = %q, want req-3", requestID)
 	}
 
 	var latency int
@@ -131,11 +160,11 @@ func TestLedgerPostgresMigrateWriteAndIdempotency(t *testing.T) {
 	if !ok {
 		t.Fatalf("tenant-a missing from usage: %+v", usage)
 	}
-	if tenantUsage.Events != 2 || tenantUsage.PromptTokens != 20 || tenantUsage.CompletionTokens != 10 || tenantUsage.TotalTokens != 30 {
+	if tenantUsage.Events != 3 || tenantUsage.PromptTokens != 30 || tenantUsage.CompletionTokens != 15 || tenantUsage.TotalTokens != 45 {
 		t.Fatalf("tenant usage = %+v", tenantUsage)
 	}
-	if tenantUsage.CostUSD != 0.000246 {
-		t.Fatalf("tenant cost = %v, want 0.000246", tenantUsage.CostUSD)
+	if tenantUsage.CostUSD != 0.000369 {
+		t.Fatalf("tenant cost = %v, want 0.000369", tenantUsage.CostUSD)
 	}
 	outside, err := sink.UsageByTenant(ctx, time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour))
 	if err != nil {
@@ -143,5 +172,82 @@ func TestLedgerPostgresMigrateWriteAndIdempotency(t *testing.T) {
 	}
 	if len(outside) != 0 {
 		t.Fatalf("usage outside window = %+v", outside)
+	}
+}
+
+func TestLedgerPostgresKeepsSameIdempotencyKeyAcrossEndpoints(t *testing.T) {
+	url := postgresURL(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sink, err := ledger.OpenPostgres(ctx, url)
+	if err != nil {
+		t.Fatalf("OpenPostgres: %v", err)
+	}
+	defer sink.Close()
+	if err := sink.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatalf("query pool: %v", err)
+	}
+	defer pool.Close()
+	if _, err := pool.Exec(ctx, "truncate usage_events restart identity"); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	base := ledger.Event{
+		IdempotencyKey: "idem-shared",
+		Tenant:         "tenant-b",
+		Provider:       "openai",
+		StatusCode:     200,
+		CreatedAt:      time.Now().UTC(),
+	}
+	chat := base
+	chat.EventID = ledger.NewEventID()
+	chat.RequestID = "req-chat"
+	chat.Model = "gpt-4o"
+	chat.PromptTokens = 10
+	chat.CompletionTokens = 5
+	chat.TotalTokens = 15
+	chat.CostUSD = 0.000123
+	embeddings := base
+	embeddings.EventID = ledger.NewEventID()
+	embeddings.RequestID = "req-embeddings"
+	embeddings.Model = "text-embedding-3-small"
+	embeddings.PromptTokens = 4
+	embeddings.TotalTokens = 4
+	embeddings.CostUSD = 0.0000004
+
+	if err := sink.WriteEvents(ctx, []ledger.Event{chat, embeddings}); err != nil {
+		t.Fatalf("WriteEvents: %v", err)
+	}
+
+	var rows int
+	if err := pool.QueryRow(ctx,
+		"select count(*) from usage_events where tenant = $1 and idempotency_key = $2",
+		"tenant-b", "idem-shared",
+	).Scan(&rows); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if rows != 2 {
+		t.Fatalf("rows for the shared Idempotency-Key = %d, want 2 (chat and embeddings)", rows)
+	}
+
+	usage, err := sink.UsageByTenant(ctx, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatalf("UsageByTenant: %v", err)
+	}
+	tenantUsage, ok := usage["tenant-b"]
+	if !ok {
+		t.Fatalf("tenant-b missing from usage: %+v", usage)
+	}
+	if tenantUsage.Events != 2 || tenantUsage.PromptTokens != 14 || tenantUsage.CompletionTokens != 5 || tenantUsage.TotalTokens != 19 {
+		t.Fatalf("tenant usage = %+v", tenantUsage)
+	}
+	if tenantUsage.CostUSD != 0.0001234 {
+		t.Fatalf("tenant cost = %v, want 0.0001234", tenantUsage.CostUSD)
 	}
 }
