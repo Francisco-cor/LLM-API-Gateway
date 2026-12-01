@@ -8,9 +8,12 @@
 #
 # Hot reload (SIGHUP, admin PATCH, file watcher) applies auth, CORS, logging
 # level, provider keys, capability overrides, rate limits, cache, idempotency,
-# resilience and the admin API key.
-# The HTTP bind address/port, admin bind/port, admin.pprof_enabled and
-# logging.format require a restart and are rejected with a clear error.
+# resilience, trusted proxies and the admin API key.
+# server.port/read_timeout/write_timeout, admin.port/bind_address/
+# pprof_enabled, ledger, control_plane and logging.format require a restart:
+# the rest of the reload is applied and those fields are reported as deferred
+# warnings, while the process keeps the running value. POST /admin/reload
+# returns them in "warnings"; SIGHUP and the watcher only log them.
 server:
   port: 8080
   read_timeout: 30s
@@ -242,8 +245,8 @@ auth:
 logging:
   # level is reloadable (SIGHUP/admin PATCH).
   level: info
-  # format requires a restart; a reload that changes it is rejected with a
-  # warning and the current handler keeps running.
+  # format requires a restart; a reload that changes it logs a warning and the
+  # current handler keeps running.
   format: json
 
 admin:
@@ -253,7 +256,8 @@ admin:
   # value) and allow_insecure: false; the admin API then fails closed.
   api_key: ${ADMIN_API_KEY} # set ADMIN_API_KEY env var to protect admin API
   allow_insecure: true # local dev only; set false in production
-  # port, bind_address and pprof_enabled require a restart.
+  # port, bind_address and pprof_enabled require a restart; a reload reports
+  # them as deferred warnings and keeps the running values.
   pprof_enabled: false
 
 ledger:
