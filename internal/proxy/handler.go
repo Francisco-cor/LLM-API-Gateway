@@ -23,6 +23,7 @@ import (
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/translate"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -1296,6 +1297,7 @@ func firstStreamChunk(ctx context.Context, providerName string, ch <-chan provid
 // If primary returns retryable error, it tries each fallback in chain, remapping model via aliases.
 func (h *Handler) dispatch(ctx context.Context, req provider.ChatRequest, requestID string) (provider.ChatResponse, string, error) {
 	var lastErr error
+	var primaryErr error
 	reqs := capability.ChatRequirements(req)
 	primary, err := h.registry.ResolveForChat(req.Model, reqs)
 	if err != nil {
@@ -1318,6 +1320,11 @@ func (h *Handler) dispatch(ctx context.Context, req provider.ChatRequest, reques
 		if !provider.IsRetryable(err) {
 			return provider.ChatResponse{}, "", err
 		}
+		// Keep the outage that triggered the fallback. A later fallback may
+		// fail while translating the request (unsupported sampling hint) or
+		// choosing a model; that says nothing about the primary and must not
+		// turn its 5xx into a client-facing 400.
+		primaryErr = err
 		h.log.Warn("primary provider failed, attempting fallback",
 			"provider", primary.Name(),
 			"model", req.Model,
@@ -1401,9 +1408,25 @@ func (h *Handler) dispatch(ctx context.Context, req provider.ChatRequest, reques
 	}
 
 	if lastErr != nil {
+		if primaryErr != nil && isFallbackChoiceFailure(lastErr) {
+			return provider.ChatResponse{}, "", primaryErr
+		}
 		return provider.ChatResponse{}, "", lastErr
 	}
 	return provider.ChatResponse{}, "", fmt.Errorf("all providers failed for model %q", req.Model)
+}
+
+// isFallbackChoiceFailure reports errors raised while adapting the request for
+// a fallback (translation or capability selection), not while the fallback
+// provider served it. These are consequences of the fallback attempt, so they
+// must not mask the primary failure that triggered it.
+func isFallbackChoiceFailure(err error) bool {
+	var te *translate.Error
+	if errors.As(err, &te) {
+		return true
+	}
+	var ce *capability.MismatchError
+	return errors.As(err, &ce)
 }
 
 // capabilityName picks the first missing capability for a bounded metric

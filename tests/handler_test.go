@@ -228,6 +228,57 @@ func TestHandler_FallbackOnRetryableError(t *testing.T) {
 	}
 }
 
+// A fallback that cannot represent an OpenAI sampling hint is a fallback
+// problem. The primary's 503 must survive instead of being reported as a 400
+// unsupported_parameter, which tells the client its request is invalid.
+func TestHandler_FallbackTranslateErrorDoesNotMaskPrimaryOutage(t *testing.T) {
+	primary := &mockProvider{
+		name:   "openai",
+		models: []string{"gpt-4o"},
+		err: &provider.ProviderError{
+			ProviderName: "openai",
+			StatusCode:   http.StatusServiceUnavailable,
+			Message:      "upstream overloaded",
+			Retryable:    true,
+		},
+	}
+	// The Anthropic adapter rejects these hints in ToAnthropicStrict before
+	// any network call, so the URL never matters.
+	fallback := provider.NewAnthropic("test-key", "http://127.0.0.1:1", time.Second, []string{"claude-sonnet-4-6"})
+	registry := proxy.NewRegistryWithAliases(
+		[]provider.Provider{primary, fallback},
+		map[string][]string{"gpt-4o": {"claude-sonnet-4-6"}},
+	)
+	handler := proxy.NewHandlerWithResilience(registry, []string{"openai", "anthropic"}, discardLogger(),
+		resilience.RetryConfig{MaxAttempts: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+		resilience.DefaultCircuitConfig(),
+		struct {
+			Enabled bool
+			Delay   time.Duration
+		}{})
+
+	cases := map[string]string{
+		"seed":             `"seed":7`,
+		"presence_penalty": `"presence_penalty":0.5`,
+		"logprobs":         `"logprobs":true`,
+		"n":                `"n":2`,
+	}
+	for name, extra := range cases {
+		t.Run(name, func(t *testing.T) {
+			body := `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],` + extra + `}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(body)))
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503 (primary outage), body: %s", w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), `"code":"provider_unavailable"`) {
+				t.Fatalf("error code missing provider_unavailable: %s", w.Body.String())
+			}
+		})
+	}
+}
+
 func TestHandler_NonRetryableErrorSkipsFallback(t *testing.T) {
 	primary := &mockProvider{
 		name:   "openai",
