@@ -18,11 +18,15 @@ test:
 test-race:
 	$(GO) test ./... -count=1 -race -shuffle=on
 
-# Integration tests opt in with a `//go:build integration` tag and expect a
-# Redis server at $REDIS_URL (defaults to the compose instance). With no tagged
-# files this is equivalent to `test` plus the integration tag.
+# Integration tests opt in with a `//go:build integration` tag and need real
+# datastores. Redis defaults to the compose instance and REQUIRE_REDIS=1 makes
+# an unreachable server a failure, not a skip. Postgres has no default: export
+# LEDGER_POSTGRES_URL (or POSTGRES_URL) and REQUIRE_POSTGRES=1 to run the ledger
+# and control-plane tests; without it those tests skip. Example:
+#   LEDGER_POSTGRES_URL=postgres://gateway:gateway@127.0.0.1:5432/gateway?sslmode=disable \
+#     REQUIRE_POSTGRES=1 make test-integration
 test-integration:
-	REDIS_URL=$${REDIS_URL:-redis://127.0.0.1:6379/0} $(GO) test -tags=integration ./... -count=1 -race
+	REDIS_URL=$${REDIS_URL:-redis://127.0.0.1:6379/0} REQUIRE_REDIS=1 $(GO) test -tags=integration ./... -count=1 -race
 
 cover:
 	$(GO) test ./... -count=1 -race -coverpkg=$(shell $(GO) list -m)/... -coverprofile=coverage.out

@@ -192,9 +192,27 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      postgres:
+        image: postgres:16-alpine
+        ports:
+          - 5432:5432
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_PASSWORD: gateway
+          POSTGRES_DB: gateway
+        options: >-
+          --health-cmd "pg_isready -U gateway -d gateway"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     env:
       REDIS_URL: redis://127.0.0.1:6379/0
       REQUIRE_REDIS: "1"
+      # The ledger and control-plane tests read either URL; the second is the
+      # fallback the control plane uses in deployments.
+      LEDGER_POSTGRES_URL: postgres://gateway:gateway@127.0.0.1:5432/gateway?sslmode=disable
+      POSTGRES_URL: postgres://gateway:gateway@127.0.0.1:5432/gateway?sslmode=disable
+      REQUIRE_POSTGRES: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
@@ -202,8 +220,8 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      # REQUIRE_REDIS=1 turns an unreachable/misconfigured Redis into a test
-      # failure instead of 11 silent SKIPs.
+      # REQUIRE_REDIS=1/REQUIRE_POSTGRES=1 turn an unreachable datastore into a
+      # test failure instead of the silent SKIPs that hid this gate before.
       - name: Run integration tests
         run: go test -tags=integration ./tests/integration/... -count=1 -race -timeout 10m -v
 
