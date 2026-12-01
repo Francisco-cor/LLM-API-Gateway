@@ -388,7 +388,7 @@ Chat y embeddings aceptan hasta **8 MiB** (`MaxBytesReader`), pensado para visi�
 
 ### 4.12 Ledger de uso retrasado, con errores o descartando eventos
 
-**Síntomas:** `gateway_ledger_events_total{result="dropped"}` o `{result="failed"}` sube; `gateway_ledger_write_errors_total` sube; `usage_events` deja de crecer; logs `usage ledger queue full; event dropped` o `usage ledger batch dropped after write failures`.
+**Síntomas:** `gateway_ledger_events_total{result="dropped"}`, `{result="failed"}` o `{result="deadletter"}` sube; `gateway_ledger_write_errors_total` sube; `usage_events` deja de crecer; logs `usage ledger batch dropped after write failures` o `usage ledger event dead-lettered` (con `reason="queue_full"`, `"write_failed"` o `"shutdown"`); alerta `LedgerDeadLetters`.
 
 **Comprobar:**
 
@@ -402,16 +402,45 @@ psql "$LEDGER_POSTGRES_URL" -c "select * from schema_migrations order by version
 
 # errores recientes del gateway
 kubectl -n <ns> logs deploy/llm-api-gateway --since=15m | grep -i ledger
+
+# eventos dead-letter (una línea por evento perdido, con todos los campos)
+kubectl -n <ns> logs deploy/llm-api-gateway --since=24h \
+  | grep 'usage ledger event dead-lettered' > dead-letters.log
 ```
 
 **Interpretación:**
 
-- `queue_depth` alto y `dropped` subiendo: el writer no vacía la cola. Revisa latencia/permisos de Postgres; subir `ledger.queue_size`/`batch_size` exige reinicio. El límite es deliberado: **nunca se bloquea una completion**; si la cola se llena, se pierde el evento y se cuenta.
-- `write_errors_total` subiendo con `failed`: cada lote se reintenta `max_attempts` con backoff y, si sigue fallando, se descarta. No hay reintento durable; para auditoría estricta usa un colector externo o mantén Postgres fuera del camino crítico.
+- `queue_depth` alto y `dropped`/`deadletter` subiendo: el writer no vacía la cola. Revisa latencia/permisos de Postgres; subir `ledger.queue_size`/`batch_size` exige reinicio. El límite es deliberado: **nunca se bloquea una completion**; si la cola se llena, se pierde el evento, se cuenta y se escribe el dead-letter con `reason="queue_full"`.
+- `write_errors_total` subiendo con `failed`: cada lote se reintenta `max_attempts` con backoff y, si sigue fallando, se descarta. Cada evento descartado queda en una línea `usage ledger event dead-lettered` con `reason="write_failed"` (o `"shutdown"` si el drenaje de SIGTERM no pudo escribir). No hay spool durable: el log es la copia de recuperación (replay abajo).
 - `schema_migrations` con checksum distinto: alguien editó una migración ya aplicada. El arranque falla con `checksum mismatch`; no edites migraciones aplicadas: añade una nueva o restaura la versión que las aplicó.
-- Si Postgres cae **después** del arranque, el gateway sigue sirviendo y descarta lotes; `/readyz` no lo refleja todavía (gap conocido). Si el ledger es obligatorio para tu compliance, alerta por `failed > 0`.
+- Si Postgres cae **después** del arranque, el gateway sigue sirviendo y descarta lotes; `/readyz` no lo refleja todavía (gap conocido). Si el ledger es obligatorio para tu compliance, alerta por `deadletter > 0` y ejecuta el replay en cuanto vuelva Postgres.
+- Desde la migración `0003`, el ledger **no** deduplica por `(tenant, Idempotency-Key)`: dos peticiones que reutilizan la key son dos filas. La idempotencia de ingesta es solo por `event_id` (reintentos del writer). No interpretes dos filas con la misma key como un bug.
 
-**No hagas:** `truncate usage_events` en producción (es el registro de facturación), ni reintentes inserts a mano sin `event_id`/`ON CONFLICT`: el writer ya es idempotente.
+**Replay de eventos dead-letter:**
+
+1. Localiza la línea del evento y anota `event_id`, `request_id`, `tenant`, `provider`, `model`, tokens, `cost_usd`, `status_code`, `stream`, `cache_hit`, `created_at` y `reason`. El campo `reason` (`queue_full`, `write_failed`, `shutdown`) explica por qué se perdió.
+2. Comprueba si la fila ya existe: un lote puede haber commiteado parcialmente antes de devolver error, así que el dead-letter puede duplicar una fila ya escrita.
+   ```bash
+   psql "$LEDGER_POSTGRES_URL" -c \
+     "select count(*) from usage_events where event_id = '<event_id>';"
+   ```
+3. Si no existe, reconstruye el `insert` con el `event_id` original. Es idempotente (`on conflict (event_id) do nothing`), así que reenviarlo es seguro aunque te equivoques o repitas:
+   ```sql
+   insert into usage_events (
+       event_id, request_id, idempotency_key, tenant, api_key_id, provider, model,
+       prompt_tokens, completion_tokens, total_tokens, cost_usd, status_code,
+       latency_ms, stream, cache_hit, created_at
+   ) values (
+       '<event_id>'::uuid, '<request_id>', null, '<tenant>', '', '<provider>', '<model>',
+       <prompt_tokens>, <completion_tokens>, <total_tokens>, <cost_usd>, <status_code>,
+       null, <stream>, <cache_hit>, '<created_at>'::timestamptz
+   )
+   on conflict (event_id) do nothing;
+   ```
+   `idempotency_key`, `api_key_id` y `latency_ms` no forman parte del dead-letter: usa `null`/`''` (o recupéralos del log de la petición por `request_id` si te hacen falta para auditoría).
+4. Verifica el recuento y la reconciliación (§4.14) tras el replay. Un reenvío con el mismo `event_id` no duplica ni vuelve a cobrar: la fila ya commiteada se ignora.
+
+**No hagas:** `truncate usage_events` en producción (es el registro de facturación), ni reintentes inserts a mano sin `event_id`/`ON CONFLICT (event_id)`: el writer ya es idempotente y el replay solo lo es si conservas el `event_id` original.
 
 ### 4.13 Control plane Postgres: arranque, propagación de claves y tenants suspendidos
 
@@ -463,7 +492,7 @@ psql "$LEDGER_POSTGRES_URL" -c "
 
 **Causas habituales:**
 
-- `dropped`/`failed` en `gateway_ledger_events_total`: faltan eventos en el ledger. Revisa la cola y Postgres (§4.12).
+- `dropped`/`failed`/`deadletter` en `gateway_ledger_events_total`: faltan eventos en el ledger. Revisa la cola y Postgres y recupera los dead-letter (§4.12).
 - El ledger va por detrás por el `flush_interval` (1s por defecto): la alerta exige 2h, así que un pico puntual no debería dispararla.
 - Diferencias de precio: el budget y el ledger usan el mismo `chatCostUSD` en la misma petición; si cambiaste el catálogo entre el commit y el evento, el drift es temporal.
 - Streams sin bloque de usage: el budget commitea la estimación y el ledger registra el mismo importe; no debería divergir.
@@ -489,7 +518,7 @@ Métricas reales (`internal/metrics/metrics.go`):
 | `gateway_idempotency_requests_total` | counter | `result` (`miss\|replay\|conflict\|in_progress\|invalid\|bypass`) | efectividad de `Idempotency-Key` |
 | `gateway_stream_ttft_seconds` | histogram | `provider` | time to first token SSE |
 | `gateway_stream_duration_seconds` | histogram | `provider` | duración del stream, incluidos los cortados |
-| `gateway_ledger_events_total` | counter | `result` (`queued\|written\|dropped\|rejected\|failed`) | salud del ledger |
+| `gateway_ledger_events_total` | counter | `result` (`queued\|written\|dropped\|rejected\|failed\|deadletter`) | salud del ledger |
 | `gateway_ledger_queue_depth` | gauge | — | eventos esperando en la cola |
 | `gateway_ledger_write_errors_total` | counter | — | fallos de escritura (incluye reintentos) |
 | `gateway_ledger_write_seconds` | histogram | — | latencia de un intento de lote |
@@ -520,6 +549,9 @@ max(gateway_control_plane_revision) - min(gateway_control_plane_revision)
 
 # ledger: eventos descartados por minuto
 sum(rate(gateway_ledger_events_total{result="dropped"}[5m]))
+
+# ledger: eventos con copia de recuperación en el log (replay §4.12)
+sum(increase(gateway_ledger_events_total{result="deadletter"}[5m]))
 
 # coste por hora y por modelo
 sum by (model) (increase(gateway_cost_usd_total[1h]))
