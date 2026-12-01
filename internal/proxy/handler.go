@@ -1163,7 +1163,8 @@ func (h *Handler) openStream(ctx context.Context, req provider.ChatRequest, prim
 		}
 	}
 
-	var lastErr error
+	var lastNonTimeoutErr error
+	firstChunkTimedOut := false
 	reqs := capability.ChatRequirements(req)
 	for i, p := range providers {
 		b := h.breakerFor(p.Name())
@@ -1198,21 +1199,46 @@ func (h *Handler) openStream(ctx context.Context, req provider.ChatRequest, prim
 		firstCancel()
 		if err != nil {
 			cancel()
-			lastErr = err
-			h.settleStreamFailure(b, err)
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// The caller's context ending is a client cancellation, not a
+			// provider failure: no fallback would reach the client anyway.
+			if ctx.Err() != nil {
+				h.settleStreamFailure(b, err)
 				return nil, err
 			}
+			// A provider that accepted the request and then stalled past its
+			// own first-chunk deadline is unhealthy. Record it as a retryable
+			// provider failure so the breaker opens and the fallback runs;
+			// treating it as a cancellation hid both.
+			if errors.Is(err, context.DeadlineExceeded) {
+				timeoutErr := &provider.ProviderError{
+					ProviderName: p.Name(),
+					Message:      "upstream first-chunk timeout",
+					Retryable:    true,
+				}
+				firstChunkTimedOut = true
+				h.settleStreamFailure(b, timeoutErr)
+				h.log.Warn("stream provider timed out before first chunk, trying fallback", "provider", p.Name(), "request_id", requestID)
+				continue
+			}
+			h.settleStreamFailure(b, err)
 			if !provider.IsRetryable(err) {
 				return nil, err
 			}
+			lastNonTimeoutErr = err
 			h.log.Warn("stream provider failed before first chunk, trying fallback", "provider", p.Name(), "request_id", requestID, "error", err)
 			continue
 		}
 		return &streamSession{provider: p, model: mapped.Model, ch: ch, errCh: errCh, first: first, cancel: cancel, breaker: b}, nil
 	}
-	if lastErr != nil {
-		return nil, lastErr
+	// Every candidate that produced an error before its first chunk timed out:
+	// report a gateway timeout rather than the last provider-level error. A
+	// non-timeout failure is more specific and wins, matching the previous
+	// contract for stream setup errors.
+	if lastNonTimeoutErr != nil {
+		return nil, lastNonTimeoutErr
+	}
+	if firstChunkTimedOut {
+		return nil, fmt.Errorf("upstream first-chunk timeout: %w", context.DeadlineExceeded)
 	}
 	return nil, fmt.Errorf("all providers failed for streaming model %q", req.Model)
 }
