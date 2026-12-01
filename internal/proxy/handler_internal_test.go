@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/pricing"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
 )
@@ -170,5 +172,55 @@ func TestEmbeddingsSetCacheMaxTTLZeroDisablesCap(t *testing.T) {
 	_, _, max := handler.getCache()
 	if max != 0 {
 		t.Fatalf("SetCacheMaxTTL(0) stored %v, want 0 (no cap)", max)
+	}
+}
+
+// Anthropic reports cache reads and cache writes inside prompt tokens but at
+// different rates. A malformed or missing split silently bills writes as plain
+// input, so pin the catalog arithmetic for both settlement paths.
+func TestChatCostUSDChargesCacheWrites(t *testing.T) {
+	catalog, err := pricing.NewCatalog([]pricing.Rule{{
+		Provider:                      "anthropic",
+		Model:                         "claude-sonnet-4-6",
+		InputPerMillionTokensUSD:      3,
+		OutputPerMillionTokensUSD:     15,
+		CacheReadPerMillionTokensUSD:  0.3,
+		CacheWritePerMillionTokensUSD: 3.75,
+	}}, 0, pricing.DefaultCurrency, "test", pricing.UnknownUseFallback)
+	if err != nil {
+		t.Fatalf("build catalog: %v", err)
+	}
+	manager := budget.NewWithPricing(1_000_000, 100, 0, nil, catalog)
+	handler := NewHandlerWithBudget(
+		NewRegistry([]provider.Provider{&staticStreamProvider{name: "anthropic", models: []string{"claude-sonnet-4-6"}}}),
+		[]string{"anthropic"},
+		quietLogger(),
+		manager,
+	)
+	usage := provider.Usage{
+		PromptTokens:     160, // 10 uncached + 50 cache read + 100 cache write
+		CompletionTokens: 10,
+		TotalTokens:      170,
+		PromptTokensDetails: &provider.PromptTokensDetails{
+			CachedTokens:        50,
+			CacheCreationTokens: 100,
+		},
+	}
+	const wantUSD = (10*3.0 + 50*0.3 + 100*3.75 + 10*15.0) / 1_000_000
+
+	usd, known := handler.chatCostUSD("anthropic", "claude-sonnet-4-6", usage)
+	if !known {
+		t.Fatal("cache-write pricing reported as unknown")
+	}
+	if diff := usd - wantUSD; diff > 1e-12 || diff < -1e-12 {
+		t.Errorf("non-stream cost = %v, want %v", usd, wantUSD)
+	}
+
+	tokens, streamUSD := handler.finishStreamBudget("tenant", nil, true, usage, "claude-sonnet-4-6", 1, 0, "anthropic")
+	if tokens != 170 {
+		t.Errorf("stream tokens = %d, want 170", tokens)
+	}
+	if diff := streamUSD - wantUSD; diff > 1e-12 || diff < -1e-12 {
+		t.Errorf("stream cost = %v, want %v", streamUSD, wantUSD)
 	}
 }

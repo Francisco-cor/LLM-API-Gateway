@@ -30,6 +30,9 @@ type Registry struct {
 	weighted        map[string][]weightedEntry
 	weightedPattern []weightedPatternEntry
 	patterns        []patternEntry
+	// exactModels indexes each provider's configured non-pattern models so
+	// MetricModel can distinguish an exact model from a client-supplied name.
+	exactModels map[string]map[string]struct{}
 	// capabilities is keyed by provider name. A missing table means the
 	// provider has no capability metadata and requests are not gated.
 	capabilities map[string]capability.Table
@@ -85,6 +88,7 @@ func NewRegistryWithCapabilities(providers []provider.Provider, aliases map[stri
 		byModel:      make(map[string]provider.Provider),
 		aliases:      cloneAliases(aliases),
 		weighted:     make(map[string][]weightedEntry),
+		exactModels:  make(map[string]map[string]struct{}),
 		capabilities: tables,
 		rnd:          rand.New(rand.NewSource(42)), // deterministic seed for tests; overwritten with time-based in production via SetRandSeed
 	}
@@ -104,6 +108,12 @@ func NewRegistryWithCapabilities(providers []provider.Provider, aliases map[stri
 			} else {
 				// keep last provider for exact map (backward compat)
 				r.byModel[model] = p
+				exact := r.exactModels[p.Name()]
+				if exact == nil {
+					exact = make(map[string]struct{})
+					r.exactModels[p.Name()] = exact
+				}
+				exact[model] = struct{}{}
 			}
 		}
 	}
@@ -315,6 +325,45 @@ func (r *Registry) ResolveForChat(model string, reqs capability.Requirements) (p
 	return nil, fmt.Errorf("%w: model %q", provider.ErrNoProvider, model)
 }
 
+// MetricModel returns the bounded model label used for cost metrics. The
+// caller-supplied model can be an arbitrary string that matches a glob, so this
+// maps it back to configuration: exact models configured for the provider are
+// returned as-is, a model matched by a configured pattern returns that pattern,
+// and anything unmatched collapses to "other". Ledger rows and logs keep the
+// real effective model; this is only for metric cardinality.
+func (r *Registry) MetricModel(providerName, model string) string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if exact, ok := r.exactModels[providerName]; ok {
+		if _, ok := exact[model]; ok {
+			return model
+		}
+	}
+	if entries, ok := r.weighted[model]; ok {
+		for _, entry := range entries {
+			if entry.provider.Name() == providerName {
+				return model
+			}
+		}
+	}
+	for _, entry := range r.patterns {
+		if entry.provider.Name() == providerName && r.matchesPattern(entry, model) {
+			return entry.pattern
+		}
+	}
+	for _, entry := range r.weightedPattern {
+		if !r.weightedPatternMatches(entry, model) {
+			continue
+		}
+		for _, weighted := range entry.entries {
+			if weighted.provider.Name() == providerName {
+				return entry.key
+			}
+		}
+	}
+	return "other"
+}
+
 func (r *Registry) weightedPatternMatches(wp weightedPatternEntry, model string) bool {
 	if wp.regex != nil {
 		return wp.regex.MatchString(model)
@@ -442,6 +491,7 @@ func (r *Registry) ReloadWithCapabilities(providers []provider.Provider, aliases
 	r.weighted = newR.weighted
 	r.weightedPattern = newR.weightedPattern
 	r.patterns = newR.patterns
+	r.exactModels = newR.exactModels
 	r.capabilities = newR.capabilities
 }
 

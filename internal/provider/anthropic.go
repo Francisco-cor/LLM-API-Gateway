@@ -182,7 +182,7 @@ func (a *Anthropic) SendStream(ctx context.Context, req ChatRequest) (<-chan Str
 		created := time.Now().Unix()
 		messageID := translate.NewResponseID("anthropic")
 		includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
-		promptTokens, completionTokens, cachedTokens := 0, 0, 0
+		promptTokens, completionTokens, cachedTokens, cacheCreationTokens := 0, 0, 0, 0
 		type toolBlock struct {
 			id      string
 			name    string
@@ -208,8 +208,11 @@ func (a *Anthropic) SendStream(ctx context.Context, req ChatRequest) (<-chan Str
 				CompletionTokens: completionTokens,
 				TotalTokens:      promptTokens + completionTokens,
 			}
-			if cachedTokens > 0 {
-				usage.PromptTokensDetails = &PromptTokensDetails{CachedTokens: cachedTokens}
+			if cachedTokens > 0 || cacheCreationTokens > 0 {
+				usage.PromptTokensDetails = &PromptTokensDetails{
+					CachedTokens:        cachedTokens,
+					CacheCreationTokens: cacheCreationTokens,
+				}
 			}
 			return emit(StreamChunk{
 				ID:      messageID,
@@ -290,6 +293,7 @@ func (a *Anthropic) SendStream(ctx context.Context, req ChatRequest) (<-chan Str
 						evt.Message.Usage.CacheCreationInputTokens +
 						evt.Message.Usage.CacheReadInputTokens
 					cachedTokens = evt.Message.Usage.CacheReadInputTokens
+					cacheCreationTokens = evt.Message.Usage.CacheCreationInputTokens
 				}
 			case "content_block_start":
 				var evt struct {

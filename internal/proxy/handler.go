@@ -590,7 +590,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.budgetMgr != nil {
 		var pricingKnown bool
 		actualUSD, pricingKnown = h.chatCostUSD(providerName, effectiveModel, resp.Usage)
-		metrics.ObserveCost(providerName, effectiveModel, actualUSD, pricingKnown)
+		metrics.ObserveCost(providerName, h.registry.MetricModel(providerName, effectiveModel), actualUSD, pricingKnown)
 		if budgetReservation != nil {
 			if err := budgetReservation.CommitWithRetry(resp.Usage.TotalTokens, actualUSD, 3); err != nil {
 				h.log.Warn("budget adjustment exceeded estimate", "tenant", tenantID, "error", err)
@@ -801,8 +801,10 @@ func (h *Handler) finishStreamBudget(tenantID string, reservation *budget.Reserv
 	return tokens, usd
 }
 
-// chatCostUSD prices chat usage, splitting provider cache hits out of the
-// prompt so they are billed at the cache rate when the catalog defines one.
+// chatCostUSD prices chat usage, splitting provider cache reads and writes out
+// of the prompt so they are billed at their catalog rates when defined.
+// pricing.splitCacheTokens clamps the split to the prompt, so malformed
+// provider details cannot underflow the uncached count.
 func (h *Handler) chatCostUSD(providerName, model string, usage provider.Usage) (float64, bool) {
 	if h.budgetMgr == nil {
 		return 0, false
@@ -814,14 +816,12 @@ func (h *Handler) chatCostUSD(providerName, model string, usage provider.Usage) 
 			prompt = 0
 		}
 	}
-	cached := 0
+	cached, created := 0, 0
 	if usage.PromptTokensDetails != nil {
 		cached = usage.PromptTokensDetails.CachedTokens
+		created = usage.PromptTokensDetails.CacheCreationTokens
 	}
-	if cached > prompt {
-		cached = prompt
-	}
-	estimate, err := h.budgetMgr.CostForChatWithCacheTokens(providerName, model, prompt, usage.CompletionTokens, cached, 0)
+	estimate, err := h.budgetMgr.CostForChatWithCacheTokens(providerName, model, prompt, usage.CompletionTokens, cached, created)
 	if err != nil {
 		h.log.Warn("provider/model price unavailable; using fallback estimate", "provider", providerName, "model", model, "error", err)
 		return h.budgetMgr.CostForTokens(usage.TotalTokens), false
@@ -918,7 +918,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 			metrics.ObserveTokens(session.provider.Name(), usage.PromptTokens, usage.CompletionTokens)
 			if h.budgetMgr != nil {
 				usd, known := h.chatCostUSD(session.provider.Name(), effectiveModel, usage)
-				metrics.ObserveCost(session.provider.Name(), effectiveModel, usd, known)
+				metrics.ObserveCost(session.provider.Name(), h.registry.MetricModel(session.provider.Name(), effectiveModel), usd, known)
 			}
 		}
 	}()

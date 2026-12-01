@@ -245,6 +245,10 @@ type Usage struct {
 // report cached prompt tokens (Anthropic) expose them here.
 type PromptTokensDetails struct {
 	CachedTokens int `json:"cached_tokens,omitempty"`
+	// CacheCreationTokens is Anthropic's cache_creation_input_tokens. It is
+	// already included in PromptTokens and only feeds internal billing, so the
+	// json:"-" keeps it out of the OpenAI-compatible wire format.
+	CacheCreationTokens int `json:"-"`
 }
 
 // CompletionTokensDetails mirrors OpenAI's reasoning-token breakdown.

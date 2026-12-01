@@ -206,6 +206,9 @@ func TestAnthropicStreamFixtures(t *testing.T) {
 	if usage.PromptTokensDetails == nil || usage.PromptTokensDetails.CachedTokens != 3 {
 		t.Errorf("cached tokens = %+v", usage.PromptTokensDetails)
 	}
+	if usage.PromptTokensDetails == nil || usage.PromptTokensDetails.CacheCreationTokens != 5 {
+		t.Errorf("cache creation tokens = %+v, want 5", usage.PromptTokensDetails)
+	}
 	if got[4].Choices == nil || len(got[4].Choices) != 0 {
 		t.Errorf("usage chunk choices = %#v, want empty slice", got[4].Choices)
 	}
