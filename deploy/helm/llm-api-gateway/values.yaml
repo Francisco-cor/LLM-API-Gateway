@@ -87,6 +87,9 @@ secretEnv:
   GATEWAY_API_KEY: gateway-api-key
   ADMIN_API_KEY: admin-api-key
   REDIS_URL: redis-url
+  # Optional: reference it from config.server as `metrics_token: ${METRICS_TOKEN}`
+  # to require a bearer token on /metrics.
+  METRICS_TOKEN: metrics-token
 
 extraEnv: []
 #  - name: OTEL_EXPORTER_OTLP_ENDPOINT
@@ -284,6 +287,12 @@ serviceMonitor:
   # Appended after the job relabeling above, so a job override here wins.
   relabelings: []
   metricRelabelings: []
+  # Optional: require a bearer token when Prometheus scrapes /metrics. Set
+  # this to the Secret/key holding the same value as server.metrics_token; the
+  # template then renders the ServiceMonitor `authorization` block.
+  bearerTokenSecret: {}
+  #  name: <secret>
+  #  key: metrics-token
 
 # Renders deploy/prometheus/rules/gateway.yaml as a PrometheusRule
 # (monitoring.coreos.com/v1). Requires the Prometheus Operator CRD; disabled by

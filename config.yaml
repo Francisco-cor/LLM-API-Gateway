@@ -24,6 +24,8 @@ server:
   # pod IP and its 429 buckets. Example for ingress-nginx pod CIDRs:
   # trusted_proxies: ["10.244.0.0/16", "10.245.0.0/16"]
   trusted_proxies: []
+  # Optional bearer token for GET /metrics (16..512 chars, no spaces); restart required.
+  # metrics_token: ${METRICS_TOKEN}
 
 providers:
   openai:

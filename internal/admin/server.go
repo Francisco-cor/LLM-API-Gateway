@@ -748,6 +748,9 @@ func redactConfig(cfg *config.Config) *config.Config {
 	if out.Auth.KeyPepper != "" {
 		out.Auth.KeyPepper = "***"
 	}
+	if out.Server.MetricsToken != "" {
+		out.Server.MetricsToken = "***"
+	}
 	// also redact auth keys
 	for i := range out.Auth.Keys {
 		if out.Auth.Keys[i].Key != "" {

@@ -16,6 +16,8 @@ data:
       # and its 429 buckets. Set to the ingress-nginx pod/service CIDR, e.g.:
       # trusted_proxies: ["10.244.0.0/16", "10.245.0.0/16"]
       trusted_proxies: []
+      # Optional scrape auth: requires a Secret value exported as METRICS_TOKEN.
+      # metrics_token: ${METRICS_TOKEN}
     providers:
       openai:
         api_key: ${OPENAI_API_KEY}
