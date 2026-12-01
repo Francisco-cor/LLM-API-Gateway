@@ -418,3 +418,28 @@ func TestLedgerReconciliationDefaultsAndBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestHedgeTimeoutDefaultAndValidation(t *testing.T) {
+	cfg, err := loadConfigYAML(t, "  foo:\n    api_key: test-key\n    base_url: https://llm.example/v1\n    models: [m]\n")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if got := cfg.Resilience.Hedge.Timeout; got != 60*time.Second {
+		t.Fatalf("default hedge timeout = %v, want 60s", got)
+	}
+
+	cfg.Resilience.Hedge.Timeout = -time.Second
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "resilience.hedge.timeout") {
+		t.Fatalf("negative hedge timeout error = %v", err)
+	}
+
+	cfg.Resilience.Hedge.Timeout = 11 * time.Minute
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "resilience.hedge.timeout") {
+		t.Fatalf("oversized hedge timeout error = %v", err)
+	}
+
+	cfg.Resilience.Hedge.Timeout = 10 * time.Minute
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("maximum hedge timeout rejected: %v", err)
+	}
+}

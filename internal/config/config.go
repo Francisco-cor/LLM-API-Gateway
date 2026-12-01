@@ -427,6 +427,10 @@ type CircuitConfig struct {
 type HedgeConfig struct {
 	Enabled bool          `yaml:"enabled"`
 	Delay   time.Duration `yaml:"delay"`
+	// Timeout bounds the whole hedged dispatch (both branches, including
+	// retries). It is independent from the retry backoff: a budget derived
+	// from retry.max_delay killed ordinary long completions.
+	Timeout time.Duration `yaml:"timeout"`
 }
 
 type CacheConfig struct {
@@ -734,6 +738,12 @@ func (c *Config) Validate() error {
 	if c.Resilience.Hedge.Delay > maxRetryDelay {
 		return fmt.Errorf("resilience.hedge.delay must be <= %s", maxRetryDelay)
 	}
+	if c.Resilience.Hedge.Timeout < 0 {
+		return fmt.Errorf("resilience.hedge.timeout must be >= 0 (0 means the built-in default)")
+	}
+	if c.Resilience.Hedge.Timeout > maxHedgeTimeout {
+		return fmt.Errorf("resilience.hedge.timeout must be <= %s", maxHedgeTimeout)
+	}
 	// model_aliases validation: aliases must point to existing providers via models map
 	for alias, targets := range c.ModelAliases {
 		if alias == "" {
@@ -1020,6 +1030,7 @@ const (
 	maxTokensPerMinute   = 1_000_000_000
 	maxRetryAttempts     = 10
 	maxRetryDelay        = 5 * time.Minute
+	maxHedgeTimeout      = 10 * time.Minute
 	maxCircuitThreshold  = 10_000
 	maxCacheEntries      = 1_000_000
 	maxCacheBytes        = int64(1) << 34 // 16 GiB
@@ -1257,6 +1268,9 @@ func setDefaults(cfg *Config) {
 	}
 	if cfg.Resilience.Hedge.Delay == 0 {
 		cfg.Resilience.Hedge.Delay = 300 * time.Millisecond
+	}
+	if cfg.Resilience.Hedge.Timeout == 0 {
+		cfg.Resilience.Hedge.Timeout = 60 * time.Second
 	}
 	if cfg.Cache.TTL == 0 {
 		cfg.Cache.TTL = 5 * time.Minute

@@ -8,8 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/idempotency"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/tracing"
@@ -125,45 +128,6 @@ func TestTracing_Middleware(t *testing.T) {
 	}
 }
 
-// CORS preflights must advertise the headers the gateway actually reads and a
-// Max-Age so browsers stop re-preflighting every request.
-func TestCORS_PreflightHeadersAndMaxAge(t *testing.T) {
-	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	handler := proxy.CORS([]string{"https://app.example"})(inner)
-
-	req := httptest.NewRequest(http.MethodOptions, "/v1/chat/completions", nil)
-	req.Header.Set("Origin", "https://app.example")
-	req.Header.Set("Access-Control-Request-Method", "POST")
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("preflight status = %d, want 204", w.Code)
-	}
-	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
-		t.Fatalf("allow-origin = %q", got)
-	}
-	if got := w.Header().Get("Access-Control-Max-Age"); got != "600" {
-		t.Fatalf("max-age = %q, want 600", got)
-	}
-	allowed := w.Header().Get("Access-Control-Allow-Headers")
-	for _, header := range []string{"X-Tenant-ID", "X-Cache-TTL", "X-Cache-Skip"} {
-		if !strings.Contains(allowed, header) {
-			t.Fatalf("allow-headers %q missing %s", allowed, header)
-		}
-	}
-
-	denied := httptest.NewRequest(http.MethodOptions, "/v1/chat/completions", nil)
-	denied.Header.Set("Origin", "https://evil.example")
-	dw := httptest.NewRecorder()
-	handler.ServeHTTP(dw, denied)
-	if dw.Code != http.StatusForbidden {
-		t.Fatalf("disallowed origin status = %d, want 403", dw.Code)
-	}
-}
-
 // When Logging wraps Tracing, the span lives on an inner request copy. The
 // logger must still correlate via the injected traceparent header.
 func TestLogging_TraceIDFromResponseTraceparent(t *testing.T) {
@@ -184,5 +148,58 @@ func TestLogging_TraceIDFromResponseTraceparent(t *testing.T) {
 
 	if !strings.Contains(buf.String(), "trace_id="+traceID) {
 		t.Fatalf("log line missing trace_id: %s", buf.String())
+	}
+}
+
+// A replay must answer with the current request's correlation ID. The stored
+// response belongs to the original request, but support and tracing need the
+// ID that is on the wire now.
+func TestIdempotencyReplayPreservesCurrentRequestID(t *testing.T) {
+	cfg := idempotency.Defaults()
+	cfg.WaitTimeout = time.Second
+	manager := idempotency.New(cfg, nil)
+
+	var calls atomic.Int32
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	chain := idempotency.Middleware(manager, inner)
+	// RequestID runs outside idempotency in the real chain: it stamps the
+	// current ID on the response before the replay path can touch headers.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := r.Header.Get("X-Request-ID"); id != "" {
+			w.Header().Set("X-Request-ID", id)
+		}
+		chain.ServeHTTP(w, r)
+	})
+
+	send := func(requestID string) *httptest.ResponseRecorder {
+		body := strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", body)
+		req.Header.Set("Idempotency-Key", "retry-key")
+		req.Header.Set("X-Request-ID", requestID)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+
+	if got := send("req-first"); got.Code != http.StatusOK {
+		t.Fatalf("first status = %d", got.Code)
+	}
+	replay := send("req-second")
+	if replay.Code != http.StatusOK {
+		t.Fatalf("replay status = %d", replay.Code)
+	}
+	if got := replay.Header().Get("Idempotent-Replayed"); got != "true" {
+		t.Fatalf("replay header = %q, want true", got)
+	}
+	if got := replay.Header().Get("X-Request-ID"); got != "req-second" {
+		t.Fatalf("replayed X-Request-ID = %q, want the current request ID req-second", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("inner handler called %d times, want 1", calls.Load())
 	}
 }

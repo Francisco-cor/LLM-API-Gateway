@@ -20,6 +20,8 @@ import (
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/ledger"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/pricing"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
@@ -228,6 +230,58 @@ func TestHandler_FallbackOnRetryableError(t *testing.T) {
 	}
 }
 
+// A fallback that cannot represent an OpenAI sampling hint is a fallback
+// problem. The primary's 503 must survive instead of being reported as a 400
+// unsupported_parameter, which tells the client its request is invalid.
+func TestHandler_FallbackTranslateErrorDoesNotMaskPrimaryOutage(t *testing.T) {
+	primary := &mockProvider{
+		name:   "openai",
+		models: []string{"gpt-4o"},
+		err: &provider.ProviderError{
+			ProviderName: "openai",
+			StatusCode:   http.StatusServiceUnavailable,
+			Message:      "upstream overloaded",
+			Retryable:    true,
+		},
+	}
+	// The Anthropic adapter rejects these hints in ToAnthropicStrict before
+	// any network call, so the URL never matters.
+	fallback := provider.NewAnthropic("test-key", "http://127.0.0.1:1", time.Second, []string{"claude-sonnet-4-6"})
+	registry := proxy.NewRegistryWithAliases(
+		[]provider.Provider{primary, fallback},
+		map[string][]string{"gpt-4o": {"claude-sonnet-4-6"}},
+	)
+	handler := proxy.NewHandlerWithResilience(registry, []string{"openai", "anthropic"}, discardLogger(),
+		resilience.RetryConfig{MaxAttempts: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+		resilience.DefaultCircuitConfig(),
+		struct {
+			Enabled bool
+			Delay   time.Duration
+			Timeout time.Duration
+		}{})
+
+	cases := map[string]string{
+		"seed":             `"seed":7`,
+		"presence_penalty": `"presence_penalty":0.5`,
+		"logprobs":         `"logprobs":true`,
+		"n":                `"n":2`,
+	}
+	for name, extra := range cases {
+		t.Run(name, func(t *testing.T) {
+			body := `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],` + extra + `}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader([]byte(body)))
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503 (primary outage), body: %s", w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), `"code":"provider_unavailable"`) {
+				t.Fatalf("error code missing provider_unavailable: %s", w.Body.String())
+			}
+		})
+	}
+}
+
 func TestHandler_NonRetryableErrorSkipsFallback(t *testing.T) {
 	primary := &mockProvider{
 		name:   "openai",
@@ -372,6 +426,80 @@ func TestHandler_StreamBudgetCommitsRealUsage(t *testing.T) {
 	}
 }
 
+// The fallback answers with a different model than the caller requested. Cost
+// and ledger settlement must use the effective model: pricing the requested
+// alias against the fallback provider is unknown and silently bills the flat
+// fallback rate.
+func TestHandler_CostsEffectiveFallbackModel(t *testing.T) {
+	primary := &mockProvider{
+		name:   "openai",
+		models: []string{"gpt-4o"},
+		err:    &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusInternalServerError, Message: "down", Retryable: true},
+	}
+	fallback := &mockProvider{
+		name:   "anthropic",
+		models: []string{"claude-sonnet-4-6"},
+		resp: provider.ChatResponse{
+			ID:    "fallback-priced",
+			Model: "claude-sonnet-4-6",
+			Usage: provider.Usage{PromptTokens: 1000, CompletionTokens: 500, TotalTokens: 1500},
+		},
+	}
+	catalog, err := pricing.NewCatalog([]pricing.Rule{{
+		Provider:                  "anthropic",
+		Model:                     "claude-sonnet-4-6",
+		InputPerMillionTokensUSD:  3,
+		OutputPerMillionTokensUSD: 15,
+	}}, 0, pricing.DefaultCurrency, "", pricing.UnknownUseFallback)
+	if err != nil {
+		t.Fatalf("build catalog: %v", err)
+	}
+	manager := budget.NewWithPricing(1_000_000, 100, 0, nil, catalog)
+	registry := proxy.NewRegistryWithAliases(
+		[]provider.Provider{primary, fallback},
+		map[string][]string{"gpt-4o": {"claude-sonnet-4-6"}},
+	)
+	handler := proxy.NewHandlerWithBudget(registry, []string{"openai", "anthropic"}, discardLogger(), manager)
+	sink := &recordingSink{}
+	writer := ledger.NewWriter(sink, discardLogger(), ledger.Options{
+		QueueSize:     8,
+		BatchSize:     1,
+		FlushInterval: 5 * time.Millisecond,
+		WriteTimeout:  time.Second,
+		MaxAttempts:   1,
+	})
+	handler.SetLedger(writer)
+
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("X-Gateway-Provider"); got != "anthropic" {
+		t.Fatalf("provider header = %q, want anthropic", got)
+	}
+	if err := writer.Close(context.Background()); err != nil {
+		t.Fatalf("close ledger writer: %v", err)
+	}
+
+	events := sink.snapshot()
+	if len(events) != 1 {
+		t.Fatalf("ledger events = %d, want 1", len(events))
+	}
+	event := events[0]
+	if event.Provider != "anthropic" || event.Model != "claude-sonnet-4-6" {
+		t.Fatalf("ledger provider/model = %q/%q, want anthropic/claude-sonnet-4-6", event.Provider, event.Model)
+	}
+	// 1000 input * 3/1M + 500 output * 15/1M. The requested gpt-4o alias has no
+	// price in this catalog, and the flat fallback rate is zero, so a mismatch
+	// here means the handler billed the requested model instead.
+	const wantUSD = 1000*3.0/1_000_000 + 500*15.0/1_000_000
+	if diff := event.CostUSD - wantUSD; diff > 1e-12 || diff < -1e-12 {
+		t.Fatalf("ledger cost = %v, want %v", event.CostUSD, wantUSD)
+	}
+}
+
 // A provider 4xx says nothing about provider health; it must not open the
 // circuit and starve the provider for later, valid requests.
 func TestHandler_ClientErrorsDoNotOpenCircuit(t *testing.T) {
@@ -434,6 +562,7 @@ func TestHandler_CacheTTLHeaderIsClamped(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{}, nil, nil, nil, false, c, time.Minute)
 	handler.SetCacheMaxTTL(2 * time.Minute)
 
@@ -464,6 +593,7 @@ func TestHandler_SingleflightCoalescesMisses(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{}, nil, nil, nil, false, c, time.Minute)
 
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"same"}]}`)
@@ -527,6 +657,7 @@ func TestHandler_HedgeDoesNotRetryAttemptedProviders(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{Enabled: true, Delay: 5 * time.Millisecond})
 
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
@@ -544,6 +675,68 @@ func TestHandler_HedgeDoesNotRetryAttemptedProviders(t *testing.T) {
 		t.Fatalf("providers called more than once (primary=%d loser=%d winner=%d): hedge loser was retried by fallback",
 			primary.calls.Load(), loser.calls.Load(), winner.calls.Load())
 	}
+}
+
+// The hedged race has its own request-scale budget. Deriving it from the retry
+// backoff (the old max_delay*2+5s) abandoned completions that were still
+// running normally and turned them into a 504.
+func TestHandler_HedgeTimeoutBudget(t *testing.T) {
+	const providerDelay = 6 * time.Second
+	primary := &countingProvider{
+		name:   "openai",
+		models: []string{"gpt-4o"},
+		err:    &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusInternalServerError, Message: "down", Retryable: true},
+	}
+	slow := func(name, model string) *countingProvider {
+		return &countingProvider{
+			name:   name,
+			models: []string{model},
+			delay:  providerDelay,
+			resp:   provider.ChatResponse{ID: name + "-slow", Model: model},
+		}
+	}
+	anthropic := slow("anthropic", "claude-sonnet-4-6")
+	gemini := slow("gemini", "gemini-pro")
+	registry := proxy.NewRegistryWithAliases(
+		[]provider.Provider{primary, anthropic, gemini},
+		map[string][]string{"gpt-4o": {"claude-sonnet-4-6", "gemini-pro"}},
+	)
+	newHandler := func(timeout time.Duration) *proxy.Handler {
+		return proxy.NewHandlerWithResilience(registry, []string{"openai", "anthropic", "gemini"}, discardLogger(),
+			resilience.RetryConfig{MaxAttempts: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+			resilience.DefaultCircuitConfig(),
+			struct {
+				Enabled bool
+				Delay   time.Duration
+				Timeout time.Duration
+			}{Enabled: true, Delay: time.Millisecond, Timeout: timeout})
+	}
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+
+	t.Run("budget below provider latency", func(t *testing.T) {
+		handler := newHandler(time.Second)
+		start := time.Now()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+		if w.Code != http.StatusGatewayTimeout {
+			t.Fatalf("status = %d, want 504: %s", w.Code, w.Body.String())
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("hedge timeout took %v, want about 1s", elapsed)
+		}
+	})
+
+	t.Run("budget above provider latency", func(t *testing.T) {
+		handler := newHandler(20 * time.Second)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("X-Gateway-Provider"); got != "anthropic" && got != "gemini" {
+			t.Fatalf("provider = %q, want a hedged fallback", got)
+		}
+	})
 }
 
 // getCountingCache exposes how many exact-cache lookups a request made. The
@@ -617,6 +810,7 @@ func TestHandler_SingleflightSurvivesLeaderCancel(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{}, nil, nil, nil, false, c, time.Minute)
 
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"same"}]}`)
@@ -717,6 +911,7 @@ func TestHandler_StreamPostChunkFailuresOpenCircuit(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{})
 
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`)
@@ -773,6 +968,7 @@ func TestHandler_CapabilityFallbackReleasesHalfOpenProbe(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{})
 
 	plain := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)

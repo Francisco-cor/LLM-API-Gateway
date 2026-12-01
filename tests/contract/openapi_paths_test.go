@@ -69,3 +69,52 @@ func TestOpenAPIPathsMatchGatewayRoutes(t *testing.T) {
 		_ = post
 	}
 }
+
+// The mux's plain-text 405 and the data plane's 500 are real responses; they
+// must stay in the contract, and the documented error types must match what
+// mapDispatchError actually emits.
+func TestOpenAPIDocumentsDataPlaneErrors(t *testing.T) {
+	raw, err := os.ReadFile("../../api/openapi.yaml")
+	if err != nil {
+		t.Fatalf("read spec: %v", err)
+	}
+	var spec map[string]any
+	if err := yaml.Unmarshal(raw, &spec); err != nil {
+		t.Fatalf("parse spec: %v", err)
+	}
+	paths, _ := spec["paths"].(map[string]any)
+	for _, route := range []string{"/v1/chat/completions", "/v1/embeddings"} {
+		post, _ := paths[route].(map[string]any)["post"].(map[string]any)
+		responses, _ := post["responses"].(map[string]any)
+		for _, status := range []string{"405", "500"} {
+			if _, ok := responses[status]; !ok {
+				t.Errorf("%s does not document %s", route, status)
+			}
+		}
+		notAllowed, _ := responses["405"].(map[string]any)["content"].(map[string]any)
+		if _, ok := notAllowed["text/plain"]; !ok {
+			t.Errorf("%s 405 must document the mux's plain-text body", route)
+		}
+	}
+
+	components, _ := spec["components"].(map[string]any)
+	responses, _ := components["responses"].(map[string]any)
+
+	notFound, _ := responses["ModelNotFound"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)
+	notFoundBody, _ := notFound["example"].(map[string]any)["error"].(map[string]any)
+	if got := notFoundBody["type"]; got != "invalid_request_error" {
+		t.Errorf("ModelNotFound example type = %v, want invalid_request_error", got)
+	}
+	if got := notFoundBody["code"]; got != "model_not_found" {
+		t.Errorf("ModelNotFound example code = %v, want model_not_found", got)
+	}
+
+	providerErr, _ := responses["ProviderError"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)
+	auth, _ := providerErr["examples"].(map[string]any)["auth"].(map[string]any)["value"].(map[string]any)["error"].(map[string]any)
+	if got := auth["type"]; got != "provider_error" {
+		t.Errorf("provider auth example type = %v, want provider_error", got)
+	}
+	if got := auth["code"]; got != "provider_auth_error" {
+		t.Errorf("provider auth example code = %v, want provider_auth_error", got)
+	}
+}
