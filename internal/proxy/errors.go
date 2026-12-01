@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/translate"
+	"github.com/Francisco-cor/portico/internal/capability"
+	"github.com/Francisco-cor/portico/internal/metrics"
+	"github.com/Francisco-cor/portico/internal/provider"
+	"github.com/Francisco-cor/portico/internal/translate"
 )
 
 // maxUpstreamErrorMessage bounds provider text echoed to clients. Upstream

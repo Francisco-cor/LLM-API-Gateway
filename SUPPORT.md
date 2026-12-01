@@ -12,7 +12,7 @@
 
 ## What to include in a bug report
 
-1. Gateway version (`./gateway -version`) and deployment method (Docker, Compose,
+1. Gateway version (`./portico -version`) and deployment method (Docker, Compose,
    Kubernetes, binary).
 2. The relevant configuration with **secrets removed** (provider keys, admin
    key, tenant keys, Redis URL credentials).

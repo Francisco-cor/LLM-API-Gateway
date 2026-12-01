@@ -9,7 +9,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
+	"github.com/Francisco-cor/portico/internal/metrics"
 )
 
 // BudgetUsage is the committed budget counter for one tenant and month.

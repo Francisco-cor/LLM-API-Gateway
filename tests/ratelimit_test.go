@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
+	"github.com/Francisco-cor/portico/internal/ratelimit"
 )
 
 func TestLimiter_AllowsBurstThenBlocks(t *testing.T) {

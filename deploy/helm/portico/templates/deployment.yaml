@@ -1,9 +1,9 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "llm-api-gateway.fullname" . }}
+  name: {{ include "portico.fullname" . }}
   labels:
-    {{- include "llm-api-gateway.labels" . | nindent 4 }}
+    {{- include "portico.labels" . | nindent 4 }}
 spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
@@ -14,7 +14,7 @@ spec:
     {{- toYaml .Values.strategy | nindent 4 }}
   selector:
     matchLabels:
-      {{- include "llm-api-gateway.selectorLabels" . | nindent 6 }}
+      {{- include "portico.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       {{- with .Values.podAnnotations }}
@@ -22,7 +22,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
-        {{- include "llm-api-gateway.selectorLabels" . | nindent 8 }}
+        {{- include "portico.selectorLabels" . | nindent 8 }}
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -31,7 +31,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      serviceAccountName: {{ include "llm-api-gateway.serviceAccountName" . }}
+      serviceAccountName: {{ include "portico.serviceAccountName" . }}
       automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with .Values.priorityClassName }}
@@ -56,12 +56,12 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
-        - name: gateway
-          image: {{ include "llm-api-gateway.image" . }}
+        - name: portico
+          image: {{ include "portico.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           # Override the image ENTRYPOINT so -config resolves to the mounted
           # ConfigMap instead of the config.yaml baked into the image.
-          command: ["./gateway"]
+          command: ["./portico"]
           args:
             - "-config"
             - "/app/config/config.yaml"
@@ -74,7 +74,7 @@ spec:
               protocol: TCP
           env:
             - name: GATEWAY_ENV
-              value: {{ .Values.gatewayEnv | quote }}
+              value: {{ .Values.porticoEnv | quote }}
             # Used by the multi-replica budget warning; HPA may change the
             # effective count after startup.
             - name: GATEWAY_REPLICAS
@@ -126,7 +126,7 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: {{ include "llm-api-gateway.configMapName" . }}
+            name: {{ include "portico.configMapName" . }}
         - name: tmp
           emptyDir: {}
         - name: cache

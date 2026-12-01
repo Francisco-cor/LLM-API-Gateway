@@ -18,6 +18,7 @@ mem.out
 .DS_Store
 *.swp
 /gateway
+/portico
 sbom*.json
 AUDITORIA_Y_PLAN.md
 deploy/k8s/secret.yaml

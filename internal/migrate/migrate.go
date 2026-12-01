@@ -12,7 +12,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/migrations"
+	"github.com/Francisco-cor/portico/migrations"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )

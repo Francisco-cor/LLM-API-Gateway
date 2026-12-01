@@ -1,10 +1,10 @@
 # Two profiles:
-#   dev (default): docker compose up            -> gateway (auth per config.yaml, admin on 8081)
-#   prod:          docker compose --profile prod up gateway-prod
-#                  (starts only gateway-prod plus its deps; requires the
+#   dev (default): docker compose up            -> portico (auth per config.yaml, admin on 8081)
+#   prod:          docker compose --profile prod up portico-prod
+#                  (starts only portico-prod plus its deps; requires the
 #                   variables below and never publishes admin/pprof)
 services:
-  gateway:
+  portico:
     build: .
     ports:
       - "8080:8080"
@@ -35,7 +35,7 @@ services:
       jaeger:
         condition: service_started
 
-  gateway-prod:
+  portico-prod:
     profiles: ["prod"]
     build: .
     ports:

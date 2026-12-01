@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/translate"
+	"github.com/Francisco-cor/portico/internal/translate"
 )
 
 const anthropicVersion = translate.AnthropicVersion

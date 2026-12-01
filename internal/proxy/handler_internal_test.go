@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/pricing"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
+	"github.com/Francisco-cor/portico/internal/budget"
+	"github.com/Francisco-cor/portico/internal/pricing"
+	"github.com/Francisco-cor/portico/internal/provider"
+	"github.com/Francisco-cor/portico/internal/resilience"
 )
 
 // stalledStreamProvider accepts the request and then never produces an event,

@@ -1,4 +1,4 @@
-# Plan de implementación — LLM-API-Gateway v1.3.0 (ronda 2026-12-01)
+# Plan de implementación — portico v1.3.0 (ronda 2026-12-01)
 
 **Base auditada:** `main` @ `e232acc` (v1.2.0) · **Objetivo:** cerrar los fallos de la segunda
 auditoría, endurecer el camino de identidad/dinero y dejar los gates de despliegue verificables.
@@ -54,7 +54,7 @@ pasada de verdad documental. Estimación: **~45-55 commits atómicos** en 9 rama
 Go no está instalado en el host. Todos los comandos se ejecutan en Docker con los cachés del repo:
 
 ```bash
-cd /mnt/ssd1tb/GitHub/LLM-API-Gateway
+cd /mnt/ssd1tb/GitHub/portico
 docker run --rm -v "$PWD":/src -w /src -u "$(id -u):$(id -g)" \
   -e HOME=/src/.tools -e GOPATH=/src/.tools/gopath -e GOMODCACHE=/src/.tools/gomodcache \
   -e GOCACHE=/src/.tools/gocache -e GOFLAGS=-buildvcs=false -e GOTOOLCHAIN=local \
@@ -83,7 +83,7 @@ Severidad: **P0** para release, **P1** bug serio/dinero/seguridad, **P2** mejora
 | H6 | P2 | observabilidad | Reglas filtran `job=~"gateway(-prod)?"`; el chart no renderiza `PrometheusRule` ni fija `jobLabel` → alertas inexistentes | `deploy/prometheus`, `deploy/helm` |
 | H7 | P2 | tracing | `resource.WithProcess()` aborta `Init` si el UID no está en `/etc/passwd`; tracing queda no-op | `internal/tracing/tracing.go` |
 | H8 | P2 | operación | `docker compose config/up` falla en clon limpio por variables `:?` del perfil prod; RUNBOOK no copia `.env` | `docker-compose.yaml`, `docs/RUNBOOK.md` |
-| H9 | P2 | seguridad | `/metrics` público en :8080 expone proveedores/modelos/costes | `cmd/gateway/main.go`, `internal/auth` |
+| H9 | P2 | seguridad | `/metrics` público en :8080 expone proveedores/modelos/costes | `cmd/portico/main.go`, `internal/auth` |
 | H10 | P2 | identidad | Con auth off, budget/ledger/idempotencia confían en `X-Tenant-ID`; rate limit cae a `Authorization` del cliente (buckets infinitos) | `proxy/*`, `idempotency` |
 | A6 | P3 | CORS | `proxy.CORS` duplicado y divergente del desplegado | `internal/proxy/middleware.go` |
 | A7 | P3 | idempotencia | El replay reescribe `X-Request-ID` con el de la petición original | `internal/idempotency/middleware.go` |
@@ -188,7 +188,7 @@ Cada rama parte de `main` **después** de mergear la fase anterior. Los worktree
 
 **Worktree:** `.worktrees/w2-dataplane` · **Archivos:** `internal/proxy/{handler,errors,middleware}.go`,
 `internal/idempotency/middleware.go`, `internal/config/config.go` (+ tests de config),
-`internal/resilience/{hedge,retry}.go` si hace falta, `cmd/gateway/{cors,main}.go`,
+`internal/resilience/{hedge,retry}.go` si hace falta, `cmd/portico/{cors,main}.go`,
 `api/openapi.yaml`, `tests/{handler,stream_usage,observability,config}_test.go`, `tests/contract/*`.
 
 - **A2:** distinguir cancelación del cliente (`ctx.Err() != nil`) de `firstCtx` vencido; convertir el
@@ -200,8 +200,8 @@ Cada rama parte de `main` **después** de mergear la fase anterior. Los worktree
   documentado), usado en `dispatchHedge` en lugar de `max_delay*2+5s`; tests de 1 s ⇒ 504 y 20 s ⇒ 200.
 - **A5:** `dispatch` devuelve `effectiveModel`; usarlo en `chatCostUSD`, `ObserveCost` y
   `ledger.Event.Model` (stream y no-stream coherentes). Log `model.effective`.
-- **A6:** una sola allowlist exportada `proxy.AllowedCORSHeaders`; `cmd/gateway/cors.go` la consume;
-  eliminar `proxy.CORS` (código muerto) y mover sus tests al CORS real en `cmd/gateway/main_test.go`.
+- **A6:** una sola allowlist exportada `proxy.AllowedCORSHeaders`; `cmd/portico/cors.go` la consume;
+  eliminar `proxy.CORS` (código muerto) y mover sus tests al CORS real en `cmd/portico/main_test.go`.
 - **A7:** excluir `X-Request-ID` de `skipHeader`; test de replay con IDs distintos.
 - **A8:** `SetCacheMaxTTL(0)` = sin tope (coherente con `cache.ClampTTL` y el comentario); el default se
   fija en el constructor. Test con `X-Cache-TTL: 100h`.
@@ -215,7 +215,7 @@ Cada rama parte de `main` **después** de mergear la fase anterior. Los worktree
 
 **Worktree:** `.worktrees/w2-ledger` · **Archivos:** `migrations/` (nueva migración),
 `internal/ledger/*`, `internal/ledger/*_test.go`, `tests/integration/ledger_test.go`,
-`internal/metrics/metrics.go` (solo si hace falta una etiqueta), `deploy/prometheus/rules/gateway.yaml`,
+`internal/metrics/metrics.go` (solo si hace falta una etiqueta), `deploy/prometheus/rules/portico.yaml`,
 `docs/RUNBOOK.md` §4.12/§4.14.
 
 - **H2:** nueva migración que elimina `usage_events_idempotency_idx`; la idempotencia de escritura queda
@@ -290,7 +290,7 @@ tests de translate/provider/pricing/handler.
 
 **Worktree:** `.worktrees/w4-auth` · **Archivos:** `internal/auth/middleware.go`,
 `internal/admin/server.go`, `config.yaml`, `config.prod.yaml`, `config.dev.yaml` (comentarios),
-`deploy/k8s/{configmap,networkpolicy}.yaml`, `deploy/helm/llm-api-gateway/{values.yaml,NOTES.txt}`,
+`deploy/k8s/{configmap,networkpolicy}.yaml`, `deploy/helm/portico/{values.yaml,NOTES.txt}`,
 `docs/{RUNBOOK,SECURITY,ARCHITECTURE}.md`, `tests/auth_test.go`, `tests/admin_test.go`.
 
 - **H1:** mover la comprobación de bloqueo **después** de validar la credencial: una key válida nunca
@@ -312,7 +312,7 @@ tests de translate/provider/pricing/handler.
 #### 4B. `fix/control-security` — H9 + H14
 
 **Worktree:** `.worktrees/w4-control` · **Archivos:** `internal/config/config.go` (+tests),
-`cmd/gateway/main.go` (+tests), `internal/proxy/` (middleware de auth de métricas),
+`cmd/portico/main.go` (+tests), `internal/proxy/` (middleware de auth de métricas),
 `internal/controlplane/controlplane.go`, `tests/integration/controlplane_test.go`,
 `deploy/helm/**` (values/servicemonitor/config), `deploy/k8s/configmap.yaml`,
 `docs/{RUNBOOK,SECURITY}.md`.
@@ -342,7 +342,7 @@ ARCHITECTURE,PROVIDERS}.md`, `api/openapi.yaml` (versión), `CHANGELOG.md`, `VER
   `10 métricas` → recuento real; "8 direct modules" → real; sección "not implemented" del README.
 - ROADMAP: matriz de madurez al día (control plane, ledger, dashboards/alertas, cobertura 66.7 %,
   métricas, Helm) y ronda marcada; mover a "cerrado" lo cerrado.
-- RUNBOOK: alertas reales de `deploy/prometheus/rules/gateway.yaml` (job/expr/nombres), métricas de
+- RUNBOOK: alertas reales de `deploy/prometheus/rules/portico.yaml` (job/expr/nombres), métricas de
   ledger/dead-letter, trusted proxies, metrics token, admin loopback, compose quickstart.
 - SECURITY: modelo de amenazas actualizado (control plane Postgres, audit, rotación, metrics token,
   trusted proxies, identidad anónima).

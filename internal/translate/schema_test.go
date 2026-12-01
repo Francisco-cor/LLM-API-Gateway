@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/types"
+	"github.com/Francisco-cor/portico/internal/types"
 )
 
 func sanitizeForTest(t *testing.T, schema map[string]any) map[string]any {

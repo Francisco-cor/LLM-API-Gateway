@@ -1,5 +1,5 @@
 # Groq — merge this block into config.yaml or run with
-#   GROQ_API_KEY=... ./bin/gateway -config examples/configs/groq.yaml
+#   GROQ_API_KEY=... ./bin/portico -config examples/configs/groq.yaml
 server:
   port: 8080
 

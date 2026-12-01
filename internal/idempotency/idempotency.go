@@ -23,8 +23,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/redisstore"
+	"github.com/Francisco-cor/portico/internal/cache"
+	"github.com/Francisco-cor/portico/internal/redisstore"
 )
 
 // Outcome is the result of Begin.

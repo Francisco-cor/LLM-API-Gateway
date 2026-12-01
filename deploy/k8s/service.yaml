@@ -1,12 +1,12 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: llm-api-gateway
+  name: portico
   labels:
-    app: llm-api-gateway
+    app: portico
 spec:
   selector:
-    app: llm-api-gateway
+    app: portico
   ports:
     - name: http
       port: 80
@@ -19,7 +19,7 @@ spec:
   type: ClusterIP
 # The admin API intentionally has no Service in this base: configmap.yaml binds
 # it to 127.0.0.1, so a ClusterIP would have no listener. Use
-#   kubectl -n llm-gateway port-forward deploy/llm-api-gateway 8081:8081
+#   kubectl -n portico port-forward deploy/portico 8081:8081
 # for operations. If you change admin.bind_address to 0.0.0.0, add your own
 # Service plus the admin NetworkPolicy rule (networkpolicy.yaml), which only
-# admits namespaces labeled llm-gateway.io/role=operations.
+# admits namespaces labeled portico.io/role=operations.

@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/idempotency"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/tracing"
+	"github.com/Francisco-cor/portico/internal/idempotency"
+	"github.com/Francisco-cor/portico/internal/provider"
+	"github.com/Francisco-cor/portico/internal/proxy"
+	"github.com/Francisco-cor/portico/internal/tracing"
 )
 
 func TestMetrics_Middleware(t *testing.T) {

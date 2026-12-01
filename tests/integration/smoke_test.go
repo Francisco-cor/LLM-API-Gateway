@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/auth"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
+	"github.com/Francisco-cor/portico/internal/auth"
+	"github.com/Francisco-cor/portico/internal/config"
+	"github.com/Francisco-cor/portico/internal/provider"
+	"github.com/Francisco-cor/portico/internal/proxy"
+	"github.com/Francisco-cor/portico/internal/resilience"
 )
 
 const (

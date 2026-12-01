@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
+	"github.com/Francisco-cor/portico/internal/metrics"
 	dto "github.com/prometheus/client_model/go"
 )
 

@@ -2,11 +2,11 @@
 Chart name and fullname. Both are truncated to the Kubernetes name limit and
 derive from the release, never from a hard-coded namespace.
 */}}
-{{- define "llm-api-gateway.name" -}}
+{{- define "portico.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
-{{- define "llm-api-gateway.fullname" -}}
+{{- define "portico.fullname" -}}
 {{- if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
 {{- else }}
@@ -23,19 +23,19 @@ derive from the release, never from a hard-coded namespace.
 Common labels. Selector labels are kept separate because Deployment and
 Service selectors are immutable.
 */}}
-{{- define "llm-api-gateway.labels" -}}
+{{- define "portico.labels" -}}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-{{ include "llm-api-gateway.selectorLabels" . }}
+{{ include "portico.selectorLabels" . }}
 {{- if .Chart.AppVersion }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- end }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
-app.kubernetes.io/part-of: llm-api-gateway
+app.kubernetes.io/part-of: portico
 app.kubernetes.io/component: gateway
 {{- end }}
 
-{{- define "llm-api-gateway.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "llm-api-gateway.name" . }}
+{{- define "portico.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "portico.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
@@ -43,7 +43,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 OCI repository names are lowercase. Catch the release-breaking uppercase
 GHCR reference before a bad manifest reaches a cluster.
 */}}
-{{- define "llm-api-gateway.image" -}}
+{{- define "portico.image" -}}
 {{- if ne .Values.image.repository (lower .Values.image.repository) }}
 {{- fail "image.repository must be lowercase (OCI/GHCR rejects uppercase repository names)" }}
 {{- end }}
@@ -54,18 +54,18 @@ GHCR reference before a bad manifest reaches a cluster.
 {{- end }}
 {{- end }}
 
-{{- define "llm-api-gateway.serviceAccountName" -}}
+{{- define "portico.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create }}
-{{- default (include "llm-api-gateway.fullname" .) .Values.serviceAccount.name }}
+{{- default (include "portico.fullname" .) .Values.serviceAccount.name }}
 {{- else }}
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
 
-{{- define "llm-api-gateway.configMapName" -}}
-{{- printf "%s-config" (include "llm-api-gateway.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- define "portico.configMapName" -}}
+{{- printf "%s-config" (include "portico.fullname" .) | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
-{{- define "llm-api-gateway.adminServiceName" -}}
-{{- printf "%s-admin" (include "llm-api-gateway.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- define "portico.adminServiceName" -}}
+{{- printf "%s-admin" (include "portico.fullname" .) | trunc 63 | trimSuffix "-" }}
 {{- end }}

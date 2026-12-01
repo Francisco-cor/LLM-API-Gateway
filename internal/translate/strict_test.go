@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/types"
+	"github.com/Francisco-cor/portico/internal/types"
 )
 
 func TestAnthropicStrictMessagesAndParameters(t *testing.T) {

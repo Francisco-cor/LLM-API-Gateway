@@ -18,27 +18,27 @@ COPY . .
 
 ARG VERSION=dev
 ARG COMMIT=unknown
-# Inject the same metadata that lands in the OCI labels so `gateway -version`
+# Inject the same metadata that lands in the OCI labels so `portico -version`
 # and startup logs can identify the exact build. -trimpath keeps paths out.
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     go build -trimpath -buildvcs=false \
-      -ldflags="-s -w -buildid= -X github.com/Francisco-cor/LLM-API-Gateway/internal/version.Version=${VERSION} -X github.com/Francisco-cor/LLM-API-Gateway/internal/version.Commit=${COMMIT}" \
-      -o /out/gateway ./cmd/gateway
+      -ldflags="-s -w -buildid= -X github.com/Francisco-cor/portico/internal/version.Version=${VERSION} -X github.com/Francisco-cor/portico/internal/version.Commit=${COMMIT}" \
+      -o /out/portico ./cmd/portico
 
 FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 ARG VERSION=dev
 ARG COMMIT=unknown
-LABEL org.opencontainers.image.title="llm-api-gateway" \
+LABEL org.opencontainers.image.title="portico" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${COMMIT}"
 
 RUN apk --no-cache add ca-certificates
 WORKDIR /app
 RUN addgroup -S -g 65532 appgroup && adduser -S -u 65532 -G appgroup appuser
-COPY --from=builder /out/gateway ./gateway
+COPY --from=builder /out/portico ./portico
 COPY config.yaml ./config.yaml
-RUN chown appuser:appgroup ./gateway ./config.yaml
+RUN chown appuser:appgroup ./portico ./config.yaml
 
 USER appuser
 EXPOSE 8080 8081
@@ -46,4 +46,4 @@ EXPOSE 8080 8081
 # while the gateway is not ready to serve traffic.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://127.0.0.1:8080/readyz || exit 1
-ENTRYPOINT ["./gateway", "-config", "config.yaml"]
+ENTRYPOINT ["./portico", "-config", "config.yaml"]

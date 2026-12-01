@@ -1,14 +1,14 @@
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: llm-api-gateway
+  name: portico
   labels:
-    app: llm-api-gateway
+    app: portico
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: llm-api-gateway
+    name: portico
   # Keep minReplicas >= PDB minAvailable so evictions can always make progress.
   minReplicas: 3
   maxReplicas: 10

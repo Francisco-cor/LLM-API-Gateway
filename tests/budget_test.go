@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
+	"github.com/Francisco-cor/portico/internal/budget"
 )
 
 func TestBudget_CheckAndRecord(t *testing.T) {

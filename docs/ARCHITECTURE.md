@@ -1,6 +1,6 @@
-# Architecture — LLM API Gateway
+# Architecture — Portico
 
-> **Version:** 1.3 · **Date:** 2026-12-01 · **Stack:** Go 1.26, `net/http`, `prometheus/client_golang`, `go-redis/v9`, `pgx/v5`, OpenTelemetry, `yaml.v3`
+> **Version:** 1.4 · **Date:** 2026-12-01 · **Stack:** Go 1.26, `net/http`, `prometheus/client_golang`, `go-redis/v9`, `pgx/v5`, OpenTelemetry, `yaml.v3`
 > This doc follows C4: Context → Container → Component. It describes what the code does today, including its limits.
 
 ---
@@ -9,10 +9,10 @@
 
 ```mermaid
 C4Context
-    title LLM API Gateway — System Context
+    title Portico — System Context
 
     Person(dev, "Developer / App", "Uses an OpenAI SDK or curl")
-    System(gw, "LLM API Gateway", "OpenAI-compatible endpoint, routing, fallback, limits, cache, observability")
+    System(gw, "Portico", "OpenAI-compatible endpoint, routing, fallback, limits, cache, observability")
     System_Ext(openai, "OpenAI API", "chat/completions, embeddings, models")
     System_Ext(anthropic, "Anthropic API", "Messages API")
     System_Ext(gemini, "Gemini API", "generateContent, embedContent")
@@ -74,7 +74,7 @@ flowchart TB
 
 | Listener | Port | Handler | Notes |
 |---|---|---|---|
-| Gateway | `8080` | `cmd/gateway/main.go`; `http.Server` with `ReadHeaderTimeout 5s`, `IdleTimeout 120s` | `/v1/*`, `/health*`, `/livez`, `/readyz`, `/metrics` |
+| Gateway | `8080` | `cmd/portico/main.go`; `http.Server` with `ReadHeaderTimeout 5s`, `IdleTimeout 120s` | `/v1/*`, `/health*`, `/livez`, `/readyz`, `/metrics` |
 | Admin | `8081`, bind `127.0.0.1` by default | `internal/admin/server.go` | `/admin/*`; pprof routes only when `admin.pprof_enabled: true` |
 | pprof | **same admin listener** | `net/http/pprof` handlers mounted in the admin mux | No separate `:6060`; off by default; admin auth applies |
 | Redis | `6379` | `go-redis/v9` behind `internal/redisstore` | Optional; rate limit falls back local, budget fails closed, cache misses |
@@ -88,7 +88,7 @@ The Dockerfile exposes only `8080` (data plane) and `8081` (admin); nothing list
 
 ```mermaid
 flowchart LR
-    subgraph cmd/gateway
+    subgraph cmd/portico
         Main["main.go<br/>buildProviders · discoverModels · weighted<br/>applyConfig · servers"]
     end
     subgraph proxy
@@ -159,7 +159,7 @@ flowchart LR
 
 | Path | Responsibility | Notable limits |
 |---|---|---|
-| `cmd/gateway/main.go` | Wiring, flags (`-config`, `-strict`), `applyConfig` (the single reload path), servers, drain | Provider adapters are still hardcoded in `buildProviders` |
+| `cmd/portico/main.go` | Wiring, flags (`-config`, `-strict`), `applyConfig` (the single reload path), servers, drain | Provider adapters are still hardcoded in `buildProviders` |
 | `internal/proxy` | HTTP handlers, routing, streaming, cache single-flight, error mapping, middleware | Data plane tolerates unknown JSON; control plane is strict |
 | `internal/provider` | OpenAI/Anthropic/Gemini adapters, configurable OpenAI-compatible adapter, per-provider transport with DNS pinning/redirect refusal, SSE decoding and idle guard | Native adapters still translate through the OpenAI pivot |
 | `internal/translate` | OpenAI pivot ↔ native request/response/tools/errors | `unsupported_parameter` is surfaced as 400 with `param` |
@@ -309,21 +309,21 @@ Streams have no retry, no hedge, no cache and no resume. A mid-stream cut cannot
 
 ## 7. Deployment
 
-`deploy/k8s/` contains raw example manifests; `deploy/helm/llm-api-gateway` is the production chart:
+`deploy/k8s/` contains raw example manifests; `deploy/helm/portico` is the production chart:
 
 - `deployment.yaml`: 3 replicas, RollingUpdate, `terminationGracePeriodSeconds: 45`, probes `/livez` (10 s), `/readyz` (5 s), `/health` (startup), requests `500m/256Mi`, limits `1000m/512Mi`, `readOnlyRootFilesystem`, `runAsNonRoot: 65532`, dropped capabilities, `automountServiceAccountToken: false`, seccomp `RuntimeDefault` and a hostname `topologySpreadConstraint`.
 - `serviceaccount.yaml`: dedicated SA with the token not mounted.
-- `networkpolicy.yaml`: default-deny plus explicit ingress (ingress-nginx → 8080, monitoring → 8080, namespaces labeled `llm-gateway.io/role=operations` → 8081) and egress (DNS, Redis 6379, HTTPS 443 excluding RFC1918, OTLP 4317).
+- `networkpolicy.yaml`: default-deny plus explicit ingress (ingress-nginx → 8080, monitoring → 8080, namespaces labeled `portico.io/role=operations` → 8081) and egress (DNS, Redis 6379, HTTPS 443 excluding RFC1918, OTLP 4317).
 - `hpa.yaml`: 3 → 10 replicas, CPU 70 %, memory 80 %.
 - `pdb.yaml`: `minAvailable: 2`.
 - `service.yaml`: HTTP 80 → 8080; no admin Service (the admin binds loopback and is reached with `kubectl port-forward`).
 - `servicemonitor.yaml`: scrapes `/metrics` on 8080 every 15 s.
-- `namespace.yaml`: creates `llm-gateway` with the `llm-gateway.io/role: operations` label; `kustomization.yaml` sets `namespace: llm-gateway` for every resource.
+- `namespace.yaml`: creates `portico` with the `portico.io/role: operations` label; `kustomization.yaml` sets `namespace: portico` for every resource.
 - `configmap.yaml`: production profile with auth and budget, `redis_url: ${REDIS_URL}`, `admin.bind_address: 127.0.0.1`, pprof off. The Deployment sets `GATEWAY_ENV=prod` (strict validation) and `GATEWAY_REPLICAS=3`.
 
-Compose also ships a `prod` profile (`docker compose --profile prod up gateway-prod`): it mounts `config.prod.yaml`, sets `GATEWAY_ENV=prod`/`GATEWAY_REPLICAS`, runs read-only with a `/tmp` tmpfs, publishes only 8080, and requires the provider, gateway, admin and Redis variables. Release tags build `linux/amd64` + `linux/arm64`, publish an SPDX SBOM, and sign the image digest with cosign keyless.
+Compose also ships a `prod` profile (`docker compose --profile prod up portico-prod`): it mounts `config.prod.yaml`, sets `GATEWAY_ENV=prod`/`GATEWAY_REPLICAS`, runs read-only with a `/tmp` tmpfs, publishes only 8080, and requires the provider, gateway, admin and Redis variables. Release tags build `linux/amd64` + `linux/arm64`, publish an SPDX SBOM, and sign the image digest with cosign keyless.
 
-The Helm chart renders probes, HPA/PDB, ServiceMonitor (pinning `job="gateway"`), NetworkPolicy, ServiceAccount and the PrometheusRule from `deploy/prometheus/rules/gateway.yaml`; the admin Service is off and `admin.bind_address` stays `127.0.0.1`, so operators use `kubectl port-forward`. The `llm-gateway` namespace is labeled `llm-gateway.io/role: operations` so the admin NetworkPolicy can select it. `make deploy-validate` checks `helm lint --strict`, `helm template` + kubeconform (5 chart resources and 10 raw manifests), `promtool` (23 rules), `docker compose config` for dev and prod, `actionlint` and `shellcheck`; CI runs the same gate. Docker base images are pinned by digest. There is no Terraform and no migration Job: migrations run at gateway startup under an advisory lock. The Dockerfile exposes only 8080/8081.
+The Helm chart renders probes, HPA/PDB, ServiceMonitor (pinning `job="portico"`), NetworkPolicy, ServiceAccount and the PrometheusRule from `deploy/prometheus/rules/portico.yaml`; the admin Service is off and `admin.bind_address` stays `127.0.0.1`, so operators use `kubectl port-forward`. The `portico` namespace is labeled `portico.io/role: operations` so the admin NetworkPolicy can select it. `make deploy-validate` checks `helm lint --strict`, `helm template` + kubeconform (5 chart resources and 10 raw manifests), `promtool` (23 rules), `docker compose config` for dev and prod, `actionlint` and `shellcheck`; CI runs the same gate. Docker base images are pinned by digest. There is no Terraform and no migration Job: migrations run at gateway startup under an advisory lock. The Dockerfile exposes only 8080/8081.
 
 ---
 

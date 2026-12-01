@@ -1,4 +1,4 @@
-# Default values for llm-api-gateway.
+# Default values for portico.
 #
 # The chart deploys a single gateway workload and never renders Secret data.
 # Point `existingSecret` at a Secret you manage (External Secrets, SOPS, Vault
@@ -10,7 +10,7 @@ fullnameOverride: ""
 replicaCount: 3
 
 image:
-  repository: ghcr.io/francisco-cor/llm-api-gateway
+  repository: ghcr.io/francisco-cor/portico
   # Defaults to .Chart.AppVersion when empty.
   tag: ""
   # When set, the chart uses repository@digest and ignores tag.
@@ -69,9 +69,10 @@ strategy:
     maxUnavailable: 1
     maxSurge: 1
 
-# GATEWAY_ENV=prod enables strict config validation. Set to "dev" only for a
+# GATEWAY_ENV=prod enables strict config validation. `porticoEnv` sets the
+# environment variable; the variable keeps its historical GATEWAY_ prefix. Set to "dev" only for a
 # throwaway install that intentionally runs without auth.
-gatewayEnv: prod
+porticoEnv: prod
 
 # Name of an existing Secret. The chart never renders Secret values.
 existingSecret: ""
@@ -97,7 +98,7 @@ extraEnv: []
 
 extraEnvFrom: []
 #  - secretRef:
-#      name: gateway-extra-secrets
+#      name: portico-extra-secrets
 
 # Inline gateway configuration. This uses the exact schema of config.prod.yaml:
 # values are rendered verbatim into config.yaml and hot-reloaded by the gateway
@@ -276,9 +277,10 @@ serviceMonitor:
   scrapeTimeout: 5s
   path: /metrics
   # Value pinned on the scraped series' `job` label via a relabeling. The
-  # shipped rules (deploy/prometheus/rules/gateway.yaml) filter on it, so change
-  # both sides together or the alerts silently never fire.
-  job: gateway
+  # shipped rules (deploy/prometheus/rules/portico.yaml) filter on it, so change
+  # both sides together or the alerts silently never fire. Legacy installs keep
+  # job="gateway"; the rules accept both.
+  job: portico
   labels: {}
   annotations: {}
   # Empty by default: the operator applies its own namespace selection. Set
@@ -294,7 +296,7 @@ serviceMonitor:
   #  name: <secret>
   #  key: metrics-token
 
-# Renders deploy/prometheus/rules/gateway.yaml as a PrometheusRule
+# Renders deploy/prometheus/rules/portico.yaml as a PrometheusRule
 # (monitoring.coreos.com/v1). Requires the Prometheus Operator CRD; disabled by
 # default so a plain `helm install` works on clusters without it.
 prometheusRule:
@@ -337,7 +339,7 @@ topologySpreadConstraints: []
 #    whenUnsatisfiable: ScheduleAnyway
 #    labelSelector:
 #      matchLabels:
-#        app.kubernetes.io/name: llm-api-gateway
+#        app.kubernetes.io/name: portico
 #        app.kubernetes.io/instance: RELEASE-NAME
 
 priorityClassName: ""

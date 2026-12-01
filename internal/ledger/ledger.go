@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
+	"github.com/Francisco-cor/portico/internal/metrics"
 )
 
 // Event is one provider-billed usage record. IDs are snapshots: the row must

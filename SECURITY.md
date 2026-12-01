@@ -4,7 +4,8 @@
 
 | Versión | Soportada | Notas |
 |---|---|---|
-| `1.3.x` | Sí | Línea actual (`v1.3.0`). |
+| `1.4.x` | Sí | Línea actual (`v1.4.0`, Portico). |
+| `1.3.x` | Best effort | Se pueden backportear fixes pequeños y de bajo riesgo. |
 | `1.2.x` | Best effort | Se pueden backportear fixes pequeños y de bajo riesgo. |
 | `1.1.x` | No | Actualiza a 1.3.x. |
 | `< 1.1` | No | Historial pre-release; actualiza. |

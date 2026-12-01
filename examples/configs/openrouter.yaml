@@ -9,7 +9,7 @@ providers:
     api_key: ${OPENROUTER_API_KEY}
     headers:
       HTTP-Referer: https://your-app.example
-      X-Title: llm-api-gateway
+      X-Title: portico
     models:
       - anthropic/claude-sonnet-4
       - openai/gpt-4o

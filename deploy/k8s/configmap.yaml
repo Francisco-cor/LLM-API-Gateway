@@ -1,9 +1,9 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: llm-gateway-config
+  name: portico-config
   labels:
-    app: llm-api-gateway
+    app: portico
 data:
   config.yaml: |
     server:
@@ -107,7 +107,7 @@ data:
       port: 8081
       # Loopback by default: the base kustomization ships no admin Service.
       # Operate it with:
-      #   kubectl -n llm-gateway port-forward deploy/llm-api-gateway 8081:8081
+      #   kubectl -n portico port-forward deploy/portico 8081:8081
       # To expose it on the cluster network, switch to 0.0.0.0 only together
       # with a NetworkPolicy (see networkpolicy.yaml) or an mTLS proxy that
       # restricts port 8081, and rotate the admin key.

@@ -2,9 +2,9 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "llm-api-gateway.adminServiceName" . }}
+  name: {{ include "portico.adminServiceName" . }}
   labels:
-    {{- include "llm-api-gateway.labels" . | nindent 4 }}
+    {{- include "portico.labels" . | nindent 4 }}
   {{- with .Values.admin.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -17,5 +17,5 @@ spec:
       targetPort: admin
       protocol: TCP
   selector:
-    {{- include "llm-api-gateway.selectorLabels" . | nindent 4 }}
+    {{- include "portico.selectorLabels" . | nindent 4 }}
 {{- end }}

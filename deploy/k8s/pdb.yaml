@@ -1,13 +1,13 @@
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: llm-api-gateway
+  name: portico
   labels:
-    app: llm-api-gateway
+    app: portico
 spec:
   # Coherent with HPA minReplicas=3: at least one pod can always be evicted
   # while two remain serving.
   minAvailable: 2
   selector:
     matchLabels:
-      app: llm-api-gateway
+      app: portico

@@ -49,7 +49,7 @@ linters:
         text: "G705"
       # TODO(go-owners): os.Exit before deferred tracing shutdown in main.
       - linters: [gocritic]
-        path: cmd/gateway/main\.go
+        path: cmd/portico/main\.go
         text: "exitAfterDefer"
       - linters: [staticcheck]
         path: internal/config/config\.go

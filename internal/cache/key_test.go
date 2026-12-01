@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/portico/internal/provider"
 )
 
 // TestChatRequestFieldChangesKey asserts that every response-shaping field of

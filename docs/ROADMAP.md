@@ -1,6 +1,6 @@
 # ROADMAP — de proyecto de entrevista a producto operable
 
-> **Estado:** documento vivo · **Última revisión:** 2026-12-01 · **Rama:** `docs/release-v1.3`
+> **Estado:** documento vivo · **Última revisión:** 2026-12-01 · **Rama:** `main`
 > **Alcance:** qué es hoy el gateway, qué le falta para operar como producto y en qué orden hacerlo.
 > Este documento es la fuente de verdad del plan. El README resume y enlaza aquí; no dupliques el backlog en otros sitios.
 
@@ -41,7 +41,7 @@ Niveles: **prototipo** (funciona en local, sin garantías), **beta** (usable con
 
 | Dimensión | Nivel | Evidencia verificable | Qué falta para profesional |
 |---|---|---|---|
-| Contrato HTTP OpenAI | **beta** | `POST /v1/chat/completions`, `/v1/embeddings`, `GET /v1/models`; contrato tolerante a campos desconocidos; `api/openapi.yaml` 1.3.0 con 405/500, `param`, `index`, usage details, `json_schema` e idempotencia; conformance con `openai` Python 3.51 y Node 7.57 en CI | Versionado de contrato; `/v1/responses`, audio, batches fuera de alcance |
+| Contrato HTTP OpenAI | **beta** | `POST /v1/chat/completions`, `/v1/embeddings`, `GET /v1/models`; contrato tolerante a campos desconocidos; `api/openapi.yaml` 1.4.0 con 405/500, `param`, `index`, usage details, `json_schema` e idempotencia; conformance con `openai` Python 3.51 y Node 7.57 en CI | Versionado de contrato; `/v1/responses`, audio, batches fuera de alcance |
 | Proveedores | **beta** | 3 adaptadores nativos, `type: openai-compatible`, 15 presets, Azure vía preset, backends locales sin key, capacidades por tipo/preset; salud por proveedor | Bedrock/Vertex nativos, fixtures de contrato por proveedor |
 | Routing | **beta** | exacto, glob/regex, `routing.weighted`, aliases, auto-discovery, capability registry con fallback restringido | Routing por coste, latencia y tenant; canary por cabecera; presupuesto de contexto |
 | Resiliencia | **beta alto** | retry 3× con jitter, circuit 5→30 s, hedge 300 ms (no-stream) con `resilience.hedge.timeout` (60 s por defecto), fallback antes del primer chunk SSE, timeout de primer chunk abre breaker y hace fallback (504 solo si todos expiran), error primario preservado frente a errores de traducción del fallback, streaming truncado honesto | Backpressure, bulkheads, timeouts por ruta, presupuesto de reintentos global, hedge en streaming |
@@ -52,10 +52,10 @@ Niveles: **prototipo** (funciona en local, sin garantías), **beta** (usable con
 | Caché | **beta** | exacta en memoria/Redis, `max_bytes`/`max_ttl` (`0` = sin tope), single-flight, namespace por identidad y forma, semántica opt-in con un solo embedding, stats Redis reales | Índice semántico compartido entre réplicas, invalidación, TTL por tenant, métricas de ahorro |
 | Observabilidad | **beta alto** | Prometheus con **23 familias** `gateway_*` (incl. TTFT/duración de stream, ledger y control plane), OTLP/gRPC, `slog` con `request_id`; `/metrics` con token bearer opcional (`server.metrics_token`); dashboards Grafana, 23 reglas Prometheus (10 recording + 13 alertas) versionadas, `PrometheusRule` en Helm y `job=gateway` fijado por relabel | SLOs medidos, latencia de upstream separada, presupuesto restante, alertmanager/e2e |
 | Seguridad | **beta alto** | auth Bearer con scopes fail-closed, admin fail-closed/ETag/audit/rotación, pprof opt-in, admin en loopback por defecto en K8s/Helm, pepper, throttle 401 que nunca bloquea una credencial válida, trusted proxies, strict mode, SSRF con validación DNS en dial, IP pinneada, redirects denegados y metadata siempre bloqueada, `/metrics` con token opcional, bases Docker pinneadas por digest | Secret manager, PII, mTLS, identidad de operador (SSO), cuotas/aislamiento e2e |
-| Despliegue | **beta** | Dockerfile multi-stage con digests, Helm chart de producción con PrometheusRule, manifiestos K8s con namespace `llm-gateway` etiquetado, SBOM+cosign, perfiles Compose, migraciones embebidas y `make deploy-validate` (helm/kubeconform/promtool/compose/actionlint/shellcheck) | Terraform, e2e en kind, rollback probado |
+| Despliegue | **beta** | Dockerfile multi-stage con digests, Helm chart de producción con PrometheusRule, manifiestos K8s con namespace `portico` etiquetado, SBOM+cosign, perfiles Compose, migraciones embebidas y `make deploy-validate` (helm/kubeconform/promtool/compose/actionlint/shellcheck) | Terraform, e2e en kind, rollback probado |
 | Calidad | **beta alto** | tests unitarios/contrato, `-race` en CI, gate de cobertura 65 % (**67.8 %**), govulncheck, golangci-lint v2 (0 issues), integración Redis+Postgres reales (`REQUIRE_REDIS=1`/`REQUIRE_POSTGRES=1`, 28 PASS/0 SKIP), e2e con upstream falso y conformance con SDKs oficiales Python/Node, `go mod tidy` gate | Pruebas de carga versionadas, caos de Redis/proveedor |
 | Rendimiento | **prototipo** | microbenchmarks medidos (2026-11-13, hardware/comando publicados); sin load test e2e | Arnés de carga con upstream falso, presupuesto de latencia y resultados publicados |
-| Documentación | **beta** | README, arquitectura, ADRs 001–005, runbook, seguridad, OpenAPI 1.3.0, roadmap y plan v1.3 | Guías de migración, troubleshooting probado, doc de API generada desde el contrato |
+| Documentación | **beta** | README, arquitectura, ADRs 001–005, runbook, seguridad, OpenAPI 1.4.0, roadmap y plan v1.3/v1.4 | Guías de migración, troubleshooting probado, doc de API generada desde el contrato |
 
 **Lectura:** el data plane, el control plane de claves y el ledger están en beta alto; el negocio (cuotas, configuración CRUD, UI y facturación) sigue pendiente. No tiene sentido añadir proveedores antes de resolver cuotas y configuración: se multiplicaría la superficie sin poder cobrar ni auditar.
 
@@ -161,7 +161,7 @@ Esfuerzo orientativo para una persona con dedicación parcial: **S** ≤ 3 días
 - Fixtures de contrato por proveedor y un test que garantice que un adaptador nuevo no rompe el contrato común.
 - Documentar qué campos OpenAI se ignoran en cada adaptador (p. ej. `logprobs`, `n`, `seed`).
 
-**Aceptación medible:** añadir un proveedor OpenAI-compatible requiere solo configuración, sin tocar `cmd/gateway/main.go`; la suite de contrato pasa para al menos 3 backends simulados.
+**Aceptación medible:** añadir un proveedor OpenAI-compatible requiere solo configuración, sin tocar `cmd/portico/main.go`; la suite de contrato pasa para al menos 3 backends simulados.
 
 ### Fase 6 — Seguridad de producto (M, producto)
 
@@ -276,7 +276,7 @@ Prioridad: **P0** bloquea adopción; **P1** necesaria para operar; **P2** mejora
 | R-23 | **Cerrado** | Strict valida https y hosts literales; en dial se resuelven y validan todas las IPs, se marca metadata siempre, se dialea la IP pinneada y `CheckRedirect` rechaza cualquier redirección. Tests de rebinding, redirect y metadata en `internal/provider/ssrf_test.go`. |
 | R-26 | **Cerrado** | Admin key rota sin reiniciar; `/metrics` exige `Authorization: Bearer` cuando se define `server.metrics_token` (16–512, SHA-256 en tiempo constante, redactado en admin), con `bearer_token_file`/ServiceMonitor `authorization` documentados. |
 | R-28 | **Parcial** | Dashboard Grafana y 23 reglas Prometheus (10 recording + 13 alertas) versionadas, `PrometheusRule` renderizado por Helm y validado con `promtool`; SLOs medidos, Alertmanager y e2e de alertas siguen pendientes. |
-| R-29 | **Parcial** | Helm chart de producción (`deploy/helm/llm-api-gateway`); faltan Terraform y e2e en kind. |
+| R-29 | **Parcial** | Helm chart de producción (`deploy/helm/portico`); faltan Terraform y e2e en kind. |
 
 **Ronda 2026-12-01 (hardening v1.3.0).** Cerrados en esta ronda: R-05 (migraciones), R-10 (ledger + dead-letter), R-26 (`/metrics` autenticable) y las brechas que no tenían fila propia: sanitizador Gemini sin mutar el schema, eventos del ledger sin unique global, throttle que no bloquea una credencial válida, identidad `internal/tenant`, `trusted_proxies`, `resilience.hedge.timeout`, timeout de primer chunk con breaker/fallback, error primario preservado, modelo efectivo en coste/ledger, cache-write de Anthropic, label `model` acotado, `PrometheusRule`/job en Helm, tracing con UID sin passwd, compose en clon limpio, digests Docker y gates de deploy/Postgres en CI.
 
@@ -477,10 +477,10 @@ Commits de la rama `docs/final` (docs) sobre `main` en `f8663d0`; los cambios de
 | Límites | Bucket de tokens (`tokens_per_minute`/`token_burst`), overrides aislados, identidad autenticada, Redis | `internal/ratelimit/*`, `internal/proxy/middleware.go` |
 | Budget | Precio por token→por millón, leases TTL + reconciliación, `require_shared_store`, meses UTC, cached tokens | `internal/budget/budget.go`, `internal/pricing/*` |
 | Caché | `max_bytes`, `max_ttl`, single-flight, semántico sin doble embedding, stats Redis reales | `internal/cache/*` |
-| Hot reload | `auth.enabled`, CORS, `logging.level`, admin key/pepper; bind/port/pprof/formato requieren reinicio; watcher con reintento; Redis no bloquea | `cmd/gateway/main.go`, `internal/config/config.go` |
+| Hot reload | `auth.enabled`, CORS, `logging.level`, admin key/pepper; bind/port/pprof/formato requieren reinicio; watcher con reintento; Redis no bloquea | `cmd/portico/main.go`, `internal/config/config.go` |
 | Auth/seguridad | Scopes fail-closed, allowlist, keys ≥32, pepper, throttle 401, strict mode, validación `base_url`, ETag/audit/rotación admin, pprof opt-in, bind loopback | `internal/auth/*`, `internal/admin/server.go`, `internal/config/config.go`, ADR-005 |
 | Capacidades | `capability.Set/Table` con defaults por proveedor y overrides por modelo/glob; 400 `model_capability_mismatch` antes de llamar; fallback/hedge/streaming filtran por capacidad; `/admin/providers` expone el set; métrica `gateway_capability_mismatches_total` | `internal/capability/*`, `internal/proxy/router.go`, `internal/proxy/handler.go` |
-| Idempotencia | `Idempotency-Key` en chat no-stream y embeddings; replay 2xx con `Idempotent-Replayed`; 409 en reuso o duplicado en vuelo; store LRU acotado + Redis cross-réplica; métrica `gateway_idempotency_requests_total` | `internal/idempotency/*`, `cmd/gateway/main.go` |
+| Idempotencia | `Idempotency-Key` en chat no-stream y embeddings; replay 2xx con `Idempotent-Replayed`; 409 en reuso o duplicado en vuelo; store LRU acotado + Redis cross-réplica; métrica `gateway_idempotency_requests_total` | `internal/idempotency/*`, `cmd/portico/main.go` |
 | Conformance | SDKs oficiales `openai` Python 3.51 y Node 7.57 contra gateway real + upstream falso; chat, streaming con usage, tools, embeddings, `/v1/models`, 404 e idempotencia en el job `conformance` | `tests/conformance/*`, `.github/workflows/ci.yaml` |
 | CI/deploy | golangci-lint v2, cobertura `-coverpkg` + gate 65 %, Redis service, gate OpenAPI (Redocly cero warnings + oasdiff breaking), multiarch+SBOM+cosign, NetworkPolicy/SA/topology, perfil prod, `GATEWAY_ENV`/`GATEWAY_REPLICAS`, ConfigMap con `redis_url` | `.github/workflows/*`, `deploy/k8s/*`, `docker-compose.yaml` |
 | Docs | README/RUNBOOK/ARCHITECTURE/OpenAPI/SECURITY/CONTRIBUTING/BENCH/ROADMAP sincronizados; ADR-005; cobertura medida 66.0 % y benchmarks locales | este repo |
@@ -509,7 +509,7 @@ Base `main` @ `e232acc`; HEAD de código `e469ffb`. Ocho ramas de código mergea
 **Gates medidos (2026-12-01, Go 1.26 en Docker):**
 
 - `go vet ./...` limpio; `go test ./... -race -count=1 -shuffle=on` verde.
-- Cobertura **67.8 %** con `-coverpkg=github.com/Francisco-cor/LLM-API-Gateway/...`; floor de CI 65 %.
+- Cobertura **67.8 %** con `-coverpkg=github.com/Francisco-cor/portico/...`; floor de CI 65 %.
 - `golangci-lint v2.15.0`: 0 issues.
 - `make deploy-validate`: `helm lint --strict` OK; kubeconform 5/5 (chart) y 10/10 (K8s) válidos; `promtool` 23 reglas; compose dev/prod OK; actionlint y shellcheck OK.
 - Integración Redis+Postgres: **28 PASS, 0 SKIP** con `REQUIRE_REDIS=1`/`REQUIRE_POSTGRES=1`.

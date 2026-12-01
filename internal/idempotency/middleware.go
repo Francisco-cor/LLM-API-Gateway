@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
+	"github.com/Francisco-cor/portico/internal/metrics"
+	"github.com/Francisco-cor/portico/internal/tenant"
 )
 
 const (
