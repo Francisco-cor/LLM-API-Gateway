@@ -27,7 +27,7 @@ Postgres guarda tenants, keys, proveedores, modelos, precios, rutas, budgets, le
 
 Cada petición aceptada emite un `usage_event` con tenant, key, proveedor, modelo, tokens, coste, estado y latencia. El data plane escribe en un buffer acotado; un worker inserta por lotes con idempotencia (`event_id`). El hot path nunca espera a Postgres.
 
-- Si el buffer se llena: se descarta el evento, se incrementa `gateway_usage_events_dropped_total` y se alerta. **No se bloquea la respuesta al cliente.**
+- Si el buffer se llena, un lote agota los reintentos o el shutdown no puede escribir: el evento se emite como dead-letter acotado, se incrementa `gateway_ledger_events_total{result="deadletter"}` y se alerta con `LedgerDeadLetters`; el replay idempotente está documentado en el RUNBOOK. **No se bloquea la respuesta al cliente.** (Actualización 2026-12-01: sustituye la política anterior de descarte silencioso y la métrica `gateway_usage_events_dropped_total`, que nunca se implementó con ese nombre.)
 - La contabilidad de cuotas se hace contra rollups del ledger; el contador de budget en Redis sigue existiendo como mecanismo de decisión rápida, pero el ledger es la verdad para reconciliar.
 - Reconciliación diaria: suma del ledger vs contadores; desvío > 0,5 % genera alerta.
 
