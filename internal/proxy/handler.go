@@ -507,7 +507,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if writer := h.ledgerWriter(); writer != nil {
 				event := newUsageEvent(r, startedAt)
 				event.Provider = providerName
-				event.Model = req.Model
+				event.Model = effectiveModel
 				event.PromptTokens = usage.PromptTokens
 				event.CompletionTokens = usage.CompletionTokens
 				event.TotalTokens = tokens
@@ -564,14 +564,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp := fetch.response
 	providerName := fetch.provider
+	effectiveModel := fetch.model
+	if effectiveModel == "" {
+		effectiveModel = req.Model
+	}
 	span.SetAttributes(
 		attribute.String("provider", providerName),
+		attribute.String("model.effective", effectiveModel),
 		attribute.Int("tokens.prompt", resp.Usage.PromptTokens),
 		attribute.Int("tokens.completion", resp.Usage.CompletionTokens),
 	)
 
 	h.log.Info("chat completion",
 		"model", req.Model,
+		"model.effective", effectiveModel,
 		"provider", providerName,
 		"request_id", requestID,
 		"prompt_tokens", resp.Usage.PromptTokens,
@@ -584,8 +590,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	actualUSD := 0.0
 	if h.budgetMgr != nil {
 		var pricingKnown bool
-		actualUSD, pricingKnown = h.chatCostUSD(providerName, req.Model, resp.Usage)
-		metrics.ObserveCost(providerName, req.Model, actualUSD, pricingKnown)
+		actualUSD, pricingKnown = h.chatCostUSD(providerName, effectiveModel, resp.Usage)
+		metrics.ObserveCost(providerName, effectiveModel, actualUSD, pricingKnown)
 		if budgetReservation != nil {
 			if err := budgetReservation.CommitWithRetry(resp.Usage.TotalTokens, actualUSD, 3); err != nil {
 				h.log.Warn("budget adjustment exceeded estimate", "tenant", tenantID, "error", err)
@@ -600,7 +606,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		event := newUsageEvent(r, startedAt)
 		event.Provider = providerName
-		event.Model = req.Model
+		event.Model = effectiveModel
 		event.PromptTokens = resp.Usage.PromptTokens
 		event.CompletionTokens = resp.Usage.CompletionTokens
 		event.TotalTokens = total
@@ -649,6 +655,9 @@ type semanticVectorCache interface {
 type chatFetch struct {
 	response provider.ChatResponse
 	provider string
+	// model is the model actually sent upstream after fallback remapping. Cost
+	// and ledger settlement must use it, not the client's requested model.
+	model    string
 	payload  []byte
 	executed bool
 	// coalesced means this request joined another caller's in-flight miss. It
@@ -662,11 +671,11 @@ type chatFetch struct {
 // bytes and LoadOrStore propagates it.
 func (h *Handler) fetchChat(ctx context.Context, req provider.ChatRequest, requestID string, c cache.Cache, key string, ttl time.Duration, semanticNamespace string, vector []float32, useCache bool) (chatFetch, error) {
 	if c == nil || key == "" || !useCache {
-		resp, name, err := h.dispatch(ctx, req, requestID)
+		resp, name, model, err := h.dispatch(ctx, req, requestID)
 		if err != nil {
 			return chatFetch{}, err
 		}
-		return chatFetch{response: resp, provider: name, executed: true}, nil
+		return chatFetch{response: resp, provider: name, model: model, executed: true}, nil
 	}
 
 	var fetch chatFetch
@@ -678,7 +687,7 @@ func (h *Handler) fetchChat(ctx context.Context, req provider.ChatRequest, reque
 		// enforce an explicit budget so the detached call cannot run forever.
 		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleFlightBudget)
 		defer cancel()
-		resp, name, dispatchErr := h.dispatch(flightCtx, req, requestID)
+		resp, name, model, dispatchErr := h.dispatch(flightCtx, req, requestID)
 		if dispatchErr != nil {
 			return nil, dispatchErr
 		}
@@ -689,6 +698,7 @@ func (h *Handler) fetchChat(ctx context.Context, req provider.ChatRequest, reque
 		fetch.executed = true
 		fetch.response = resp
 		fetch.provider = name
+		fetch.model = model
 		fetch.payload = data
 		if semantic, ok := c.(semanticVectorCache); ok && len(vector) > 0 {
 			semantic.SetSemanticVector(flightCtx, semanticNamespace, key, vector, data, ttl)
@@ -707,6 +717,7 @@ func (h *Handler) fetchChat(ctx context.Context, req provider.ChatRequest, reque
 		fetch.coalesced = true
 	}
 	_ = json.Unmarshal(payload, &fetch.response)
+	fetch.model = fetch.response.Model
 	return fetch, nil
 }
 
@@ -1102,7 +1113,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req provi
 
 	_ = writeEvent("", []byte("[DONE]"))
 	outcome = streamOutcomeSuccess
-	h.log.Info("stream completed", "model", req.Model, "provider", session.provider.Name(), "request_id", requestID)
+	h.log.Info("stream completed", "model", req.Model, "model.effective", effectiveModel, "provider", session.provider.Name(), "request_id", requestID)
 	return true, usage, effectiveModel, providerName
 }
 
@@ -1313,13 +1324,13 @@ func firstStreamChunk(ctx context.Context, providerName string, ch <-chan provid
 
 // dispatch sends req to the provider that owns req.Model with retry, circuit breaker and hedge.
 // If primary returns retryable error, it tries each fallback in chain, remapping model via aliases.
-func (h *Handler) dispatch(ctx context.Context, req provider.ChatRequest, requestID string) (provider.ChatResponse, string, error) {
+func (h *Handler) dispatch(ctx context.Context, req provider.ChatRequest, requestID string) (provider.ChatResponse, string, string, error) {
 	var lastErr error
 	var primaryErr error
 	reqs := capability.ChatRequirements(req)
 	primary, err := h.registry.ResolveForChat(req.Model, reqs)
 	if err != nil {
-		return provider.ChatResponse{}, "", err
+		return provider.ChatResponse{}, "", "", err
 	}
 
 	attempted := map[string]bool{primary.Name(): true}
@@ -1331,12 +1342,12 @@ func (h *Handler) dispatch(ctx context.Context, req provider.ChatRequest, reques
 		resp, err := h.sendWithRetry(ctx, primary, req)
 		if err == nil {
 			h.breakerFor(primary.Name()).RecordSuccess()
-			return resp, primary.Name(), nil
+			return resp, primary.Name(), req.Model, nil
 		}
 		lastErr = err
 		settleBreakerFailure(h.breakerFor(primary.Name()), err)
 		if !provider.IsRetryable(err) {
-			return provider.ChatResponse{}, "", err
+			return provider.ChatResponse{}, "", "", err
 		}
 		// Keep the outage that triggered the fallback. A later fallback may
 		// fail while translating the request (unsupported sampling hint) or
@@ -1355,12 +1366,12 @@ func (h *Handler) dispatch(ctx context.Context, req provider.ChatRequest, reques
 	hedgeCfg := h.getHedgeConfig()
 	fallbackChain := h.getFallbackChain()
 	if hedgeCfg.Enabled && len(fallbackChain) > 1 {
-		resp, name, hedgeAttempted, hedgeErr := h.dispatchHedge(ctx, req, requestID, primary.Name(), reqs)
+		resp, name, model, hedgeAttempted, hedgeErr := h.dispatchHedge(ctx, req, requestID, primary.Name(), reqs)
 		for providerName := range hedgeAttempted {
 			attempted[providerName] = true
 		}
 		if hedgeErr == nil {
-			return resp, name, nil
+			return resp, name, model, nil
 		}
 		if !errors.Is(hedgeErr, errHedgeUnavailable) {
 			// Keep the real hedge failure instead of masking it with the
@@ -1410,7 +1421,7 @@ func (h *Handler) dispatch(ctx context.Context, req provider.ChatRequest, reques
 				"model", mappedReq.Model,
 				"request_id", requestID,
 			)
-			return resp, fallback.Name(), nil
+			return resp, fallback.Name(), mappedReq.Model, nil
 		}
 		lastErr = err
 		settleBreakerFailure(h.breakerFor(fallback.Name()), err)
@@ -1427,11 +1438,11 @@ func (h *Handler) dispatch(ctx context.Context, req provider.ChatRequest, reques
 
 	if lastErr != nil {
 		if primaryErr != nil && isFallbackChoiceFailure(lastErr) {
-			return provider.ChatResponse{}, "", primaryErr
+			return provider.ChatResponse{}, "", "", primaryErr
 		}
-		return provider.ChatResponse{}, "", lastErr
+		return provider.ChatResponse{}, "", "", lastErr
 	}
-	return provider.ChatResponse{}, "", fmt.Errorf("all providers failed for model %q", req.Model)
+	return provider.ChatResponse{}, "", "", fmt.Errorf("all providers failed for model %q", req.Model)
 }
 
 // isFallbackChoiceFailure reports errors raised while adapting the request for
@@ -1500,7 +1511,7 @@ func (h *Handler) sendWithRetry(ctx context.Context, p provider.Provider, req pr
 // open. Candidates are selected by a read-only state check; Allow() is only
 // called by the branch that actually runs, so mere participation in the
 // selection cannot consume half-open probe permissions.
-func (h *Handler) dispatchHedge(ctx context.Context, req provider.ChatRequest, requestID, primaryName string, reqs capability.Requirements) (provider.ChatResponse, string, map[string]bool, error) {
+func (h *Handler) dispatchHedge(ctx context.Context, req provider.ChatRequest, requestID, primaryName string, reqs capability.Requirements) (provider.ChatResponse, string, string, map[string]bool, error) {
 	fallbackChain := h.getFallbackChain()
 	hedgeCfg := h.getHedgeConfig()
 	var candidates []provider.Provider
@@ -1522,7 +1533,7 @@ func (h *Handler) dispatchHedge(ctx context.Context, req provider.ChatRequest, r
 		}
 	}
 	if len(candidates) < 2 {
-		return provider.ChatResponse{}, "", nil, errHedgeUnavailable
+		return provider.ChatResponse{}, "", "", nil, errHedgeUnavailable
 	}
 	h.log.Info("hedge enabled, racing fallbacks", "request_id", requestID, "p1", candidates[0].Name(), "p2", candidates[1].Name())
 
@@ -1536,6 +1547,7 @@ func (h *Handler) dispatchHedge(ctx context.Context, req provider.ChatRequest, r
 	type hedgeResult struct {
 		response provider.ChatResponse
 		provider string
+		model    string
 	}
 
 	var ranMu sync.Mutex
@@ -1564,7 +1576,7 @@ func (h *Handler) dispatchHedge(ctx context.Context, req provider.ChatRequest, r
 		resp, err := h.sendWithRetry(branchCtx, candidate, mapped)
 		if err == nil {
 			breaker.RecordSuccess()
-			return hedgeResult{response: resp, provider: candidate.Name()}, nil
+			return hedgeResult{response: resp, provider: candidate.Name(), model: mapped.Model}, nil
 		}
 		settleBreakerFailure(breaker, err)
 		return nil, err
@@ -1586,10 +1598,10 @@ func (h *Handler) dispatchHedge(ctx context.Context, req provider.ChatRequest, r
 		return out
 	}
 	if err != nil {
-		return provider.ChatResponse{}, "", snapshot(), err
+		return provider.ChatResponse{}, "", "", snapshot(), err
 	}
 	if result, ok := val.(hedgeResult); ok {
-		return result.response, result.provider, snapshot(), nil
+		return result.response, result.provider, result.model, snapshot(), nil
 	}
-	return provider.ChatResponse{}, "", snapshot(), errors.New("hedge returned no result")
+	return provider.ChatResponse{}, "", "", snapshot(), errors.New("hedge returned no result")
 }

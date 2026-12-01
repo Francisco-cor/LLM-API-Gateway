@@ -20,6 +20,8 @@ import (
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/ledger"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/pricing"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
@@ -421,6 +423,80 @@ func TestHandler_StreamBudgetCommitsRealUsage(t *testing.T) {
 	}
 	if _, err := manager.Reserve("tenant-stream", 5, 0); err != nil {
 		t.Fatalf("budget overcharged: 5 tokens within the limit were rejected: %v", err)
+	}
+}
+
+// The fallback answers with a different model than the caller requested. Cost
+// and ledger settlement must use the effective model: pricing the requested
+// alias against the fallback provider is unknown and silently bills the flat
+// fallback rate.
+func TestHandler_CostsEffectiveFallbackModel(t *testing.T) {
+	primary := &mockProvider{
+		name:   "openai",
+		models: []string{"gpt-4o"},
+		err:    &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusInternalServerError, Message: "down", Retryable: true},
+	}
+	fallback := &mockProvider{
+		name:   "anthropic",
+		models: []string{"claude-sonnet-4-6"},
+		resp: provider.ChatResponse{
+			ID:    "fallback-priced",
+			Model: "claude-sonnet-4-6",
+			Usage: provider.Usage{PromptTokens: 1000, CompletionTokens: 500, TotalTokens: 1500},
+		},
+	}
+	catalog, err := pricing.NewCatalog([]pricing.Rule{{
+		Provider:                  "anthropic",
+		Model:                     "claude-sonnet-4-6",
+		InputPerMillionTokensUSD:  3,
+		OutputPerMillionTokensUSD: 15,
+	}}, 0, pricing.DefaultCurrency, "", pricing.UnknownUseFallback)
+	if err != nil {
+		t.Fatalf("build catalog: %v", err)
+	}
+	manager := budget.NewWithPricing(1_000_000, 100, 0, nil, catalog)
+	registry := proxy.NewRegistryWithAliases(
+		[]provider.Provider{primary, fallback},
+		map[string][]string{"gpt-4o": {"claude-sonnet-4-6"}},
+	)
+	handler := proxy.NewHandlerWithBudget(registry, []string{"openai", "anthropic"}, discardLogger(), manager)
+	sink := &recordingSink{}
+	writer := ledger.NewWriter(sink, discardLogger(), ledger.Options{
+		QueueSize:     8,
+		BatchSize:     1,
+		FlushInterval: 5 * time.Millisecond,
+		WriteTimeout:  time.Second,
+		MaxAttempts:   1,
+	})
+	handler.SetLedger(writer)
+
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("X-Gateway-Provider"); got != "anthropic" {
+		t.Fatalf("provider header = %q, want anthropic", got)
+	}
+	if err := writer.Close(context.Background()); err != nil {
+		t.Fatalf("close ledger writer: %v", err)
+	}
+
+	events := sink.snapshot()
+	if len(events) != 1 {
+		t.Fatalf("ledger events = %d, want 1", len(events))
+	}
+	event := events[0]
+	if event.Provider != "anthropic" || event.Model != "claude-sonnet-4-6" {
+		t.Fatalf("ledger provider/model = %q/%q, want anthropic/claude-sonnet-4-6", event.Provider, event.Model)
+	}
+	// 1000 input * 3/1M + 500 output * 15/1M. The requested gpt-4o alias has no
+	// price in this catalog, and the flat fallback rate is zero, so a mismatch
+	// here means the handler billed the requested model instead.
+	const wantUSD = 1000*3.0/1_000_000 + 500*15.0/1_000_000
+	if diff := event.CostUSD - wantUSD; diff > 1e-12 || diff < -1e-12 {
+		t.Fatalf("ledger cost = %v, want %v", event.CostUSD, wantUSD)
 	}
 }
 
