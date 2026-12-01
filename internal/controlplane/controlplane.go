@@ -20,9 +20,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/auth"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/migrate"
+	"github.com/Francisco-cor/portico/internal/auth"
+	"github.com/Francisco-cor/portico/internal/config"
+	"github.com/Francisco-cor/portico/internal/migrate"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"

@@ -3,8 +3,8 @@ package tests
 import (
 	"testing"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/translate"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/types"
+	"github.com/Francisco-cor/portico/internal/translate"
+	"github.com/Francisco-cor/portico/internal/types"
 )
 
 func TestTranslate_ToAnthropic(t *testing.T) {

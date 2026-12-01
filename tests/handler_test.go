@@ -17,16 +17,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/ledger"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/pricing"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
+	"github.com/Francisco-cor/portico/internal/budget"
+	"github.com/Francisco-cor/portico/internal/cache"
+	"github.com/Francisco-cor/portico/internal/capability"
+	"github.com/Francisco-cor/portico/internal/ledger"
+	"github.com/Francisco-cor/portico/internal/pricing"
+	"github.com/Francisco-cor/portico/internal/provider"
+	"github.com/Francisco-cor/portico/internal/proxy"
+	"github.com/Francisco-cor/portico/internal/ratelimit"
+	"github.com/Francisco-cor/portico/internal/resilience"
+	"github.com/Francisco-cor/portico/internal/tenant"
 )
 
 func discardLogger() *slog.Logger {

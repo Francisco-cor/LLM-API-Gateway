@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/controlplane"
+	"github.com/Francisco-cor/portico/internal/controlplane"
 )
 
 // maxControlPlaneBody bounds admin CRUD payloads. Tenant/key metadata is tiny;

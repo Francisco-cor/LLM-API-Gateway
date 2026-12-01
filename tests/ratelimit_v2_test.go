@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
+	"github.com/Francisco-cor/portico/internal/config"
+	"github.com/Francisco-cor/portico/internal/ratelimit"
 )
 
 // TestLimiter_TokenBucketIsNotRequestBurst guards the configuration bug where

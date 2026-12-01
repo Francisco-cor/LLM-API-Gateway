@@ -4,7 +4,7 @@ package version
 
 var (
 	// Version is the release tag, for example "v1.2.0". Overridden with
-	// -X github.com/Francisco-cor/LLM-API-Gateway/internal/version.Version=...
+	// -X github.com/Francisco-cor/portico/internal/version.Version=...
 	Version = "dev"
 	// Commit is the git revision the binary was built from.
 	Commit = "unknown"

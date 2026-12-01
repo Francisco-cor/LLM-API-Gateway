@@ -18,25 +18,25 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/admin"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/auth"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/controlplane"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/idempotency"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/ledger"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/logger"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/pricing"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/redisstore"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/tracing"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/version"
+	"github.com/Francisco-cor/portico/internal/admin"
+	"github.com/Francisco-cor/portico/internal/auth"
+	"github.com/Francisco-cor/portico/internal/budget"
+	"github.com/Francisco-cor/portico/internal/cache"
+	"github.com/Francisco-cor/portico/internal/capability"
+	"github.com/Francisco-cor/portico/internal/config"
+	"github.com/Francisco-cor/portico/internal/controlplane"
+	"github.com/Francisco-cor/portico/internal/idempotency"
+	"github.com/Francisco-cor/portico/internal/ledger"
+	"github.com/Francisco-cor/portico/internal/logger"
+	"github.com/Francisco-cor/portico/internal/metrics"
+	"github.com/Francisco-cor/portico/internal/pricing"
+	"github.com/Francisco-cor/portico/internal/provider"
+	"github.com/Francisco-cor/portico/internal/proxy"
+	"github.com/Francisco-cor/portico/internal/ratelimit"
+	"github.com/Francisco-cor/portico/internal/redisstore"
+	"github.com/Francisco-cor/portico/internal/resilience"
+	"github.com/Francisco-cor/portico/internal/tracing"
+	"github.com/Francisco-cor/portico/internal/version"
 )
 
 func main() {
@@ -46,7 +46,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("llm-api-gateway %s\n", version.String())
+		fmt.Printf("portico %s\n", version.String())
 		return
 	}
 
@@ -68,7 +68,7 @@ func main() {
 	log.Info("gateway starting", "version", version.Version, "commit", version.Commit)
 
 	// tracing init (Fase 5) — noop if OTEL env not set
-	shutdownTracing, tracingErr := tracing.Init("llm-api-gateway")
+	shutdownTracing, tracingErr := tracing.Init("portico")
 	if tracingErr != nil {
 		log.Warn("tracing init failed; continuing with local tracing", "error", tracingErr)
 	}
@@ -386,7 +386,7 @@ func main() {
 		log.Info("metrics scrape authentication enabled")
 	}
 	handler = proxy.Metrics(handler)
-	handler = proxy.Tracing("llm-api-gateway")(handler)
+	handler = proxy.Tracing("portico")(handler)
 	handler = proxy.SecurityHeaders(handler)
 	handler = proxy.Logging(log, handler)
 	handler = proxy.RequestID(handler)

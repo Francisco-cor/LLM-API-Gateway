@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
+	"github.com/Francisco-cor/portico/internal/config"
 )
 
 // Key represents a validated API key with metadata.

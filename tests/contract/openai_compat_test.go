@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/translate"
+	"github.com/Francisco-cor/portico/internal/provider"
+	"github.com/Francisco-cor/portico/internal/proxy"
+	"github.com/Francisco-cor/portico/internal/translate"
 )
 
 // mockProvider is a local test double to avoid import cycle with tests package.

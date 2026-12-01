@@ -7,9 +7,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
+	"github.com/Francisco-cor/portico/internal/capability"
+	"github.com/Francisco-cor/portico/internal/provider"
+	"github.com/Francisco-cor/portico/internal/proxy"
 )
 
 func capBool(v bool) *bool { return &v }

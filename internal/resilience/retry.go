@@ -6,7 +6,7 @@ import (
 	"math/rand"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/portico/internal/provider"
 )
 
 // RetryConfig controls retry behavior per provider attempt.

@@ -1,4 +1,4 @@
-module github.com/Francisco-cor/LLM-API-Gateway
+module github.com/Francisco-cor/portico
 
 go 1.26.0
 

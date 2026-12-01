@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/pricing"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/redisstore"
+	"github.com/Francisco-cor/portico/internal/pricing"
+	"github.com/Francisco-cor/portico/internal/redisstore"
 	"github.com/redis/go-redis/v9"
 )
 

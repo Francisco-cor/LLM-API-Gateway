@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/translate"
+	"github.com/Francisco-cor/portico/internal/provider"
+	"github.com/Francisco-cor/portico/internal/translate"
 )
 
 // TestAnthropicTranslation verifies that an OpenAI-format ChatRequest is

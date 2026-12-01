@@ -7,10 +7,10 @@ OASDIFF_IMAGE ?= tufin/oasdiff:v1.37.0
 OPENAPI_BASE ?= origin/main
 
 build:
-	$(GO) build -trimpath -o bin/gateway ./cmd/gateway
+	$(GO) build -trimpath -o bin/portico ./cmd/portico
 
 run: build
-	./bin/gateway -config config.yaml
+	./bin/portico -config config.yaml
 
 test:
 	$(GO) test ./... -count=1 -shuffle=on
@@ -91,15 +91,15 @@ deploy-validate:
 		echo "docker not found: required for promtool (prom/prometheus:v3.5.0) and compose config"; exit 1; }; \
 	docker compose version >/dev/null 2>&1 || { \
 		echo "docker compose plugin not found: required for compose config"; exit 1; }; \
-	helm lint --strict deploy/helm/llm-api-gateway; \
+	helm lint --strict deploy/helm/portico; \
 	mkdir -p tmp; \
-	helm template gw deploy/helm/llm-api-gateway \
+	helm template gw deploy/helm/portico \
 		--set serviceMonitor.enabled=true --set prometheusRule.enabled=true > tmp/deploy-render.yaml; \
 	kubeconform -strict -ignore-missing-schemas -summary tmp/deploy-render.yaml; \
 	kubeconform -strict -ignore-missing-schemas -summary deploy/k8s/*.yaml; \
 	docker run --rm -v "$(CURDIR)/deploy/prometheus:/p:ro" \
-		--entrypoint promtool prom/prometheus:v3.5.0 check rules /p/rules/gateway.yaml; \
-	cmp deploy/prometheus/rules/gateway.yaml deploy/helm/llm-api-gateway/files/rules/gateway.yaml; \
+		--entrypoint promtool prom/prometheus:v3.5.0 check rules /p/rules/portico.yaml; \
+	cmp deploy/prometheus/rules/portico.yaml deploy/helm/portico/files/rules/portico.yaml; \
 	docker compose config -q; \
 	docker compose --profile prod config -q; \
 	actionlint .github/workflows/*.yaml; \
@@ -125,7 +125,7 @@ sbom:
 	syft dir:. -o spdx-json=sbom.spdx.json
 
 docker-build:
-	docker build -t llm-api-gateway:local .
+	docker build -t portico:local .
 
 docker: docker-build
 
@@ -137,7 +137,7 @@ dev:
 		air; \
 	else \
 		echo "air not found, falling back to go run (install: go install github.com/air-verse/air@latest)"; \
-		go run ./cmd/gateway -config config.yaml; \
+		go run ./cmd/portico -config config.yaml; \
 	fi
 
 clean:

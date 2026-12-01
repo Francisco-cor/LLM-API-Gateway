@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/portico/internal/provider"
 )
 
 // cacheKeyPayload is canonical JSON for hashing.

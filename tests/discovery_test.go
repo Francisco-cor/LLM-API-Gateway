@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/portico/internal/provider"
 )
 
 func TestOpenAI_DiscoverModels(t *testing.T) {

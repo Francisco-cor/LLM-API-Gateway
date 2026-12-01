@@ -13,7 +13,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/types"
+	"github.com/Francisco-cor/portico/internal/types"
 )
 
 // Set is the full capability surface of one model.

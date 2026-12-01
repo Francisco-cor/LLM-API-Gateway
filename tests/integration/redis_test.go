@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/cache"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/redisstore"
+	"github.com/Francisco-cor/portico/internal/budget"
+	"github.com/Francisco-cor/portico/internal/cache"
+	"github.com/Francisco-cor/portico/internal/ratelimit"
+	"github.com/Francisco-cor/portico/internal/redisstore"
 	"github.com/redis/go-redis/v9"
 )
 

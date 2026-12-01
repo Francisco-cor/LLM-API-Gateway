@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
+	"github.com/Francisco-cor/portico/internal/tenant"
 )
 
 func newTestMiddleware(t *testing.T, status int, calls *atomic.Int64) http.Handler {

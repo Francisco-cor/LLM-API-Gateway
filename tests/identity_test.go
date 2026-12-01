@@ -14,16 +14,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/auth"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/budget"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/idempotency"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/ledger"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
+	"github.com/Francisco-cor/portico/internal/auth"
+	"github.com/Francisco-cor/portico/internal/budget"
+	"github.com/Francisco-cor/portico/internal/config"
+	"github.com/Francisco-cor/portico/internal/idempotency"
+	"github.com/Francisco-cor/portico/internal/ledger"
+	"github.com/Francisco-cor/portico/internal/provider"
+	"github.com/Francisco-cor/portico/internal/proxy"
+	"github.com/Francisco-cor/portico/internal/ratelimit"
+	"github.com/Francisco-cor/portico/internal/resilience"
+	"github.com/Francisco-cor/portico/internal/tenant"
 )
 
 type recordingSink struct {

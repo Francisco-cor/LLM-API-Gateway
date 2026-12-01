@@ -7,7 +7,7 @@ import "time"
 // avoid throwing away a warm cache (and its Redis/memory contents) on every
 // configuration reload.
 //
-// cmd/gateway should adopt:
+// cmd/portico should adopt:
 //
 //	oldCfg := cache.Config{Enabled: old.Cache.Enabled, TTL: old.Cache.TTL, ...}
 //	newCfg := cache.Config{Enabled: new.Cache.Enabled, TTL: new.Cache.TTL, ...}

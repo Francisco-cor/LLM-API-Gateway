@@ -4,8 +4,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/ledger"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
+	"github.com/Francisco-cor/portico/internal/ledger"
+	"github.com/Francisco-cor/portico/internal/tenant"
 )
 
 // newUsageEvent fills the request-derived ledger fields. Callers set provider,

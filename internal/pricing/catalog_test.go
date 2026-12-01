@@ -23,7 +23,7 @@ func TestCatalogPrefersExactModel(t *testing.T) {
 	}
 }
 
-// TestCatalogPerTokenFallback pins the unit conversion that cmd/gateway needs:
+// TestCatalogPerTokenFallback pins the unit conversion that cmd/portico needs:
 // cost_per_token_usd is USD per token, not USD per million tokens.
 func TestCatalogPerTokenFallback(t *testing.T) {
 	catalog, err := NewCatalogWithFallbackPerToken(nil, 0.00001, "USD", "", UnknownUseFallback)

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/portico/internal/provider"
 )
 
 // decodeSingleJSON accepts exactly one JSON value and rejects trailing data.

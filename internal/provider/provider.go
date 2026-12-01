@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/types"
+	"github.com/Francisco-cor/portico/internal/types"
 )
 
 // Re-export types from internal/types for backward compatibility.

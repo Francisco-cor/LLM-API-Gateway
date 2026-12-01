@@ -3,8 +3,8 @@ package tests
 import (
 	"testing"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
+	"github.com/Francisco-cor/portico/internal/provider"
+	"github.com/Francisco-cor/portico/internal/proxy"
 )
 
 func TestRouter_WeightedDistribution(t *testing.T) {

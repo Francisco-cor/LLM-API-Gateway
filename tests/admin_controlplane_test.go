@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/admin"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/controlplane"
+	"github.com/Francisco-cor/portico/internal/admin"
+	"github.com/Francisco-cor/portico/internal/config"
+	"github.com/Francisco-cor/portico/internal/controlplane"
 )
 
 type fakeControlPlane struct {

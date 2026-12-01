@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"sync/atomic"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
+	"github.com/Francisco-cor/portico/internal/config"
 )
 
 // corsAllowedHeaders is the single live CORS allowlist for the data plane.

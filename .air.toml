@@ -5,7 +5,7 @@ tmp_dir = "tmp"
 [build]
   args_bin = ["-config", "config.yaml"]
   bin = "./tmp/main"
-  cmd = "go build -o ./tmp/main ./cmd/gateway"
+  cmd = "go build -o ./tmp/main ./cmd/portico"
   delay = 1000
   exclude_dir = ["assets", "tmp", "vendor", "testdata", "docs", "examples", "deploy"]
   exclude_file = []

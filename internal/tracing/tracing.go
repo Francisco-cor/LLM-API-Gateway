@@ -18,7 +18,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/version"
+	"github.com/Francisco-cor/portico/internal/version"
 )
 
 // Init sets up the global TracerProvider. If OTEL_EXPORTER_OTLP_ENDPOINT is

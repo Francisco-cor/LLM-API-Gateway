@@ -5,14 +5,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-GATEWAY_BIN="${GATEWAY_BIN:-$ROOT/bin/gateway}"
+PORTICO_BIN="${PORTICO_BIN:-${GATEWAY_BIN:-$ROOT/bin/portico}}"
 PYTHON="${PYTHON:-python3}"
 PYTHON_SDK_VERSION="${PYTHON_SDK_VERSION:-3.51.0}"
 NODE_SDK_VERSION="${NODE_SDK_VERSION:-7.57.0}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/llmgw-conformance.XXXXXX")"
 
-if [[ ! -x "$GATEWAY_BIN" ]]; then
-  echo "gateway binary not found at $GATEWAY_BIN; run 'make build' first" >&2
+if [[ ! -x "$PORTICO_BIN" ]]; then
+  echo "portico binary not found at $PORTICO_BIN; run 'make build' first" >&2
   exit 1
 fi
 
@@ -32,7 +32,7 @@ echo "conformance: starting fake upstream"
 UPSTREAM_PID=$!
 
 echo "conformance: starting gateway"
-"$GATEWAY_BIN" -config "$ROOT/tests/conformance/config.yaml" >"$TMP/gateway.log" 2>&1 &
+"$PORTICO_BIN" -config "$ROOT/tests/conformance/config.yaml" >"$TMP/gateway.log" 2>&1 &
 GATEWAY_PID=$!
 
 for _ in $(seq 1 100); do

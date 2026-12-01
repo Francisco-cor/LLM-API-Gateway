@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/auth"
+	"github.com/Francisco-cor/portico/internal/auth"
 )
 
 func TestValidateSlug(t *testing.T) {

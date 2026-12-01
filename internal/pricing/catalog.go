@@ -75,7 +75,7 @@ func NewCatalog(rules []Rule, fallbackPerMillionTokensUSD float64, currency, ver
 // written. The value is converted once to the per-million representation used
 // internally: 0.00001 USD/token becomes 10 USD per 1M tokens.
 //
-// This constructor exists so cmd/gateway can pass cost_per_token_usd without
+// This constructor exists so cmd/portico can pass cost_per_token_usd without
 // silently under-pricing unknown models by a factor of one million.
 func NewCatalogWithFallbackPerToken(rules []Rule, fallbackPerTokenUSD float64, currency, version, unknownPolicy string) (*Catalog, error) {
 	if fallbackPerTokenUSD < 0 {

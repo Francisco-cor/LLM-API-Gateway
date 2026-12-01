@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/capability"
+	"github.com/Francisco-cor/portico/internal/capability"
 
 	"gopkg.in/yaml.v3"
 )

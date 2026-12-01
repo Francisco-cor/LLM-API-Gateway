@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/ledger"
+	"github.com/Francisco-cor/portico/internal/ledger"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 

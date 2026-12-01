@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/auth"
-	"github.com/Francisco-cor/LLM-API-Gateway/internal/controlplane"
+	"github.com/Francisco-cor/portico/internal/auth"
+	"github.com/Francisco-cor/portico/internal/controlplane"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
