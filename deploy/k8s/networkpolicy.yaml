@@ -42,7 +42,11 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
-    # Admin control plane: only the operations namespace/label.
+    # Admin control plane. Only takes effect once admin.bind_address is
+    # 0.0.0.0 (default is loopback + kubectl port-forward). The source must be
+    # a namespace labeled llm-gateway.io/role=operations: the gateway namespace
+    # ships with it (namespace.yaml), and any operator namespace must add it:
+    #   kubectl label namespace <operators> llm-gateway.io/role=operations
     - from:
         - namespaceSelector:
             matchLabels:
