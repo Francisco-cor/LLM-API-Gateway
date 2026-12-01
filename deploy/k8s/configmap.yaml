@@ -10,6 +10,12 @@ data:
       port: 8080
       read_timeout: 30s
       write_timeout: 60s
+      # CIDRs of ingress-nginx/proxy pods whose X-Forwarded-For identifies the
+      # client for the auth-failure throttle. Empty = key every request on the
+      # socket peer, so behind the ingress all clients share the ingress pod IP
+      # and its 429 buckets. Set to the ingress-nginx pod/service CIDR, e.g.:
+      # trusted_proxies: ["10.244.0.0/16", "10.245.0.0/16"]
+      trusted_proxies: []
     providers:
       openai:
         api_key: ${OPENAI_API_KEY}
