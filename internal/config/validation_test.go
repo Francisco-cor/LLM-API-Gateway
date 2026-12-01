@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -441,5 +442,108 @@ func TestHedgeTimeoutDefaultAndValidation(t *testing.T) {
 	cfg.Resilience.Hedge.Timeout = 10 * time.Minute
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("maximum hedge timeout rejected: %v", err)
+	}
+}
+
+func loadConfigWithServer(t *testing.T, serverExtra string) (*Config, error) {
+	t.Helper()
+	content := `
+server:
+  port: 8080
+  read_timeout: 5s
+  write_timeout: 5s
+` + serverExtra + `
+providers:
+  foo:
+    api_key: test-key
+    base_url: https://llm.example/v1
+    models: [m]
+admin:
+  port: 8081
+  api_key: admin-test-key-0123456789abcdef0123
+  allow_insecure: false
+`
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return Load(path)
+}
+
+func TestMetricsTokenValidation(t *testing.T) {
+	sixteen := strings.Repeat("a", 16)
+	cfg, err := loadConfigWithServer(t, "  metrics_token: "+sixteen+"\n")
+	if err != nil {
+		t.Fatalf("valid metrics token rejected: %v", err)
+	}
+	if cfg.Server.MetricsToken != sixteen {
+		t.Fatalf("metrics_token = %q", cfg.Server.MetricsToken)
+	}
+
+	if _, err := loadConfigWithServer(t, ""); err != nil {
+		t.Fatalf("unset metrics_token rejected: %v", err)
+	}
+	if _, err := loadConfigWithServer(t, "  metrics_token: \"\"\n"); err != nil {
+		t.Fatalf("empty metrics_token rejected: %v", err)
+	}
+	if _, err := loadConfigWithServer(t, "  metrics_token: \""+strings.Repeat("x", 512)+"\"\n"); err != nil {
+		t.Fatalf("512-byte metrics token rejected: %v", err)
+	}
+
+	t.Setenv("W4_METRICS_TOKEN", sixteen)
+	fromEnv, err := loadConfigWithServer(t, "  metrics_token: ${W4_METRICS_TOKEN}\n")
+	if err != nil {
+		t.Fatalf("metrics token from env rejected: %v", err)
+	}
+	if fromEnv.Server.MetricsToken != sixteen {
+		t.Fatalf("metrics token from env = %q", fromEnv.Server.MetricsToken)
+	}
+
+	unsetEnv(t, "W4_UNSET_METRICS_TOKEN")
+	cases := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{"too short", `"` + strings.Repeat("a", 15) + `"`, "16..512"},
+		{"too long", `"` + strings.Repeat("a", 513) + `"`, "16..512"},
+		{"internal space", `"aaaaaaaaaaaa aaa"`, "whitespace"},
+		{"leading space", `" aaaaaaaaaaaaaaaa"`, "whitespace"},
+		{"trailing space", `"aaaaaaaaaaaaaaaa "`, "whitespace"},
+		{"blank", `"   "`, "blank"},
+		{"unresolved env", `"${W4_UNSET_METRICS_TOKEN}"`, "unset environment variable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadConfigWithServer(t, "  metrics_token: "+tc.value+"\n")
+			if err == nil {
+				t.Fatal("invalid metrics_token accepted")
+			}
+			if !strings.Contains(err.Error(), "server.metrics_token") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want server.metrics_token and %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestMetricsTokenIsRestartOnly(t *testing.T) {
+	running := strings.Repeat("a", 16)
+	cfg, err := loadConfigWithServer(t, "  metrics_token: "+running+"\n")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	candidate := cfg.Clone()
+	requested := strings.Repeat("b", 16)
+	candidate.Server.MetricsToken = requested
+
+	warnings := candidate.ApplyReloadable(cfg)
+	if candidate.Server.MetricsToken != running {
+		t.Fatalf("token = %q, want the running value kept", candidate.Server.MetricsToken)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "server.metrics_token") {
+		t.Fatalf("warnings = %v, want one server.metrics_token warning", warnings)
+	}
+	if strings.Contains(warnings[0], requested) || strings.Contains(warnings[0], running) {
+		t.Fatalf("warning leaked the token: %q", warnings[0])
 	}
 }
