@@ -171,7 +171,7 @@ func writeEntry(w http.ResponseWriter, entry Entry) {
 
 func skipHeader(name string) bool {
 	switch http.CanonicalHeaderKey(name) {
-	case "Content-Length", "Date", "Connection", "Keep-Alive", "Transfer-Encoding", "Idempotent-Replayed":
+	case "Content-Length", "Date", "Connection", "Keep-Alive", "Transfer-Encoding", "Idempotent-Replayed", "X-Request-Id":
 		return true
 	}
 	return false

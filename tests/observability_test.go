@@ -8,8 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/idempotency"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/proxy"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/tracing"
@@ -145,5 +148,58 @@ func TestLogging_TraceIDFromResponseTraceparent(t *testing.T) {
 
 	if !strings.Contains(buf.String(), "trace_id="+traceID) {
 		t.Fatalf("log line missing trace_id: %s", buf.String())
+	}
+}
+
+// A replay must answer with the current request's correlation ID. The stored
+// response belongs to the original request, but support and tracing need the
+// ID that is on the wire now.
+func TestIdempotencyReplayPreservesCurrentRequestID(t *testing.T) {
+	cfg := idempotency.Defaults()
+	cfg.WaitTimeout = time.Second
+	manager := idempotency.New(cfg, nil)
+
+	var calls atomic.Int32
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	chain := idempotency.Middleware(manager, inner)
+	// RequestID runs outside idempotency in the real chain: it stamps the
+	// current ID on the response before the replay path can touch headers.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if id := r.Header.Get("X-Request-ID"); id != "" {
+			w.Header().Set("X-Request-ID", id)
+		}
+		chain.ServeHTTP(w, r)
+	})
+
+	send := func(requestID string) *httptest.ResponseRecorder {
+		body := strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", body)
+		req.Header.Set("Idempotency-Key", "retry-key")
+		req.Header.Set("X-Request-ID", requestID)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+
+	if got := send("req-first"); got.Code != http.StatusOK {
+		t.Fatalf("first status = %d", got.Code)
+	}
+	replay := send("req-second")
+	if replay.Code != http.StatusOK {
+		t.Fatalf("replay status = %d", replay.Code)
+	}
+	if got := replay.Header().Get("Idempotent-Replayed"); got != "true" {
+		t.Fatalf("replay header = %q, want true", got)
+	}
+	if got := replay.Header().Get("X-Request-ID"); got != "req-second" {
+		t.Fatalf("replayed X-Request-ID = %q, want the current request ID req-second", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("inner handler called %d times, want 1", calls.Load())
 	}
 }
