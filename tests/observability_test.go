@@ -125,45 +125,6 @@ func TestTracing_Middleware(t *testing.T) {
 	}
 }
 
-// CORS preflights must advertise the headers the gateway actually reads and a
-// Max-Age so browsers stop re-preflighting every request.
-func TestCORS_PreflightHeadersAndMaxAge(t *testing.T) {
-	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	handler := proxy.CORS([]string{"https://app.example"})(inner)
-
-	req := httptest.NewRequest(http.MethodOptions, "/v1/chat/completions", nil)
-	req.Header.Set("Origin", "https://app.example")
-	req.Header.Set("Access-Control-Request-Method", "POST")
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("preflight status = %d, want 204", w.Code)
-	}
-	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
-		t.Fatalf("allow-origin = %q", got)
-	}
-	if got := w.Header().Get("Access-Control-Max-Age"); got != "600" {
-		t.Fatalf("max-age = %q, want 600", got)
-	}
-	allowed := w.Header().Get("Access-Control-Allow-Headers")
-	for _, header := range []string{"X-Tenant-ID", "X-Cache-TTL", "X-Cache-Skip"} {
-		if !strings.Contains(allowed, header) {
-			t.Fatalf("allow-headers %q missing %s", allowed, header)
-		}
-	}
-
-	denied := httptest.NewRequest(http.MethodOptions, "/v1/chat/completions", nil)
-	denied.Header.Set("Origin", "https://evil.example")
-	dw := httptest.NewRecorder()
-	handler.ServeHTTP(dw, denied)
-	if dw.Code != http.StatusForbidden {
-		t.Fatalf("disallowed origin status = %d, want 403", dw.Code)
-	}
-}
-
 // When Logging wraps Tracing, the span lives on an inner request copy. The
 // logger must still correlate via the injected traceparent header.
 func TestLogging_TraceIDFromResponseTraceparent(t *testing.T) {

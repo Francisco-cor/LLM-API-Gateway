@@ -191,6 +191,54 @@ func TestDynamicCORSReload(t *testing.T) {
 	}
 }
 
+// The deployed CORS middleware is the only live one. A browser preflight must
+// pass for the headers the data plane actually reads, and a disallowed origin
+// must be rejected before the router runs.
+func TestDynamicCORSAdvertisesDataPlaneHeaders(t *testing.T) {
+	cors := newDynamicCORS([]string{"https://app.example"})
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("preflight reached the router")
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	h := cors.Wrap(next)
+
+	req := httptest.NewRequest(http.MethodOptions, "/v1/chat/completions", nil)
+	req.Header.Set("Origin", "https://app.example")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	req.Header.Set("Access-Control-Request-Headers", "authorization,idempotency-key,x-cache-skip,x-cache-ttl,if-match")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want 204", w.Code)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example" {
+		t.Fatalf("allow-origin = %q", got)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Headers"); got != corsAllowedHeaders {
+		t.Fatalf("allow-headers = %q, want the single deployed list %q", got, corsAllowedHeaders)
+	}
+	for _, header := range []string{"Idempotency-Key", "X-Cache-Skip", "X-Cache-TTL", "If-Match"} {
+		if !strings.Contains(corsAllowedHeaders, header) {
+			t.Fatalf("corsAllowedHeaders missing %s", header)
+		}
+	}
+	if got := w.Header().Values("Vary"); len(got) != 1 || got[0] != "Origin" {
+		t.Fatalf("Vary = %v, want [Origin]", got)
+	}
+
+	denied := httptest.NewRequest(http.MethodOptions, "/v1/chat/completions", nil)
+	denied.Header.Set("Origin", "https://evil.example")
+	dw := httptest.NewRecorder()
+	h.ServeHTTP(dw, denied)
+	if dw.Code != http.StatusForbidden {
+		t.Fatalf("disallowed preflight status = %d, want 403", dw.Code)
+	}
+	if got := dw.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("disallowed origin echoed in allow-origin: %q", got)
+	}
+}
+
 func TestTenantsOfDeduplicatesAndSkipsEmpty(t *testing.T) {
 	cfg := &config.Config{Auth: config.AuthConfig{Keys: []config.APIKeyConfig{
 		{Key: "a", Tenant: "alpha"},

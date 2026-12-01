@@ -183,50 +183,6 @@ func SecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// CORS returns middleware that handles CORS headers. If allowedOrigins is empty, CORS is disabled.
-func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
-	allowed := make(map[string]bool, len(allowedOrigins))
-	for _, o := range allowedOrigins {
-		allowed[o] = true
-	}
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if len(allowedOrigins) == 0 {
-				next.ServeHTTP(w, r)
-				return
-			}
-			origin := r.Header.Get("Origin")
-			originAllowed := allowed[origin] || (allowed["*"] && origin != "")
-			if originAllowed {
-				w.Header().Add("Vary", "Origin")
-				if origin == "" && allowed["*"] {
-					w.Header().Set("Access-Control-Allow-Origin", "*")
-				} else {
-					w.Header().Set("Access-Control-Allow-Origin", origin)
-				}
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, X-Tenant-ID, X-Cache-Skip, X-Cache-TTL, X-Admin-API-Key")
-				w.Header().Set("Access-Control-Max-Age", "600")
-			}
-			if r.Method == http.MethodOptions {
-				// A preflight is only successful for an allowed origin. With no
-				// Origin header this is not a preflight, so pass it through.
-				if origin == "" {
-					next.ServeHTTP(w, r)
-					return
-				}
-				if !originAllowed {
-					w.WriteHeader(http.StatusForbidden)
-					return
-				}
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-}
-
 // Metrics records Prometheus metrics per request (Fase 5).
 func Metrics(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
