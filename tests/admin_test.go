@@ -944,7 +944,7 @@ func TestAdmin_TrustedProxyKeepsOperatorBucketsSeparate(t *testing.T) {
 	if got := do("203.0.113.21", "admin_secret_0123456789abcdef01234567"); got.Code != http.StatusOK {
 		t.Fatalf("operator B behind the same proxy got %d, want 200 (proxy-wide lockout)", got.Code)
 	}
-	// The anti-brute-force limit still applies to bad credentials from A.
+	// The valid key reset A's bucket, so the next bad credential is a 401.
 	if got := do("203.0.113.20", "bad"); got.Code != http.StatusUnauthorized {
 		t.Fatalf("failure after A's valid key got %d, want 401 (reset expected)", got.Code)
 	}
