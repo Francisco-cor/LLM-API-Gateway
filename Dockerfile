@@ -1,13 +1,12 @@
 # syntax=docker/dockerfile:1.7
-# TODO(supply-chain): pin both base images by digest, e.g.
-#   FROM golang:1.26-alpine@sha256:<digest> AS builder
-# Digests are intentionally not invented here; resolve them with
+# Base images are pinned by digest (the multi-arch index digest, so buildx can
+# still pick the host platform). The tag stays for humans and for Dependabot,
+# which tracks the `docker` ecosystem and opens chore(docker) PRs with the new
+# tag+digest pair; resolve a bump with:
 #   docker buildx imagetools inspect golang:1.26-alpine
-# and update this file (and Dependabot/digest automation) when pinning.
+# Never edit only one half: a stale digest silently keeps the old image.
 
-ARG GO_VERSION=1.26
-
-FROM golang:${GO_VERSION}-alpine AS builder
+FROM golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS builder
 WORKDIR /src
 ENV CGO_ENABLED=0
 
@@ -27,7 +26,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       -ldflags="-s -w -buildid= -X github.com/Francisco-cor/LLM-API-Gateway/internal/version.Version=${VERSION} -X github.com/Francisco-cor/LLM-API-Gateway/internal/version.Commit=${COMMIT}" \
       -o /out/gateway ./cmd/gateway
 
-FROM alpine:3.21
+FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 ARG VERSION=dev
 ARG COMMIT=unknown
 LABEL org.opencontainers.image.title="llm-api-gateway" \

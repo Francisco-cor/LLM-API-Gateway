@@ -1,9 +1,11 @@
 # Recording and alerting rules for llm-api-gateway.
 #
-# Metric names match internal/metrics/metrics.go. The job selector matches the
-# two scrape jobs shipped in deploy/prometheus.yml (gateway, gateway-prod).
-# If Prometheus Operator/ServiceMonitor generated a different job label, change
-# the selector in every rule (usually the Service name).
+# Metric names match internal/metrics/metrics.go. `job` accepts the compose
+# scrape jobs (gateway, gateway-prod), the Helm ServiceMonitor (which pins
+# job="gateway") and the job the Prometheus Operator derives from the chart's
+# object names for installs that predate that relabeling. This file is copied
+# verbatim into the chart at deploy/helm/llm-api-gateway/files/rules/gateway.yaml;
+# keep both identical (CI compares them with cmp).
 #
 # Alertmanager is optional and not shipped here: wire `alerting` in
 # deploy/prometheus.yml before expecting these alerts to leave Prometheus.
@@ -13,55 +15,55 @@ groups:
     interval: 30s
     rules:
       - record: gateway:request_rate5m
-        expr: sum(rate(gateway_requests_total{job=~"gateway(-prod)?"}[5m]))
+        expr: sum(rate(gateway_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m]))
 
       - record: gateway:error_ratio5m
         expr: |
-          sum(rate(gateway_requests_total{job=~"gateway(-prod)?",status=~"5.."}[5m]))
+          sum(rate(gateway_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",status=~"5.."}[5m]))
             /
-          clamp_min(sum(rate(gateway_requests_total{job=~"gateway(-prod)?"}[5m])), 1e-9)
+          clamp_min(sum(rate(gateway_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m])), 1e-9)
 
       - record: gateway:rate_limited_ratio5m
         expr: |
-          sum(rate(gateway_requests_total{job=~"gateway(-prod)?",status="429"}[5m]))
+          sum(rate(gateway_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",status="429"}[5m]))
             /
-          clamp_min(sum(rate(gateway_requests_total{job=~"gateway(-prod)?"}[5m])), 1e-9)
+          clamp_min(sum(rate(gateway_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m])), 1e-9)
 
       - record: gateway:latency_p50_5m
-        expr: histogram_quantile(0.50, sum by (le) (rate(gateway_request_duration_seconds_bucket{job=~"gateway(-prod)?"}[5m])))
+        expr: histogram_quantile(0.50, sum by (le) (rate(gateway_request_duration_seconds_bucket{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m])))
 
       - record: gateway:latency_p95_5m
-        expr: histogram_quantile(0.95, sum by (le) (rate(gateway_request_duration_seconds_bucket{job=~"gateway(-prod)?"}[5m])))
+        expr: histogram_quantile(0.95, sum by (le) (rate(gateway_request_duration_seconds_bucket{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m])))
 
       - record: gateway:provider_error_rate5m
-        expr: sum by (provider) (rate(gateway_provider_errors_total{job=~"gateway(-prod)?"}[5m]))
+        expr: sum by (provider) (rate(gateway_provider_errors_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m]))
 
       - record: gateway:fallback_skipped_rate5m
         expr: |
           sum by (provider, capability) (
-            rate(gateway_capability_mismatches_total{job=~"gateway(-prod)?",action="fallback_skipped"}[5m])
+            rate(gateway_capability_mismatches_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",action="fallback_skipped"}[5m])
           )
 
       - record: gateway:cache_hit_ratio5m
         expr: |
-          sum(rate(gateway_cache_hits_total{job=~"gateway(-prod)?",result="hit"}[5m]))
+          sum(rate(gateway_cache_hits_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",result="hit"}[5m]))
             /
-          clamp_min(sum(rate(gateway_cache_hits_total{job=~"gateway(-prod)?"}[5m])), 1e-9)
+          clamp_min(sum(rate(gateway_cache_hits_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m])), 1e-9)
 
       - record: gateway:idempotency_anomaly_rate5m
         expr: |
-          sum(rate(gateway_idempotency_requests_total{job=~"gateway(-prod)?",result=~"conflict|in_progress"}[5m]))
+          sum(rate(gateway_idempotency_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",result=~"conflict|in_progress"}[5m]))
 
       # There is no budget-remaining or budget-exhausted metric yet. This
       # extrapolates the last hour of gateway_cost_usd_total to 30 days so the
       # alert below can compare against a shipped threshold.
       - record: gateway:monthly_cost_run_rate_usd
-        expr: sum(increase(gateway_cost_usd_total{job=~"gateway(-prod)?"}[1h])) * 24 * 30
+        expr: sum(increase(gateway_cost_usd_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[1h])) * 24 * 30
 
   - name: gateway.alerts
     rules:
       - alert: GatewayDown
-        expr: up{job=~"gateway(-prod)?"} == 0
+        expr: up{job=~"gateway(-prod)?|.*llm-api-gateway.*"} == 0
         for: 2m
         labels:
           severity: critical
@@ -97,7 +99,7 @@ groups:
           runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#42-proveedor-devolviendo-429--5xx"
 
       - alert: CircuitOpen
-        expr: max by (provider) (gateway_circuit_state{job=~"gateway(-prod)?"}) == 1
+        expr: max by (provider) (gateway_circuit_state{job=~"gateway(-prod)?|.*llm-api-gateway.*"}) == 1
         for: 5m
         labels:
           severity: warning
@@ -147,7 +149,7 @@ groups:
           runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#4-incidentes"
 
       - alert: StreamTruncated
-        expr: sum by (provider) (rate(gateway_provider_errors_total{job=~"gateway(-prod)?",code="stream_truncated"}[10m])) > 0
+        expr: sum by (provider) (rate(gateway_provider_errors_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",code="stream_truncated"}[10m])) > 0
         for: 10m
         labels:
           severity: warning
@@ -195,7 +197,7 @@ groups:
           runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#414-reconciliación-ledgerbudget"
 
       - alert: LedgerDeadLetters
-        expr: increase(gateway_ledger_events_total{job=~"gateway(-prod)?",result="deadletter"}[5m]) > 0
+        expr: increase(gateway_ledger_events_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",result="deadletter"}[5m]) > 0
         for: 5m
         labels:
           severity: warning

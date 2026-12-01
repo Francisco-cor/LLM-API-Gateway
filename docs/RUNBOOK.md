@@ -37,6 +37,7 @@ docker run --rm -p 8080:8080 \
   llm-api-gateway
 
 # compose (usa .env y config.yaml)
+cp .env.example .env   # edítalo: al menos una API key; sin .env, los servicios dev arrancan sin claves
 docker compose up --build -d
 docker compose ps
 docker compose logs -f gateway

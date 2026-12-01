@@ -2,11 +2,25 @@ package tracing
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 )
+
+// failingDetector stands in for the SDK's process-owner detector, which returns
+// "user: unknown userid <uid>" when the runtime UID is absent from /etc/passwd.
+type failingDetector struct{ err error }
+
+func (d failingDetector) Detect(context.Context) (*resource.Resource, error) {
+	return nil, d.err
+}
 
 func TestNormalizeEndpoint(t *testing.T) {
 	tests := []struct {
@@ -102,5 +116,59 @@ func TestBuildResourceIncludesServiceAndEnvAttributes(t *testing.T) {
 	}
 	if attrs["team"] != "platform" {
 		t.Errorf("team = %q, want OTEL_RESOURCE_ATTRIBUTES to be honored", attrs["team"])
+	}
+}
+
+func TestBuildResourceToleratesFailingDetector(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "")
+	res, err := buildResource("test-service", failingDetector{err: errors.New("user: unknown userid 1000")})
+	if err == nil {
+		t.Fatal("buildResource swallowed the detector error")
+	}
+	if res == nil {
+		t.Fatal("buildResource returned a nil resource; callers would install a no-op provider")
+	}
+	if got, ok := res.Set().Value(semconv.ServiceNameKey); !ok || got.AsString() != "test-service" {
+		t.Fatalf("service.name = %q (present %v), want test-service", got.AsString(), ok)
+	}
+	// Owner-free detectors still describe the process.
+	if got, ok := res.Set().Value(attribute.Key("process.pid")); !ok || got.AsInt64() <= 0 {
+		t.Fatalf("process.pid = %v (present %v), want the running PID", got.AsInterface(), ok)
+	}
+	if _, ok := res.Set().Value(attribute.Key("process.owner")); ok {
+		t.Fatal("process.owner is present; buildResource must not read /etc/passwd")
+	}
+}
+
+func TestInitInstallsProviderWhenDetectorFails(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_TRACES_EXPORTER", "none")
+	shutdown, err := initTracer("test-service", failingDetector{err: errors.New("user: unknown userid 1000")})
+	if err == nil {
+		t.Fatal("initTracer should return the detector error so main can log a warning")
+	}
+	if shutdown == nil {
+		t.Fatal("initTracer returned a nil shutdown function")
+	}
+	defer func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if err := shutdown(ctx); err != nil {
+			t.Errorf("shutdown returned error: %v", err)
+		}
+	}()
+
+	if _, ok := otel.GetTracerProvider().(*sdktrace.TracerProvider); !ok {
+		t.Fatalf("global provider = %T, want the SDK provider", otel.GetTracerProvider())
+	}
+	ctx, span := Tracer("test").Start(context.Background(), "test")
+	defer span.End()
+	if !span.SpanContext().IsValid() {
+		t.Fatal("span context is invalid; tracing is still a no-op")
+	}
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+	if carrier.Get("traceparent") == "" {
+		t.Fatal("traceparent was not injected; propagation is broken")
 	}
 }

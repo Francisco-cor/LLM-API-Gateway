@@ -1,4 +1,4 @@
-.PHONY: build run test test-race test-integration cover lint lint-fix bench fuzz verify fmt vulncheck sbom docker-build docker docker-run clean dev openapi-lint openapi-breaking conformance
+.PHONY: build run test test-race test-integration cover lint lint-fix bench fuzz verify fmt vulncheck sbom docker-build docker docker-run clean dev openapi-lint openapi-breaking conformance deploy-validate
 
 GO ?= go
 LINT_VERSION ?= v2.15.0
@@ -18,11 +18,15 @@ test:
 test-race:
 	$(GO) test ./... -count=1 -race -shuffle=on
 
-# Integration tests opt in with a `//go:build integration` tag and expect a
-# Redis server at $REDIS_URL (defaults to the compose instance). With no tagged
-# files this is equivalent to `test` plus the integration tag.
+# Integration tests opt in with a `//go:build integration` tag and need real
+# datastores. Redis defaults to the compose instance and REQUIRE_REDIS=1 makes
+# an unreachable server a failure, not a skip. Postgres has no default: export
+# LEDGER_POSTGRES_URL (or POSTGRES_URL) and REQUIRE_POSTGRES=1 to run the ledger
+# and control-plane tests; without it those tests skip. Example:
+#   LEDGER_POSTGRES_URL=postgres://gateway:gateway@127.0.0.1:5432/gateway?sslmode=disable \
+#     REQUIRE_POSTGRES=1 make test-integration
 test-integration:
-	REDIS_URL=$${REDIS_URL:-redis://127.0.0.1:6379/0} $(GO) test -tags=integration ./... -count=1 -race
+	REDIS_URL=$${REDIS_URL:-redis://127.0.0.1:6379/0} REQUIRE_REDIS=1 $(GO) test -tags=integration ./... -count=1 -race
 
 cover:
 	$(GO) test ./... -count=1 -race -coverpkg=$(shell $(GO) list -m)/... -coverprofile=coverage.out
@@ -71,6 +75,35 @@ openapi-breaking:
 	@git show "$(OPENAPI_BASE):api/openapi.yaml" > tmp/openapi-base.yaml
 	docker run --rm -v "$(CURDIR)/tmp:/base:ro" -v "$(CURDIR)/api:/head:ro" \
 		$(OASDIFF_IMAGE) breaking --fail-on ERR /base/openapi-base.yaml /head/openapi.yaml
+
+# Deployment gate: chart lint/render, Kubernetes schemas, Prometheus rule
+# syntax, compose interpolation and workflow/shell lint. Resolves helm,
+# kubeconform, actionlint and shellcheck from .tools/bin first, then PATH;
+# promtool (prom/prometheus) and compose run through Docker.
+deploy-validate:
+	@set -eu; \
+	export PATH="$(CURDIR)/.tools/bin:$$PATH"; \
+	for tool in helm kubeconform actionlint shellcheck; do \
+		command -v $$tool >/dev/null 2>&1 || { \
+			echo "$$tool not found: install it or place it in .tools/bin"; exit 1; }; \
+	done; \
+	command -v docker >/dev/null 2>&1 || { \
+		echo "docker not found: required for promtool (prom/prometheus:v3.5.0) and compose config"; exit 1; }; \
+	docker compose version >/dev/null 2>&1 || { \
+		echo "docker compose plugin not found: required for compose config"; exit 1; }; \
+	helm lint --strict deploy/helm/llm-api-gateway; \
+	mkdir -p tmp; \
+	helm template gw deploy/helm/llm-api-gateway \
+		--set serviceMonitor.enabled=true --set prometheusRule.enabled=true > tmp/deploy-render.yaml; \
+	kubeconform -strict -ignore-missing-schemas -summary tmp/deploy-render.yaml; \
+	kubeconform -strict -ignore-missing-schemas -summary deploy/k8s/*.yaml; \
+	docker run --rm -v "$(CURDIR)/deploy/prometheus:/p:ro" \
+		--entrypoint promtool prom/prometheus:v3.5.0 check rules /p/rules/gateway.yaml; \
+	cmp deploy/prometheus/rules/gateway.yaml deploy/helm/llm-api-gateway/files/rules/gateway.yaml; \
+	docker compose config -q; \
+	docker compose --profile prod config -q; \
+	actionlint .github/workflows/*.yaml; \
+	shellcheck --severity=warning tests/conformance/run.sh
 
 # Official OpenAI SDK conformance (Python + Node) against the real gateway and
 # a stdlib fake upstream. Requires python3 and node on the host.

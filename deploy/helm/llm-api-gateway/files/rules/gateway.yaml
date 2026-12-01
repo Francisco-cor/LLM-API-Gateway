@@ -1,0 +1,240 @@
+# Recording and alerting rules for llm-api-gateway.
+#
+# Metric names match internal/metrics/metrics.go. `job` accepts the compose
+# scrape jobs (gateway, gateway-prod), the Helm ServiceMonitor (which pins
+# job="gateway") and the job the Prometheus Operator derives from the chart's
+# object names for installs that predate that relabeling. This file is copied
+# verbatim into the chart at deploy/helm/llm-api-gateway/files/rules/gateway.yaml;
+# keep both identical (CI compares them with cmp).
+#
+# Alertmanager is optional and not shipped here: wire `alerting` in
+# deploy/prometheus.yml before expecting these alerts to leave Prometheus.
+
+groups:
+  - name: gateway.recording
+    interval: 30s
+    rules:
+      - record: gateway:request_rate5m
+        expr: sum(rate(gateway_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m]))
+
+      - record: gateway:error_ratio5m
+        expr: |
+          sum(rate(gateway_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",status=~"5.."}[5m]))
+            /
+          clamp_min(sum(rate(gateway_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m])), 1e-9)
+
+      - record: gateway:rate_limited_ratio5m
+        expr: |
+          sum(rate(gateway_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",status="429"}[5m]))
+            /
+          clamp_min(sum(rate(gateway_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m])), 1e-9)
+
+      - record: gateway:latency_p50_5m
+        expr: histogram_quantile(0.50, sum by (le) (rate(gateway_request_duration_seconds_bucket{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m])))
+
+      - record: gateway:latency_p95_5m
+        expr: histogram_quantile(0.95, sum by (le) (rate(gateway_request_duration_seconds_bucket{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m])))
+
+      - record: gateway:provider_error_rate5m
+        expr: sum by (provider) (rate(gateway_provider_errors_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m]))
+
+      - record: gateway:fallback_skipped_rate5m
+        expr: |
+          sum by (provider, capability) (
+            rate(gateway_capability_mismatches_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",action="fallback_skipped"}[5m])
+          )
+
+      - record: gateway:cache_hit_ratio5m
+        expr: |
+          sum(rate(gateway_cache_hits_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",result="hit"}[5m]))
+            /
+          clamp_min(sum(rate(gateway_cache_hits_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[5m])), 1e-9)
+
+      - record: gateway:idempotency_anomaly_rate5m
+        expr: |
+          sum(rate(gateway_idempotency_requests_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",result=~"conflict|in_progress"}[5m]))
+
+      # There is no budget-remaining or budget-exhausted metric yet. This
+      # extrapolates the last hour of gateway_cost_usd_total to 30 days so the
+      # alert below can compare against a shipped threshold.
+      - record: gateway:monthly_cost_run_rate_usd
+        expr: sum(increase(gateway_cost_usd_total{job=~"gateway(-prod)?|.*llm-api-gateway.*"}[1h])) * 24 * 30
+
+  - name: gateway.alerts
+    rules:
+      - alert: GatewayDown
+        expr: up{job=~"gateway(-prod)?|.*llm-api-gateway.*"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Gateway scrape target is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} (job {{ $labels.job }}). Check the pod, logs and /livez."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#2-arranque-y-comprobaciones-básicas"
+
+      - alert: High5xxRate
+        expr: gateway:error_ratio5m > 0.02
+        for: 10m
+        labels:
+          severity: critical
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Gateway 5xx ratio above 2%"
+          description: "5xx ratio is {{ $value | humanizePercentage }} over the last 5m; threshold is 2% for 10m. Distinguish provider 502s from gateway bugs."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#42-proveedor-devolviendo-429--5xx"
+
+      - alert: ProviderErrorSpike
+        expr: gateway:provider_error_rate5m > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Provider error rate above 0.1/s ({{ $labels.provider }})"
+          description: "Provider {{ $labels.provider }} is returning errors at {{ $value }}/s. Check fallback health and the provider status page before restarting."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#42-proveedor-devolviendo-429--5xx"
+
+      - alert: CircuitOpen
+        expr: max by (provider) (gateway_circuit_state{job=~"gateway(-prod)?|.*llm-api-gateway.*"}) == 1
+        for: 5m
+        labels:
+          severity: warning
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Circuit breaker open for {{ $labels.provider }}"
+          description: "The breaker for {{ $labels.provider }} has been open for 5m. Do not restart in a loop; inspect provider errors and probe /health/providers."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#43-circuit-breaker-abierto"
+
+      - alert: RateLimitSpike
+        expr: gateway:rate_limited_ratio5m > 0.2
+        for: 10m
+        labels:
+          severity: warning
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "More than 20% of requests are being rate limited"
+          description: "429 ratio is {{ $value | humanizePercentage }} over 5m. Check tenant limits, budget configuration and abuse patterns."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#4-incidentes"
+
+      - alert: LatencyHigh
+        expr: gateway:latency_p95_5m > 5
+        for: 10m
+        labels:
+          severity: warning
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "p95 request latency above 5s"
+          description: "p95 latency is {{ $value }}s for 10m. Compare with provider status pages; the histogram includes upstream time."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#42-proveedor-devolviendo-429--5xx"
+
+      - alert: CostBurnHigh
+        # 30% of the default monthly_usd (100 USD) from config.prod.yaml.
+        # Adjust the threshold to 0.3 * your configured monthly_usd.
+        expr: gateway:monthly_cost_run_rate_usd > 30
+        for: 15m
+        labels:
+          severity: warning
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Monthly cost run-rate is above 30% of the default budget"
+          description: "The last hour extrapolates to {{ $value }} USD/month. Review tenants and models; the gateway does not export per-tenant or budget-remaining metrics."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#4-incidentes"
+
+      - alert: StreamTruncated
+        expr: sum by (provider) (rate(gateway_provider_errors_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",code="stream_truncated"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Truncated SSE streams from {{ $labels.provider }}"
+          description: "Clients are receiving an error event without [DONE]. Inspect upstream timeouts and proxy idle limits."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#45-stream-sse-cortado-o-truncado"
+
+      - alert: FallbackSkipped
+        expr: gateway:fallback_skipped_rate5m > 0
+        for: 15m
+        labels:
+          severity: info
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Fallback skipped for {{ $labels.provider }} ({{ $labels.capability }})"
+          description: "The fallback chain has no model preserving the required capability. Fix providers.*.capabilities, model_aliases or the fallback_chain."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#5-diagnóstico-rápido-con-métricas"
+
+      - alert: CacheHitRatioLow
+        expr: gateway:cache_hit_ratio5m < 0.1 and gateway:request_rate5m > 1
+        for: 1h
+        labels:
+          severity: info
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Cache hit ratio below 10% with traffic"
+          description: "Only meaningful when cache.enabled is true. Review TTL, key scoping and prompt variance."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#5-diagnóstico-rápido-con-métricas"
+
+      - alert: LedgerBudgetDrift
+        expr: max by (tenant) (gateway_ledger_reconciliation_drift_ratio) > 0.005
+        for: 2h
+        labels:
+          severity: warning
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Ledger and budget drifted for tenant {{ $labels.tenant }}"
+          description: "Relative USD drift is {{ $value }} for the current UTC month. The ledger lags the budget by the flush interval; a sustained drift means lost ledger events, different prices or wrong month attribution. Check gateway_ledger_events_total{result=\"dropped\"|\"failed\"} and gateway_ledger_write_errors_total."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#414-reconciliación-ledgerbudget"
+
+      - alert: LedgerDeadLetters
+        expr: increase(gateway_ledger_events_total{job=~"gateway(-prod)?|.*llm-api-gateway.*",result="deadletter"}[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Usage ledger events were dead-lettered"
+          description: "{{ $value | humanize }} events were dropped from usage_events in the last 5m (queue full, write failures or shutdown). Each one is logged at error level with event_id, tenant, tokens and cost; replay them per RUNBOOK §4.12."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#412-ledger-de-uso-retrasado-con-errores-o-descartando-eventos"
+
+      - alert: IdempotencyConflictSpike
+        expr: gateway:idempotency_anomaly_rate5m > 0.05
+        for: 15m
+        labels:
+          severity: warning
+          component: gateway
+          service: llm-api-gateway
+        annotations:
+          summary: "Idempotency conflicts/in-progress above 0.05/s"
+          description: "Clients are reusing Idempotency-Key values with different bodies or retrying before the first request completes."
+          runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#5-diagnóstico-rápido-con-métricas"
+
+# Optional rules for exporters that this repository does not ship. Uncomment
+# only after deploying the exporter and a matching scrape job:
+#
+#   - alert: ReadinessFailing
+#     expr: probe_success{job="gateway-readyz"} == 0
+#     for: 5m
+#     labels: {severity: critical, component: gateway}
+#     annotations:
+#       summary: "Gateway /readyz has failed for 5m"
+#       runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#2-arranque-y-comprobaciones-básicas"
+#
+#   - alert: RedisDown
+#     expr: redis_up == 0
+#     for: 2m
+#     labels: {severity: critical, component: redis}
+#     annotations:
+#       summary: "Redis is down; budget fails closed when require_shared_store=true"
+#       runbook_url: "https://github.com/Francisco-cor/LLM-API-Gateway/blob/main/docs/RUNBOOK.md#41-redis-caído-o-inalcanzable"

@@ -38,6 +38,12 @@ jobs:
         run: go mod download
       - name: Verify modules
         run: go mod verify
+      - name: Verify go.mod and go.sum are tidy
+        # Fails when a dependency was imported or dropped without committing
+        # the corresponding module files.
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
       - name: Format check
         run: test -z "$(gofmt -l cmd internal tests)"
       - name: Vet
@@ -192,9 +198,27 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      postgres:
+        image: postgres:16-alpine
+        ports:
+          - 5432:5432
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_PASSWORD: gateway
+          POSTGRES_DB: gateway
+        options: >-
+          --health-cmd "pg_isready -U gateway -d gateway"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     env:
       REDIS_URL: redis://127.0.0.1:6379/0
       REQUIRE_REDIS: "1"
+      # The ledger and control-plane tests read either URL; the second is the
+      # fallback the control plane uses in deployments.
+      LEDGER_POSTGRES_URL: postgres://gateway:gateway@127.0.0.1:5432/gateway?sslmode=disable
+      POSTGRES_URL: postgres://gateway:gateway@127.0.0.1:5432/gateway?sslmode=disable
+      REQUIRE_POSTGRES: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
@@ -202,8 +226,8 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: true
-      # REQUIRE_REDIS=1 turns an unreachable/misconfigured Redis into a test
-      # failure instead of 11 silent SKIPs.
+      # REQUIRE_REDIS=1/REQUIRE_POSTGRES=1 turn an unreachable datastore into a
+      # test failure instead of the silent SKIPs that hid this gate before.
       - name: Run integration tests
         run: go test -tags=integration ./tests/integration/... -count=1 -race -timeout 10m -v
 
@@ -226,10 +250,67 @@ jobs:
         # stdlib fake; the gateway binary is the real data plane.
         run: ./tests/conformance/run.sh
 
+  deploy-validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Install validation tools
+        run: |
+          set -euo pipefail
+          helm_version=3.17.3
+          curl -fsSLo "$RUNNER_TEMP/helm.tar.gz" \
+            "https://get.helm.sh/helm-v${helm_version}-linux-amd64.tar.gz"
+          # Prove the tarball really decompresses before trusting it.
+          tar -tzf "$RUNNER_TEMP/helm.tar.gz" > /dev/null
+          tar -xzf "$RUNNER_TEMP/helm.tar.gz" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" /usr/local/bin/helm
+          helm version --short
+          go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y shellcheck
+      - name: Helm lint
+        run: helm lint --strict deploy/helm/llm-api-gateway
+      - name: Render chart and validate manifests
+        # PrometheusRule and ServiceMonitor CRDs are not installed here, hence
+        # -ignore-missing-schemas; the render still has to be strict YAML.
+        run: |
+          set -euo pipefail
+          helm template gw deploy/helm/llm-api-gateway \
+            --set serviceMonitor.enabled=true \
+            --set prometheusRule.enabled=true > "$RUNNER_TEMP/render.yaml"
+          kubeconform -strict -ignore-missing-schemas -summary "$RUNNER_TEMP/render.yaml"
+          kubeconform -strict -ignore-missing-schemas -summary deploy/k8s/*.yaml
+      - name: Prometheus rules parse
+        run: |
+          docker run --rm -v "$PWD/deploy/prometheus:/p:ro" \
+            --entrypoint promtool prom/prometheus:v3.5.0 \
+            check rules /p/rules/gateway.yaml
+      - name: Chart rules match the canonical copy
+        run: cmp deploy/prometheus/rules/gateway.yaml deploy/helm/llm-api-gateway/files/rules/gateway.yaml
+      - name: Compose config renders on a clean clone
+        run: |
+          docker compose config -q
+          docker compose --profile prod config -q
+      - name: Lint workflows and shell scripts
+        run: |
+          actionlint .github/workflows/*.yaml
+          # tests/ is out of scope for this change; its pre-existing info-level
+          # notes (SC2015) must not block a deploy gate. Warnings still fail.
+          shellcheck --severity=warning tests/conformance/run.sh
+
   docker:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    needs: [test, lint, openapi, vulncheck, integration, conformance]
+    needs: [test, lint, openapi, vulncheck, integration, conformance, deploy-validate]
     permissions:
       contents: read
     steps:
