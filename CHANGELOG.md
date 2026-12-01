@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v1.3.0] - 2026-12-01
+
 ### Added
 
 - **Postgres control plane (opt-in):** tenants and API keys with admin CRUD
@@ -19,18 +21,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **API-key rotation overlap:** `POST /admin/tenants/{slug}/keys/{id}/rotate?overlap=5m`
   keeps the old key valid until `now + overlap` (max 24h) while the replacement
   is issued; without `overlap` the old key is revoked immediately. The
-  `previous_key_retires_at` field exposes the cutoff.
+  `previous_key_retires_at` field exposes the cutoff. Rotating an already
+  expired source key is rejected with `400` instead of issuing a dead key.
 - **Usage ledger (opt-in):** append-only `usage_events` in Postgres 15+ with a
-  bounded asynchronous writer, batched idempotent inserts (`event_id` and
-  tenant/`Idempotency-Key`), embedded migrations applied at startup under an
-  advisory lock, and queue/write metrics. It records provider-billed chat,
-  stream and embeddings calls plus zero-cost cache hits, never blocks a request,
-  and is never read in the hot path. A periodic reconciliation compares the
-  current UTC month with budget counters and exports drift USD/token/ratio
-  metrics; the chart rules alert on sustained drift. Configure with `ledger.*`;
-  see `docs/RUNBOOK.md` §4.12 and §4.14.
-- **Configurable stream idle timeout:** `providers.*.stream_idle_timeout`
-  (default 90s, max 15m) bounds the gap between upstream SSE bytes per provider.
+  bounded asynchronous writer, idempotent inserts by `event_id`, embedded
+  migrations applied at startup under an advisory lock, and queue/write metrics.
+  It records provider-billed chat, stream and embeddings calls plus zero-cost
+  cache hits, never blocks a request, and is never read in the hot path. A
+  periodic reconciliation compares the current UTC month with budget counters
+  and exports drift USD/token/ratio metrics; the chart rules alert on sustained
+  drift. Configure with `ledger.*`; see `docs/RUNBOOK.md` §4.13, §4.14 and §4.15.
+- **Ledger dead-letter and replay:** events that cannot be written (queue full,
+  exhausted batch retries or shutdown) produce one bounded
+  `usage ledger event dead-lettered` line with `event_id`, tenant, provider,
+  model, tokens, cost and status, increment
+  `gateway_ledger_events_total{result="deadletter"}` and trigger the new
+  `LedgerDeadLetters` alert. The line never contains prompts; RUNBOOK §4.13
+  documents the idempotent replay.
+- **Authenticated tenant context (`internal/tenant`):** the tenant comes from
+  the validated credential, `X-Tenant-ID` is only a log mirror, and with auth
+  off every request uses the single `anonymous` identity. Budget, ledger,
+  idempotency, cache scoping and logs all read the context instead of trusting
+  client headers.
+- **`server.trusted_proxies`:** CIDR/IP allowlist for ingress and load
+  balancers; only trusted peers can set the client IP from `X-Forwarded-For`,
+  and the credential throttle/admin limiter use the same rule.
+- **`resilience.hedge.timeout`:** a request-scale budget for the whole hedged
+  dispatch (60s default, validated), replacing the old
+  `retry.max_delay*2+5s` derivation that killed normal completions.
 - **`X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset`** are
   emitted on successful and rejected responses that pass through the request
   limiter. The limit now reports the configured global RPM instead of `0`, and
@@ -39,31 +57,117 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   supported subset (`$ref`/`$defs` inlining, `oneOf`→`anyOf`, `const`→`enum`,
   array types with `null`→`nullable`, `allOf` merge, unsupported keywords
   dropped, required fields filtered) and returns an actionable 400 for external
-  or recursive refs and invalid function names.
+  or recursive refs and invalid function names. It always returns a deep copy,
+  so the shared request is never mutated.
+- **Configurable stream idle timeout:** `providers.*.stream_idle_timeout`
+  (default 90s, max 15m) bounds the gap between upstream SSE bytes per provider.
 - **SSRF hardening:** provider DNS is resolved and validated at dial time, a
   pinned literal IP is dialed, metadata addresses are always blocked, and
   upstream redirects are refused instead of replaying the request.
-- **Postgres integration test** for migrations, ledger writes and idempotency,
-  opt-in with `LEDGER_POSTGRES_URL`/`REQUIRE_POSTGRES=1`.
+- **Postgres integration test:** covers migrations, ledger writes and
+  idempotency; opt-in with `LEDGER_POSTGRES_URL`/`REQUIRE_POSTGRES=1` and run in
+  CI against a real `postgres:16` service.
+- **Optional `/metrics` authentication:** `server.metrics_token` (16–512 chars,
+  redacted in admin) requires `Authorization: Bearer` and compares SHA-256 in
+  constant time. Health probes stay public; Prometheus `bearer_token_file` and
+  the chart's ServiceMonitor `authorization` are documented.
+- **Deployment gates:** `make deploy-validate` (helm lint/template,
+  kubeconform, promtool, compose dev+prod, actionlint, shellcheck) and a CI job
+  that runs it; a real `postgres:16` service for integration tests with
+  `REQUIRE_POSTGRES=1`; a `go mod tidy` gate.
+- **Helm observability:** the chart renders the Prometheus rules as a
+  `PrometheusRule` (`prometheusRule.enabled`) and pins `job="gateway"` on the
+  ServiceMonitor via `jobLabel`/relabeling, so the shipped alerts actually fire.
+- **Supply chain:** Docker base images pinned by digest and a Dependabot
+  `docker` ecosystem entry.
 
 ### Changed
 
 - `auth.enabled` may now have zero `auth.keys` when `control_plane.enabled` is
   true; the database is the key source. Strict mode still requires auth and a
   control-plane URL valid for Postgres.
+- Rate limiting keys unauthenticated traffic by peer address instead of a
+  client-controlled `Authorization` or `X-Tenant-ID` header, and `X-Request-ID`
+  is validated (`^[A-Za-z0-9._:-]{8,128}$`) before it is echoed or logged.
+- A first-chunk timeout is settled as a retryable provider failure: it opens the
+  breaker and triggers fallback, and `504` is returned only when every candidate
+  expires before its first chunk.
+- When no candidate succeeds, a translation/capability error from a fallback no
+  longer masks the primary provider error; the primary 429/502/503 is preserved.
+- Cost, `gateway_cost_usd_total`, the ledger event and the `model.effective` log
+  use the model that actually served the request (including fallback remaps).
+  The `model` metric label is bounded to configured models/patterns.
+- Anthropic `cache_creation_input_tokens` is carried as
+  `PromptTokensDetails.CacheCreationTokens` and priced at the catalog cache-write
+  rate instead of the input rate.
+- `SetCacheMaxTTL(0)`/`cache.max_ttl: 0` now means no cap, matching the
+  documentation; the default is set in the constructor.
+- Idempotent replay keeps the current request's `X-Request-ID` instead of
+  restoring the original one.
+- The CORS header allowlist has a single implementation; the duplicate
+  `proxy.CORS` code was removed.
+- Ledger ingestion idempotency is `event_id` only: migration `0003` drops the
+  global `(tenant, Idempotency-Key)` unique index, so two legitimately billable
+  requests can share a request key without one being discarded.
 - Provider HTTP transports are per provider, so dial policy and stream idle
   timeouts do not leak between providers. Egress proxies are not used for
   provider calls because they would bypass the dial-time SSRF guard.
 - The usage ledger section is restart-only; a reload keeps the running value and
   reports `ledger` in the deferred-restart warnings.
+- K8s/Helm bind the admin to `127.0.0.1` by default (the admin Service is off;
+  operators use `kubectl port-forward`) and label the `llm-gateway` namespace so
+  the operations NetworkPolicy applies.
+- The compose prod profile renders on a clean clone (no `:?` required
+  variables); the RUNBOOK quickstart copies `.env.example`.
 
 ### Fixed
 
+- **Gemini schema sanitizer crash:** it no longer mutates the shared
+  `ChatRequest`; with hedge and two Gemini providers concurrent map iteration
+  and writes aborted the process, and sequential fallback could receive a
+  corrupted schema.
+- **Billable ledger events dropped:** the global unique index absorbed retries
+  after the idempotency TTL, the same key on chat and embeddings, and zero-cost
+  cache hits. The schema now keeps one row per `event_id` and dead-letters
+  writes it cannot complete.
+- **Valid credentials throttled:** auth and admin validate the credential before
+  consulting the failure throttle; a valid key is never rejected because another
+  client behind the same IP failed 20 times, and a success resets the counter.
+- **Expired key rotation:** rotating a key whose `expires_at` was already past
+  no longer inserts a credential the data plane never serves.
 - Gemini function declarations no longer forward `additionalProperties`,
   `$schema`, `$defs`, `patternProperties` and other keywords the upstream
   rejects, which turned valid OpenAI tool requests into Gemini 400s.
 - Provider transport failures preserve the underlying error, so blocked
   endpoints and refused redirects are classified as non-retryable.
+- The OpenAPI contract documents `405`/`500` and aligns the `404`/provider error
+  types with the handler.
+- Tracing no longer aborts initialization when a resource detector needs a
+  `/etc/passwd` entry for an arbitrary UID; it installs the tracer provider and
+  degrades the missing detector.
+- `docker compose config`/`up` work on a clean clone with no `.env`.
+
+### Security
+
+- The failure throttle validates the credential first: a valid tenant key can
+  no longer be locked out by anonymous failures sharing an ingress IP.
+  `server.trusted_proxies` is shipped in the profiles, ConfigMap and chart so
+  the client IP is resolved from `X-Forwarded-For` only for trusted peers.
+- With auth disabled, `X-Tenant-ID` and `Authorization` no longer choose the
+  tenant or mint rate-limit buckets: all requests are `anonymous` and limits are
+  keyed by peer address. `X-Request-ID` is bounded and validated.
+- `/metrics` can require a bearer token; the token is redacted in
+  `/admin/config`, compared in constant time, and health probes remain public.
+- Ledger dead-letter lines contain tenant, provider, model, tokens and cost but
+  never prompts; the replay command keeps `event_id` for idempotency.
+- Admin listeners default to loopback in K8s/Helm, and the operations namespace
+  is labeled for the NetworkPolicy.
+- Docker base images are pinned by digest, and integration tests run against a
+  real Postgres in CI.
+
+Known remaining work at v1.3.0: provider/route config CRUD and versioning,
+tenant/model quotas against the ledger, operator UI, invoicing, secret manager,
+PII redaction, mTLS/SSO and measured SLOs/load tests.
 
 ## [v1.2.0] - 2026-11-29
 
@@ -406,7 +510,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Mock mode:** there is no mock provider mode. Tests use `httptest`; the
   `k6` script requires a real upstream.
 - **Image size/dependency count:** no `<20MB` or “5 deps” claim is made. See
-  `go.mod` (8 direct modules).
+  `go.mod` (10 direct modules).
 - **Metrics:** only the metric names in `internal/metrics/metrics.go` are
   documented; `cache_hits` without the `_total` suffix does not exist.
 
@@ -481,7 +585,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial scaffold: `Provider` interface, 3 providers, naive fallback,
   in-memory limiter, `slog`, Docker multi-stage.
 
-[Unreleased]: https://github.com/Francisco-cor/LLM-API-Gateway/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/Francisco-cor/LLM-API-Gateway/compare/v1.3.0...HEAD
+[v1.3.0]: https://github.com/Francisco-cor/LLM-API-Gateway/releases/tag/v1.3.0
+[v1.2.0]: https://github.com/Francisco-cor/LLM-API-Gateway/releases/tag/v1.2.0
 [v1.1.1]: https://github.com/Francisco-cor/LLM-API-Gateway/releases/tag/v1.1.1
 [v1.1.0]: https://github.com/Francisco-cor/LLM-API-Gateway/releases/tag/v1.1.0
 [v1.0.0]: https://github.com/Francisco-cor/LLM-API-Gateway/releases/tag/v1.0.0

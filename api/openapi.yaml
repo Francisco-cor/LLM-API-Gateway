@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: LLM API Gateway
-  version: 1.1.1
-  summary: OpenAI-compatible gateway for OpenAI, Anthropic and Gemini.
+  version: 1.3.0
+  summary: OpenAI-compatible gateway for OpenAI, Anthropic, Gemini and any OpenAI-compatible endpoint.
   description: |
     Contract for the gateway's public HTTP surface and its admin API.
 

@@ -462,3 +462,40 @@ se separan limpiamente; nunca se parte un cambio en commits que no compilan.
 - [ ] `go vet`, `go test -race -shuffle=on`, lint 0, cobertura ≥ 66 %, integración 0 SKIPs, deploy-validate
       y `openapi-lint` verdes.
 - [ ] ~50 commits atómicos en `main`, ramas/worktrees limpios y push a `origin/main`.
+
+---
+
+## 10. Estado de ejecución (2026-12-01)
+
+**Ramas de código mergeadas en `main` (8), más esta rama de documentación:**
+
+| Rama | Merge | Alcance |
+|---|---|---|
+| `fix/gemini-schema` | `fc5b254` | A1: sanitizador Gemini sobre copia, test de no mutación y concurrencia. |
+| `fix/identity` | `76dd635` | H10/H16: `internal/tenant`, identidad anónima, rate limit por peer, `X-Request-ID` validado. |
+| `fix/ledger` | `2c7b9b8` | H2/H3: migración 0003, dead-letter, métrica y alerta. |
+| `fix/dataplane` | `e2e95de` | A2–A9: primer chunk/breaker, error primario, hedge timeout, modelo efectivo, CORS, replay, TTL, OpenAPI. |
+| `fix/billing` | `0db433d` | H4/H15: cache-write de Anthropic y label `model` acotado. |
+| `chore/ops-ci` | `eaa8ca5` | H5–H8: Postgres en CI, `deploy-validate`, PrometheusRule/job, tracing, compose, digests, Dependabot. |
+| `fix/auth-throttle` | `2691240` | H1/H11/H13: throttle válido, `trusted_proxies`, admin loopback, reload documentado. |
+| `fix/control-security` | `e469ffb` | H9/H14: metrics token y rotación de keys caducadas rechazada. |
+| `docs/release-v1.3` | esta rama | A10/H12/H17/H18 y release v1.3.0. |
+
+**Commits:** 53 desde `e232acc` hasta `e469ffb` (45 sin merge + 8 merges), más 7 commits de esta rama de docs = **60**. El plan estimaba ~50–58; se cumple el mínimo de 40.
+
+**Gates medidos (2026-12-01, Go 1.26 en Docker):**
+
+| Gate | Resultado |
+|---|---|
+| `go vet ./...` | Limpio. |
+| `go test ./... -race -count=1 -shuffle=on` | Verde. |
+| Cobertura (`-coverpkg=<módulo>/...`) | **67.8 %**, floor de CI 65 %. |
+| `golangci-lint v2.15.0` | 0 issues. |
+| `make deploy-validate` | helm lint OK; kubeconform 5/5 chart + 10/10 K8s; promtool 23 reglas; compose dev/prod OK; actionlint y shellcheck OK. |
+| Integración Redis+Postgres | **28 PASS, 0 SKIP** (`REQUIRE_REDIS=1`, `REQUIRE_POSTGRES=1`). |
+| `go.mod` | **10 módulos directos**. |
+| Métricas | **23 familias** `gateway_*` en `internal/metrics/metrics.go`. |
+
+**Pendientes reales:** cuotas por tenant/modelo contra el ledger (R-11/R-14), CRUD/versionado de configuración de proveedores/rutas/budgets (R-08), UI de operador (R-30), SLOs medidos y load/backpressure (R-28/R-27), secret manager/PII/mTLS (R-24/R-25) y Terraform/e2e kind (R-29). No quedan P1/P2 de la auditoría de esta ronda sin cerrar o documentar.
+
+**Desviaciones:** esta rama es solo documentación/configuración de release y no modifica código Go. Los gates de código y la integración se midieron en las ramas de implementación y en `main` @ `e469ffb`; no se re-ejecutaron `go test` desde esta rama de docs.

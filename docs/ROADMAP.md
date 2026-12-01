@@ -1,6 +1,6 @@
 # ROADMAP — de proyecto de entrevista a producto operable
 
-> **Estado:** documento vivo · **Última revisión:** 2026-11-13 · **Rama:** `docs/final` (integrada en `main`)
+> **Estado:** documento vivo · **Última revisión:** 2026-12-01 · **Rama:** `docs/release-v1.3`
 > **Alcance:** qué es hoy el gateway, qué le falta para operar como producto y en qué orden hacerlo.
 > Este documento es la fuente de verdad del plan. El README resume y enlaza aquí; no dupliques el backlog en otros sitios.
 
@@ -8,28 +8,29 @@
 
 ## 1. Veredicto honesto
 
-El repositorio es un **data plane de gateway LLM muy por encima de la media de un proyecto de entrevista**. La parte difícil —traducir tres APIs a un contrato OpenAI, streaming SSE, fallback con reintentos, circuit breaker, rate limit token-aware, budget, caché exacta y semántica, recarga en caliente y observabilidad— está implementada y cubierta por tests de contrato y de integración con `httptest`.
+El repositorio es un **data plane de gateway LLM muy por encima de la media de un proyecto de entrevista**. La parte difícil —traducir tres APIs a un contrato OpenAI, streaming SSE, fallback con reintentos, circuit breaker, rate limit token-aware, budget, caché exacta y semántica, recarga en caliente y observabilidad— está implementada y cubierta por tests de contrato y de integración con `httptest`. Desde v1.2.0 también existen un **control plane Postgres opt-in** (tenants/API keys, auditoría persistente, propagación por revisión y rotación con solape) y un **ledger de uso append-only** con dead-letter y reconciliación ledger↔budget.
 
-No es todavía un **producto SaaS multi-tenant**. Le faltan las cosas que no se ven en una demo:
+No es todavía un **producto SaaS multi-tenant**. Lo que falta no es más proxy, sino producto y operación medida:
 
-- no hay **control plane persistente**: la configuración vive en YAML y en memoria del proceso; no hay Postgres, migraciones, CRUD de tenants/keys ni historial de cambios;
-- no hay **ledger de uso**: el budget se calcula con contadores mensuales en memoria/Redis, sin eventos auditables ni reconciliación;
-- el routing ya conoce capacidades por modelo (tools/visión/audio/JSON/embeddings) y las respeta en fallback, pero no hay routing por coste, latencia ni tenant;
-- el soporte multi-proveedor es **tres adaptadores hardcodeados** (`openai`, `anthropic`, `gemini`) en `cmd/gateway/main.go`, no un registro genérico;
-- no hay **límites de concurrencia/backpressure**, **SSRF guard** para `base_url`, **secret manager**, **PII**, **Helm/Terraform**, **UI** ni **SLOs medidos**.
+- no hay **cuotas por tenant/modelo** calculadas contra el ledger (solo budget mensual por tenant);
+- la **configuración de proveedores/rutas/budgets** sigue en YAML: no hay CRUD, versionado ni propagación de esa configuración entre réplicas (las claves sí se propagan);
+- no hay **UI de operador, facturación ni informes**; el ledger registra eventos pero no hay exportación ni conciliación contable;
+- el routing conoce capacidades por modelo y las respeta en fallback, pero no enruta por coste, latencia ni tenant;
+- no hay **secret manager, PII, mTLS, SLOs medidos, load/chaos testing ni Terraform**; la entrega es Helm + manifiestos.
 
-**Para enseñar en una entrevista:** excelente. Enseña decisiones reales de ingeniería y sus trade-offs.
-**Para vender como producto:** beta incompleto. Lo que hay que arreglar primero no es más código de proxy; es control plane, persistencia, cuotas y confianza operativa.
+**Para enseñar en una entrevista:** excelente. Enseña decisiones reales de ingeniería y sus trade-offs, y los fallos de la ronda v1.3 (crash del sanitizador, pérdida de eventos, lockout de auth) están cerrados con tests de regresión.
+**Para vender como producto:** beta alto en el data plane y en el control plane de claves; el negocio (cuotas, configuración, UI y facturación) sigue pendiente. Lo primero no es más código de proxy: es cuotas, CRUD de configuración, UI y confianza operativa medida.
 
 ### Lo que un evaluador puede verificar en 15 minutos
 
 | Señal | Dónde mirar | Comentario |
 |---|---|---|
-| Contrato OpenAI real | `internal/types/types.go`, `tests/contract/openai_compat_test.go` | Chat, tools, streaming, embeddings, errores. |
-| Traducción a Anthropic/Gemini | `internal/translate/`, `internal/provider/` | Herramientas nativas preservadas; proyección de texto para lo no soportado. |
-| Resiliencia | `internal/resilience/`, `internal/proxy/handler.go` | Retry con jitter, circuit breaker, hedge solo en no-stream. |
-| Límites y coste | `internal/ratelimit/`, `internal/budget/`, `internal/pricing/` | Buckets por shard, Redis Lua, reserva/commit atómica. |
-| Operación | `internal/admin/server.go`, `deploy/` | Admin fail-closed, pprof opt-in, recarga validada. |
+| Contrato OpenAI real | `internal/types/types.go`, `tests/contract/openai_compat_test.go` | Chat, tools, streaming, embeddings, errores, 405/500 documentados. |
+| Traducción a Anthropic/Gemini | `internal/translate/`, `internal/provider/` | Herramientas nativas preservadas; proyección de texto para lo no soportado; el fallback no enmascara el error primario. |
+| Resiliencia | `internal/resilience/`, `internal/proxy/handler.go` | Retry con jitter, circuit breaker, hedge solo en no-stream con presupuesto propio, timeout de primer chunk abre breaker y hace fallback. |
+| Identidad y dinero | `internal/tenant/`, `internal/controlplane/`, `internal/ledger/`, `migrations/` | Tenant derivado de la credencial; ledger append-only, dead-letter y reconciliación; migración 0003. |
+| Límites y coste | `internal/ratelimit/`, `internal/budget/`, `internal/pricing/` | Buckets por shard, Redis Lua, reserva/commit atómica, cache read/write tarifados. |
+| Operación | `internal/admin/server.go`, `deploy/`, `Makefile` | Admin fail-closed, pprof opt-in, recarga validada, `make deploy-validate`, alertas Prometheus reales. |
 | Honestidad | este documento, `BENCH.md`, `SECURITY.md` | Los números no medidos están marcados como tales. |
 
 ---
@@ -40,29 +41,29 @@ Niveles: **prototipo** (funciona en local, sin garantías), **beta** (usable con
 
 | Dimensión | Nivel | Evidencia verificable | Qué falta para profesional |
 |---|---|---|---|
-| Contrato HTTP OpenAI | **beta** | `POST /v1/chat/completions`, `/v1/embeddings`, `GET /v1/models`; contrato tolerante a campos desconocidos; `api/openapi.yaml` 1.1.1 con `param`, `index`, usage details, `json_schema` e idempotencia; conformance con `openai` Python 3.51 y Node 7.57 en CI | Versionado de contrato; `/v1/responses`, audio, batches fuera de alcance |
+| Contrato HTTP OpenAI | **beta** | `POST /v1/chat/completions`, `/v1/embeddings`, `GET /v1/models`; contrato tolerante a campos desconocidos; `api/openapi.yaml` 1.3.0 con 405/500, `param`, `index`, usage details, `json_schema` e idempotencia; conformance con `openai` Python 3.51 y Node 7.57 en CI | Versionado de contrato; `/v1/responses`, audio, batches fuera de alcance |
 | Proveedores | **beta** | 3 adaptadores nativos, `type: openai-compatible`, 15 presets, Azure vía preset, backends locales sin key, capacidades por tipo/preset; salud por proveedor | Bedrock/Vertex nativos, fixtures de contrato por proveedor |
 | Routing | **beta** | exacto, glob/regex, `routing.weighted`, aliases, auto-discovery, capability registry con fallback restringido | Routing por coste, latencia y tenant; canary por cabecera; presupuesto de contexto |
-| Resiliencia | **beta** | retry 3× con jitter, circuit 5→30 s, hedge 300 ms (no-stream), fallback antes del primer chunk SSE, streaming truncado honesto | Backpressure, bulkheads, timeouts por ruta, presupuesto de reintentos global, hedge en streaming |
-| Control plane | **beta** | YAML para proveedores/routing + Postgres opt-in para tenants/API keys con CRUD admin, hashes SHA-256, `audit_log` persistente y revisión que las réplicas sondean; validación, rollback, ETag/If-Match y rotación de admin key en caliente | CRUD/versionado de proveedores/rutas/config, UI de operador y coherencia de configuración (no solo claves) entre réplicas |
-| Ledger de uso | **beta** | `usage_events` append-only en Postgres 15+, writer asíncrono acotado, inserts por lote idempotentes (`event_id` y tenant+`Idempotency-Key`), migraciones al arrancar, métricas de cola/errores | Reconciliación contra budget, cuotas por tenant/modelo, exportación, FK al control plane, spool durable ante caída de Postgres |
-| Multi-tenancy | **beta** | API keys con scopes obligatorios/allowlist, expiración, pepper y throttle 401; tenants/keys en Postgres con CRUD admin, auditoría, revocación ≤ `reload_interval` y rotación atómica; `X-Tenant-ID` derivado de la key | Rotación con solape, cuotas por tenant/modelo, aislamiento verificable, límites de modelo por tenant |
-| Uso y coste | **beta** | budget mensual UTC con reservas-lease; ledger append-only opt-in con reconciliación periódica ledger↔budget (ratio/USD/tokens), métrica y alerta `LedgerBudgetDrift`; catálogo por millón; cached tokens a tarifa de caché; `gateway_cost_usd_total` | Cuotas por tenant/modelo contra ledger, facturación, exportación, precio efectivo por fecha |
-| Caché | **beta** | exacta en memoria/Redis, `max_bytes`/`max_ttl`, single-flight, namespace por identidad y forma, semántica opt-in con un solo embedding, stats Redis reales | Índice semántico compartido entre réplicas, invalidación, TTL por tenant, métricas de ahorro |
-| Observabilidad | **beta** | Prometheus (10 métricas, incl. TTFT/duración de stream), OTLP/gRPC, `slog` con `request_id`; `/metrics` | SLOs, dashboards, alertas como código, latencia de upstream separada, métricas de budget/cola/Redis, auth de `/metrics` |
-| Seguridad | **beta** | auth Bearer con scopes fail-closed, admin fail-closed/ETag/audit/rotación, pprof opt-in, bind loopback, pepper, throttle 401, strict mode, validación de `base_url` y SSRF con validación DNS en dial, IP pinneada, redirects denegados y metadata siempre bloqueada | Secret manager, PII, mTLS, identidad de operador, `/metrics` auth |
-| Despliegue | **beta** | Dockerfile multi-stage, Helm chart de producción, manifiestos K8s, SBOM+cosign, perfil prod de Compose, migraciones embebidas del ledger | Terraform, e2e en kind, rollback probado |
-| Calidad | **beta** | tests unitarios/contrato, `-race` en CI, gate de cobertura 65 % (66.8 %), govulncheck, golangci-lint v2, integración Redis y Postgres reales, e2e con upstream falso y conformance con SDKs oficiales Python/Node | Pruebas de carga versionadas, caos de Redis/proveedor |
+| Resiliencia | **beta alto** | retry 3× con jitter, circuit 5→30 s, hedge 300 ms (no-stream) con `resilience.hedge.timeout` (60 s por defecto), fallback antes del primer chunk SSE, timeout de primer chunk abre breaker y hace fallback (504 solo si todos expiran), error primario preservado frente a errores de traducción del fallback, streaming truncado honesto | Backpressure, bulkheads, timeouts por ruta, presupuesto de reintentos global, hedge en streaming |
+| Control plane | **beta alto** | YAML para proveedores/routing + Postgres opt-in para tenants/API keys con CRUD admin, hashes SHA-256, `audit_log` persistente, revisión que las réplicas sondean (revocación ≤ `reload_interval`), rotación con solape que rechaza keys caducadas, validación, rollback y ETag/If-Match | CRUD/versionado de proveedores/rutas/config, budgets y UI de operador |
+| Ledger de uso | **beta alto** | `usage_events` append-only en Postgres 15+, writer asíncrono acotado, inserts idempotentes solo por `event_id` (migración 0003 elimina el unique global `(tenant, Idempotency-Key)`), migraciones al arrancar, métricas de cola/errores, dead-letter con replay documentado y reconciliación ledger↔budget con alerta | Cuotas por tenant/modelo, exportación, FK al control plane, spool durable ante caída de Postgres |
+| Multi-tenancy | **beta alto** | API keys con scopes obligatorios/allowlist, expiración, pepper y throttle 401 que valida antes de bloquear; tenants/keys en Postgres con CRUD admin, auditoría, revocación ≤ `reload_interval` y rotación atómica con solape; `internal/tenant` deriva la identidad del contexto, con auth off todo es `anonymous`, rate limit por peer y `X-Request-ID` validado; `server.trusted_proxies` desplegado | Cuotas por tenant/modelo, aislamiento e2e por HTTP, límites de modelo por tenant |
+| Uso y coste | **beta alto** | budget mensual UTC con reservas-lease; ledger append-only con reconciliación periódica ledger↔budget (ratio/USD/tokens), métrica y alerta `LedgerBudgetDrift`; dead-letter `LedgerDeadLetters`; catálogo por millón; cache read/write de Anthropic tarifados; coste/ledger con modelo efectivo; `gateway_cost_usd_total` con label `model` acotado | Cuotas por tenant/modelo contra ledger, facturación, exportación, precio efectivo por fecha |
+| Caché | **beta** | exacta en memoria/Redis, `max_bytes`/`max_ttl` (`0` = sin tope), single-flight, namespace por identidad y forma, semántica opt-in con un solo embedding, stats Redis reales | Índice semántico compartido entre réplicas, invalidación, TTL por tenant, métricas de ahorro |
+| Observabilidad | **beta alto** | Prometheus con **23 familias** `gateway_*` (incl. TTFT/duración de stream, ledger y control plane), OTLP/gRPC, `slog` con `request_id`; `/metrics` con token bearer opcional (`server.metrics_token`); dashboards Grafana, 23 reglas Prometheus (10 recording + 13 alertas) versionadas, `PrometheusRule` en Helm y `job=gateway` fijado por relabel | SLOs medidos, latencia de upstream separada, presupuesto restante, alertmanager/e2e |
+| Seguridad | **beta alto** | auth Bearer con scopes fail-closed, admin fail-closed/ETag/audit/rotación, pprof opt-in, admin en loopback por defecto en K8s/Helm, pepper, throttle 401 que nunca bloquea una credencial válida, trusted proxies, strict mode, SSRF con validación DNS en dial, IP pinneada, redirects denegados y metadata siempre bloqueada, `/metrics` con token opcional, bases Docker pinneadas por digest | Secret manager, PII, mTLS, identidad de operador (SSO), cuotas/aislamiento e2e |
+| Despliegue | **beta** | Dockerfile multi-stage con digests, Helm chart de producción con PrometheusRule, manifiestos K8s con namespace `llm-gateway` etiquetado, SBOM+cosign, perfiles Compose, migraciones embebidas y `make deploy-validate` (helm/kubeconform/promtool/compose/actionlint/shellcheck) | Terraform, e2e en kind, rollback probado |
+| Calidad | **beta alto** | tests unitarios/contrato, `-race` en CI, gate de cobertura 65 % (**67.8 %**), govulncheck, golangci-lint v2 (0 issues), integración Redis+Postgres reales (`REQUIRE_REDIS=1`/`REQUIRE_POSTGRES=1`, 28 PASS/0 SKIP), e2e con upstream falso y conformance con SDKs oficiales Python/Node, `go mod tidy` gate | Pruebas de carga versionadas, caos de Redis/proveedor |
 | Rendimiento | **prototipo** | microbenchmarks medidos (2026-11-13, hardware/comando publicados); sin load test e2e | Arnés de carga con upstream falso, presupuesto de latencia y resultados publicados |
-| Documentación | **beta** | README, arquitectura, ADRs 001–005, runbook, seguridad, OpenAPI 1.1.1, roadmap | Guías de migración, troubleshooting probado, doc de API generada desde el contrato |
+| Documentación | **beta** | README, arquitectura, ADRs 001–005, runbook, seguridad, OpenAPI 1.3.0, roadmap y plan v1.3 | Guías de migración, troubleshooting probado, doc de API generada desde el contrato |
 
-**Lectura:** el data plane está en beta alto; el control plane y el negocio (tenancy, uso, cuotas) están en prototipo. No tiene sentido añadir proveedores antes de resolver persistencia y cuotas: se multiplicaría la superficie sin poder cobrar ni auditar.
+**Lectura:** el data plane, el control plane de claves y el ledger están en beta alto; el negocio (cuotas, configuración CRUD, UI y facturación) sigue pendiente. No tiene sentido añadir proveedores antes de resolver cuotas y configuración: se multiplicaría la superficie sin poder cobrar ni auditar.
 
 ---
 
 ## 3. Decisiones rectoras
 
-1. **Data plane sin base de datos en el hot path.** El gateway resuelve, limita, enruta y proxya con estado en memoria + Redis. Postgres es del control plane. El ledger se escribe de forma asíncrona por lotes; si la cola se llena, se aplica la política definida (ver ADR-004), no se bloquea la respuesta al cliente.
+1. **Data plane sin base de datos en el hot path.** El gateway resuelve, limita, enruta y proxya con estado en memoria + Redis. Postgres es del control plane. El ledger se escribe de forma asíncrona por lotes; si la cola se llena o un lote agota los reintentos, el evento se escribe como dead-letter observable (nunca se bloquea la respuesta al cliente).
 2. **Fail-closed donde hay dinero o control.** Admin sin key no arranca; budget sin backend fiable devuelve 503; cuotas no se degradan a “ilimitado”. Caché y rate limit distribuido tienen políticas explícitas y alertables, no fallbacks silenciosos.
 3. **Contrato primero.** `api/openapi.yaml` es la referencia pública. Un cambio incompatible exige nueva versión de contrato y test de conformidad.
 4. **Capacidades, no nombres de modelo.** El routing debe razonar sobre `tools`, `vision`, `json_schema`, `streaming`, `context_window` y `embeddings`, no sobre prefijos hardcodeados.
@@ -106,6 +107,8 @@ Esfuerzo orientativo para una persona con dedicación parcial: **S** ≤ 3 días
 
 **Por qué:** sin CRUD ni persistencia no hay producto multi-tenant; cada cambio exige editar YAML y recargar procesos.
 
+**Estado 2026-12-01:** implementado el subconjunto de tenants, API keys, `audit_log`, `control_plane_state.revision` y rotación con solape (migración 0002). Faltan `providers`, `models`, `prices`, `routes`, `budgets` y el versionado/CRUD de esa configuración; las claves ya se propagan sin reinicio.
+
 **Entregables:**
 - Postgres 15+ con migraciones versionadas (herramienta única: goose o atlas; decidir en el PR).
 - Tablas `tenants`, `api_keys`, `providers`, `models`, `prices`, `routes`, `budgets`, `usage_events`, `audit_log` (esquema en §6).
@@ -122,6 +125,8 @@ Esfuerzo orientativo para una persona con dedicación parcial: **S** ≤ 3 días
 ### Fase 3 — Ledger de uso y cuotas (L, producto)
 
 **Por qué:** el budget actual es un contador; no permite auditar, reconciliar ni cobrar.
+
+**Estado 2026-12-01:** `usage_events`, writer asíncrono, reconciliación ledger↔budget, alerta de desvío y dead-letter con replay están implementados. Faltan cuotas por tenant/modelo contra el ledger, exportación y un spool durable si Postgres cae después del arranque.
 
 **Entregables:**
 - `usage_events` append-only con `request_id`, tenant, key, proveedor, modelo, tokens, coste, estado y latencia.
@@ -148,6 +153,8 @@ Esfuerzo orientativo para una persona con dedicación parcial: **S** ≤ 3 días
 
 **Por qué:** tres proveedores no justifican un gateway; el valor está en cambiar de proveedor sin cambiar de SDK.
 
+**Estado 2026-12-01:** adaptador OpenAI-compatible, presets, Azure y backends locales implementados. Bedrock/Vertex nativos y fixtures por proveedor siguen pendientes.
+
 **Entregables:**
 - Adaptador **OpenAI-compatible genérico**: `base_url`, `api_key`, cabecera de auth configurable, path de chat/embeddings/models, timeouts. Presets para Groq, DeepSeek, OpenRouter, Ollama y vLLM.
 - Azure OpenAI (deployment name, `api-version`), AWS Bedrock (SigV4, modelos con prefijo de proveedor), Google Vertex (OAuth/service account).
@@ -160,11 +167,13 @@ Esfuerzo orientativo para una persona con dedicación parcial: **S** ≤ 3 días
 
 **Por qué:** el admin puede reescribir configuración y el gateway guarda claves de proveedor; el riesgo no es teórico.
 
+**Estado 2026-12-01:** SSRF con DNS pinneado y redirects denegados, auditoría persistente de mutaciones de control plane, rotación de admin key en caliente, admin loopback por defecto y `/metrics` con token opcional están implementados. Faltan secret manager, PII, mTLS e identidad de operador.
+
 **Entregables:**
-- **SSRF:** validar `base_url` (https por defecto, allowlist de hosts, bloqueo de IP privadas/loopback/link-local, no seguir redirects a hosts no permitidos, timeout de DNS).
+- **SSRF:** validar `base_url` (https por defecto, allowlist de hosts, bloqueo de IP privadas/loopback/link-local, no seguir redirects a hosts no permitidos, timeout de DNS). *Implementado: https/privadas/metadata, resolución y pinning en dial, redirects denegados; falta allowlist de hosts por nombre.*
 - **Secretos:** interfaz `SecretProvider` (env, archivo, Vault/AWS Secrets Manager); nunca secretos en el YAML versionado; rotación sin reinicio cuando el backend lo permita.
 - **PII:** hooks de redacción antes de logs y de caché; por defecto no registrar prompts ni respuestas.
-- **Admin:** auditoría de accesos (implementada como log `admin_audit`, no persistente), mTLS o NetworkPolicy (NetworkPolicy ya existe), rotación de `ADMIN_API_KEY` sin reinicio (hecha), `/metrics` autenticado o en un listener interno (pendiente).
+- **Admin:** auditoría de accesos y mutaciones (`audit_log` persistente para tenants/keys y `admin_audit` en logs), mTLS o NetworkPolicy (NetworkPolicy existe; mTLS pendiente), rotación de `ADMIN_API_KEY` sin reinicio (hecha), `/metrics` con token bearer opcional (hecho). Falta identidad de operador real (SSO).
 - **Multi-tenant:** pruebas de que un tenant no puede leer caché, contadores ni budget de otro; límites de modelo y de tokens por tenant.
 
 **Aceptación medible:** suite de abuso (SSRF a `127.0.0.1`, `169.254.169.254`, redirect a interno) bloqueada; grep de logs de una suite de 1 000 peticiones no contiene claves ni prompts; rotación de admin key probada en caliente.
@@ -172,6 +181,8 @@ Esfuerzo orientativo para una persona con dedicación parcial: **S** ≤ 3 días
 ### Fase 7 — SLOs y backpressure (M, producto)
 
 **Por qué:** sin límites de concurrencia, una subida de latencia del proveedor se convierte en OOM o en timeouts en cascada.
+
+**Estado 2026-12-01:** alertas y dashboards versionados (incluido `PrometheusRule` en Helm). Faltan SLOs publicados, límite de concurrencia, cola acotada y ensayo de carga.
 
 **Entregables:**
 - SLOs publicados (disponibilidad, error rate, latencia de overhead, frescura de configuración).
@@ -184,6 +195,8 @@ Esfuerzo orientativo para una persona con dedicación parcial: **S** ≤ 3 días
 ### Fase 8 — Empaquetado y entrega (M, producto)
 
 **Por qué:** los manifiestos K8s actuales son un ejemplo, no un producto instalable.
+
+**Estado 2026-12-01:** Helm chart de producción con PrometheusRule y `make deploy-validate` implementados. Faltan Terraform y e2e en kind.
 
 **Entregables:** Helm chart (values, probes, HPA, PDB, ServiceMonitor, NetworkPolicy), módulo Terraform para el despliegue gestionado, e2e en kind con upstream falso, guía de upgrade/rollback y migraciones.
 
@@ -236,23 +249,23 @@ Prioridad: **P0** bloquea adopción; **P1** necesaria para operar; **P2** mejora
 | R-29 | Helm + Terraform + e2e kind | 8 | P1 | Alto | M | Producto |
 | R-30 | UI mínima de tenants/keys/consumo | 9 | P2 | Medio | M | Producto |
 
-**Estado del backlog a 2026-11-29.** Solo se marcan como cerrados o parciales los items tocados hasta esta ronda; el resto sigue pendiente.
+**Estado del backlog a 2026-12-01.** Se marcan como cerrados o parciales los items tocados hasta esta ronda; los no tocados siguen pendientes.
 
-**Actualización 2026-11-29 (control plane y reconciliación):** R-06 cerrado (CRUD de tenants/keys con auditoría persistente), R-07 cerrado (rotación con solape configurable), R-08 parcial (claves propagadas por revisión; la configuración sigue en YAML) y R-12 cerrado (reconciliación periódica con métricas y alerta). R-05 sigue parcial: faltan proveedores, rutas, budgets y versionado de configuración.
+**Actualización 2026-11-29 (control plane y reconciliación):** R-06 cerrado (CRUD de tenants/keys con auditoría persistente), R-07 cerrado (rotación con solape configurable), R-08 parcial (claves propagadas por revisión; la configuración sigue en YAML) y R-12 cerrado (reconciliación periódica con métricas y alerta). R-05 se cerró en la ronda siguiente con el runner de migraciones y las migraciones 0001–0003.
 
 | ID | Estado | Evidencia / qué falta |
 |---|---|---|
 | R-01 | **Cerrado** | `redocly lint --max-problems 0` (OpenAPI 3.1, zero warnings) y `oasdiff breaking --fail-on ERR` contra la rama base del PR o el tip remoto anterior (`github.event.before`) en push directo, en el job `openapi` de CI. Los cambios incompatibles intencionados requieren el marcador `[openapi-breaking-approved]`. Local: `make openapi-lint` / `make openapi-breaking`. |
 | R-03 | **Cerrado** | `internal/idempotency`: `Idempotency-Key` por tenant+ruta, fingerprint del body, replay de 2xx con `Idempotent-Replayed`, 409 `idempotency_key_reuse`/`in_progress`, single-flight local + lock Redis `SET NX`; store LRU acotado + Redis. Tests unitarios, de middleware y de integración cross-réplica. |
 | R-02 | **Cerrado** | Job `conformance` de CI: gateway real + upstream falso stdlib, `openai==3.51.0` (Python) y `openai@7.57.0` (Node) cubriendo chat, streaming con usage, tools, embeddings, `/v1/models`, 404 e idempotencia. `make conformance` en local. |
-| R-04 | **Cerrado** | Gate de cobertura 65 % con `-coverpkg=<módulo>/...` (actual 66.8 %; `./...` instrumenta también la stdlib en Go 1.26), job de integración con Redis real que falla si no hay Redis (`REQUIRE_REDIS=1`, cero SKIPs) y conformance SDK. |
-| R-05 | **Parcial** | Runner de migraciones embebidas con checksum y advisory lock; esquema `usage_events` más `tenants`, `api_keys`, `audit_log` y `control_plane_state`. Faltan proveedores/rutas/budgets y versionado de configuración. |
+| R-04 | **Cerrado** | Gate de cobertura 65 % con `-coverpkg=<módulo>/...` (actual **67.8 %**, 2026-12-01; `./...` instrumenta también la stdlib en Go 1.26), job de integración con Redis y Postgres reales que falla si faltan (`REQUIRE_REDIS=1`/`REQUIRE_POSTGRES=1`, cero SKIPs) y conformance SDK. |
+| R-05 | **Cerrado** | Runner de migraciones embebidas con checksum y advisory lock; migraciones `0001` (usage_events), `0002` (tenants/api_keys/audit_log/control_plane_state) y `0003` (elimina el unique global de idempotencia). Las tablas de configuración de proveedores/rutas/budgets son alcance de R-08/R-11, no una migración pendiente. |
 | R-06 | **Cerrado** | Admin CRUD de tenants (`GET/POST /admin/tenants`, `GET/PATCH /admin/tenants/{slug}`) y API keys (list/create/revoke/rotate) sobre Postgres, con auditoría persistente y validación de scopes/slug. |
 | R-08 | **Parcial** | Propagación de claves entre réplicas por `control_plane_state.revision` (poll ≤ `control_plane.reload_interval`, 5s por defecto) y refresco inmediato en la réplica que atiende la mutación. La configuración de proveedores/routing sigue siendo YAML. |
-| R-10 | **Parcial** | `internal/ledger` + `migrations/0001_usage_events.sql`: writer asíncrono acotado, lotes idempotentes, métricas y test de integración Postgres. Faltan cuotas y un spool durable si Postgres cae tras el arranque. |
+| R-10 | **Cerrado** | `internal/ledger` + migraciones `0001`/`0003`: writer asíncrono acotado, inserts idempotentes por `event_id`, dead-letter acotado con replay documentado, métricas de cola/errores y test de integración Postgres. Sin spool durable si Postgres cae tras el arranque (gap conocido). |
 | R-12 | **Cerrado** | `internal/ledger/reconcile.go` compara el mes UTC en curso contra `budget.UsageSnapshot` cada `ledger.reconcile_interval` (1h por defecto), exporta `gateway_ledger_reconciliation_drift_{usd,tokens,ratio}` y la alerta `LedgerBudgetDrift`; no repara contadores. |
 | R-07 | **Cerrado** | Revocación y rotación atómicas en Postgres, propagadas por revisión (≤ 5 s por defecto) y refresco inmediato local. `?overlap=` conserva la key vieja hasta 24 h para desplegar la nueva; `previous_key_retires_at` expone el corte. |
-| R-09 | **Parcial** | `audit_log` persistente para mutaciones de tenants/keys (actor fingerprint, acción, before/after redactado) y `admin_audit` en slog para el resto; `PATCH /admin/config` aún no escribe en la tabla y no hay identidad de operador real. |
+| R-09 | **Parcial** | `audit_log` persistente para mutaciones de tenants/keys (actor fingerprint, acción, before/after redactado) y `admin_audit` en slog para el resto; `PATCH /admin/config` aún no escribe en la tabla y no hay identidad de operador real (SSO). |
 | R-13 | **Parcial** | Catálogo versionado y tarifas por millón con cache read/write; falta precio efectivo por fecha. |
 | R-15 | **Cerrado** | `internal/capability` define `Set`/`Overrides`/`Table` con defaults por proveedor y overrides por modelo/glob; `providers.<name>.capabilities` en YAML; `GET /admin/providers` expone el set efectivo. |
 | R-16 | **Cerrado** | `Registry.ResolveForChat` y `RemapForFallbackWithCapabilities` filtran weighted/patrón/fallback por capacidades; hedge y streaming también. Fallback sin candidato compatible registra `gateway_capability_mismatches_total` y no degrada tools/visión/JSON. |
@@ -261,21 +274,27 @@ Prioridad: **P0** bloquea adopción; **P1** necesaria para operar; **P2** mejora
 | R-19 | **Cerrado** | Presets Groq, DeepSeek, OpenRouter, Together, Fireworks, Mistral, xAI, Ollama, vLLM, LM Studio, llama.cpp y Azure; backends locales sin API key. |
 | R-20 | **Parcial** | Azure OpenAI funciona vía preset (deployment + api-version + api-key); no hay cliente nativo ni auto-discovery de deployments. |
 | R-23 | **Cerrado** | Strict valida https y hosts literales; en dial se resuelven y validan todas las IPs, se marca metadata siempre, se dialea la IP pinneada y `CheckRedirect` rechaza cualquier redirección. Tests de rebinding, redirect y metadata en `internal/provider/ssrf_test.go`. |
-| R-26 | **Parcial** | Admin key rota sin reiniciar; `/metrics` sigue sin autenticación. |
-| R-28 | **Parcial** | Dashboard Grafana y reglas Prometheus versionados; SLOs medidos y alertmanager siguen pendientes. |
+| R-26 | **Cerrado** | Admin key rota sin reiniciar; `/metrics` exige `Authorization: Bearer` cuando se define `server.metrics_token` (16–512, SHA-256 en tiempo constante, redactado en admin), con `bearer_token_file`/ServiceMonitor `authorization` documentados. |
+| R-28 | **Parcial** | Dashboard Grafana y 23 reglas Prometheus (10 recording + 13 alertas) versionadas, `PrometheusRule` renderizado por Helm y validado con `promtool`; SLOs medidos, Alertmanager y e2e de alertas siguen pendientes. |
 | R-29 | **Parcial** | Helm chart de producción (`deploy/helm/llm-api-gateway`); faltan Terraform y e2e en kind. |
 
-Todo lo demás (R-11, R-14, R-21, R-22, R-24, R-25, R-27, R-30) sigue **pendiente**.
+**Ronda 2026-12-01 (hardening v1.3.0).** Cerrados en esta ronda: R-05 (migraciones), R-10 (ledger + dead-letter), R-26 (`/metrics` autenticable) y las brechas que no tenían fila propia: sanitizador Gemini sin mutar el schema, eventos del ledger sin unique global, throttle que no bloquea una credencial válida, identidad `internal/tenant`, `trusted_proxies`, `resilience.hedge.timeout`, timeout de primer chunk con breaker/fallback, error primario preservado, modelo efectivo en coste/ledger, cache-write de Anthropic, label `model` acotado, `PrometheusRule`/job en Helm, tracing con UID sin passwd, compose en clon limpio, digests Docker y gates de deploy/Postgres en CI.
+
+**Pendiente real tras la ronda:** R-08 (config CRUD/versionado), R-09 (identidad de operador), R-11 (cuotas por tenant/modelo), R-13 (precio efectivo por fecha), R-14 (budget restante/burn rate), R-20 (Azure nativo), R-21 (Bedrock/Vertex), R-22 (fixtures), R-24 (secret manager), R-25 (PII), R-27 (backpressure), R-28 (SLOs/Alertmanager), R-29 (Terraform/kind) y R-30 (UI).
+
+Quedan pendientes R-11, R-14, R-21, R-22, R-24, R-25, R-27 y R-30; R-08, R-09, R-13, R-20, R-28 y R-29 son parciales.
 
 **Fuera de alcance hasta que lo pidan clientes:** operador de Kubernetes, plugins WASM, facturación con Stripe, multi-región activo-activo, fine-tuning, batches, realtime API.
 
-**Dependencias críticas:** R-05 sigue bloqueando el CRUD de proveedores/rutas y las cuotas (R-11). R-06/R-07/R-08 están cubiertos para tenants/keys. R-10 (parcial) bloquea R-11/R-14; R-12 ya está cubierto. R-15 bloquea R-16/R-17. La secuencia original recomendaba R-05 antes que R-18; esta ronda priorizó R-18/R-19 por ser una barrera de adopción open source, aceptando que el control plane siga pendiente.
+**Dependencias críticas:** R-05, R-06, R-07, R-10, R-12 y R-15–R-19 están cerrados. R-08 (configuración de proveedores/rutas) es lo que bloquea R-11/R-14, la UI (R-30) y la coherencia total entre réplicas; R-20 y R-29 son parciales. La secuencia original recomendaba R-05 antes que R-18; ambos están hechos, así que el siguiente bloque es cuotas + configuración + UI + SLOs, no más proveedores.
 
 ---
 
 ## 6. Esquema SQL mínimo (Postgres 15+)
 
 Objetivo: control plane persistente y ledger. El data plane **no consulta estas tablas en el hot path**; recibe un snapshot de configuración y emite eventos de uso. Las claves de proveedor se referencian (`secret_ref`), nunca se guardan en claro.
+
+**Estado 2026-12-01:** implementado el subconjunto `tenants`, `api_keys`, `audit_log`, `control_plane_state` y `usage_events` (migraciones `0001`–`0003`). Las tablas `providers`, `models`, `prices`, `routes` y `budgets` de este esquema siguen siendo el objetivo de R-08/R-11, no el estado actual.
 
 ```sql
 -- Extensiones: gen_random_uuid() es nativo en PG13+; pgcrypto solo si se usa digest().
@@ -389,9 +408,9 @@ create table usage_events (
 );
 create index usage_events_tenant_time_idx on usage_events (tenant_id, created_at desc);
 create index usage_events_request_idx on usage_events (request_id);
-create unique index usage_events_idempotency_idx
-    on usage_events (tenant_id, idempotency_key)
-    where idempotency_key is not null;
+-- No unique (tenant_id, idempotency_key): dos peticiones facturables pueden
+-- reutilizar la key. La idempotencia de ingesta es solo por event_id.
+create unique index usage_events_event_id_idx on usage_events (event_id);
 
 create table audit_log (
     id          bigserial primary key,
@@ -411,7 +430,7 @@ create index audit_log_target_idx on audit_log (target_type, target_id);
 **Notas de diseño:**
 
 - `usage_events` crece rápido: en producción, particionar por mes (`partition by range (created_at)`) y exportar antes de borrar. El `bigserial` por partición requiere planificación; alternativa: `uuid` + índice por fecha.
-- El ledger no debe bloquear la respuesta. El data plane encola en memoria con límite; si la cola está llena, se descarta el evento y se incrementa una métrica (nunca se bloquea el chat). Un proceso de ingesta idempotente usa `event_id` para evitar duplicados.
+- El ledger no debe bloquear la respuesta. El data plane encola en memoria con límite; si la cola está llena o un lote agota los reintentos, se escribe un dead-letter acotado (event_id, tenant, modelo, tokens, coste; nunca prompts), se incrementa `gateway_ledger_events_total{result="deadletter"}` y se alerta con `LedgerDeadLetters`. Un proceso de ingesta idempotente usa `event_id` para evitar duplicados.
 - `api_keys.key_hash` sin pepper es aceptable solo si las keys son aleatorias de alta entropía (≥ 128 bits). Si se permiten keys elegidas por el usuario, usar Argon2id.
 - `audit_log` es append-only; los cambios de configuración deben escribir `before/after` redactados.
 - Migraciones: una herramienta, un directorio `migrations/`, checksum y bloqueo; el arranque del control plane falla si el esquema no está al día.
@@ -434,17 +453,19 @@ Un release se etiqueta solo si:
 
 ## 8. Qué haría primero (orden de ejecución real)
 
-1. **R-05 completo + R-11** (3–4 semanas): CRUD/versionado de proveedores y rutas y cuotas contra el ledger. R-06 está cerrado y R-07/R-08 cubiertos para claves; el siguiente bloque es el resto del control plane.
-2. **R-11/R-14** (2–3 semanas): cuotas por tenant/modelo contra el ledger y burn rate. R-10 y R-12 ya están cubiertos; esto es lo que convierte “gateway bonito” en “servicio facturable”.
-3. **R-18/R-19** (2–3 semanas): proveedor genérico y presets. R-15/R-16/R-17 ya están cerrados; aquí el producto se vuelve útil fuera de OpenAI.
-4. **R-23/R-24/R-27/R-28** (2–3 semanas): seguridad y operación. Sin esto no pasa una revisión seria de compra.
-5. **R-29/R-30** (2 semanas): entrega instalable y consola mínima.
+1. **R-11 + R-14** (3–4 semanas): cuotas por tenant/modelo contra el ledger y métrica de budget restante/burn rate. R-05/R-06/R-07/R-10/R-12 ya están cerrados; esto convierte “gateway bonito” en “servicio facturable”.
+2. **R-08** (2–3 semanas): CRUD/versionado de proveedores, rutas y budgets, y propagación de esa configuración entre réplicas. Las claves ya se propagan; la configuración sigue en YAML.
+3. **R-30 + R-09** (2 semanas): UI mínima de tenants/keys/consumo y, si el admin va a salir de loopback, identidad de operador (SSO) en vez de una única admin key compartida.
+4. **R-28 + R-27** (3 semanas): SLOs medidos, presupuesto de load test, límite de concurrencia y shedding. Las alertas ya están versionadas y validadas con `promtool`; falta demostrar el comportamiento bajo carga.
+5. **R-24/R-25/R-29** (opcional, 3–4 semanas): secret manager, PII y Terraform/kind para una entrega enterprise.
 
-**Lo que no haría:** añadir 10 proveedores antes de tener ledger y cuotas; montar una UI antes de que el admin API sea estable; optimizar nanosegundos del limiter mientras el control plane es un YAML.
+**Lo que no haría:** añadir 20 proveedores antes de tener cuotas y configuración; montar una UI antes de que exista el CRUD de configuración que debe editar; optimizar nanosegundos del limiter mientras el negocio sigue sin cuotas medidas.
 
 ---
 
-## 9. Estado de la sesión 2026-11-13
+## 9. Estado de las sesiones
+
+### 9.1 Sesión 2026-11-13
 
 Commits de la rama `docs/final` (docs) sobre `main` en `f8663d0`; los cambios de código ya estaban mergeados en `main`:
 
@@ -465,7 +486,36 @@ Commits de la rama `docs/final` (docs) sobre `main` en `f8663d0`; los cambios de
 | Docs | README/RUNBOOK/ARCHITECTURE/OpenAPI/SECURITY/CONTRIBUTING/BENCH/ROADMAP sincronizados; ADR-005; cobertura medida 66.0 % y benchmarks locales | este repo |
 | Tests | Cobertura real 66.0 % (`-coverpkg=./...`, 2026-11-13, `f8663d0`); suite de integración Redis con `-tags=integration` (requiere `REDIS_URL`) | `go test ./... -coverpkg=./...`, `go test -tags=integration ./...` |
 
-**Lo que sigue pendiente y no se debe presentar como hecho:** Postgres/control plane persistente, CRUD de tenants/keys, ledger de uso y reconciliación, cuotas por tenant contra ledger, proveedor OpenAI-compatible genérico y adaptadores enterprise (Azure/Bedrock/Vertex), UI, SLOs medidos, load/chaos testing, `/metrics` autenticado, secret manager, PII, mTLS, Helm/Terraform y e2e en kind.
+**Lo que seguía pendiente el 2026-11-13 (histórico, superado por 9.2):** Postgres/control plane persistente, CRUD de tenants/keys, ledger de uso y reconciliación, cuotas por tenant contra ledger, proveedor OpenAI-compatible genérico y adaptadores enterprise, UI, SLOs medidos, load/chaos testing, `/metrics` autenticado, secret manager, PII, mTLS y Helm/Terraform/e2e.
+
+### 9.2 Ronda 2026-12-01 (hardening v1.3.0)
+
+Base `main` @ `e232acc`; HEAD de código `e469ffb`. Ocho ramas de código mergeadas con `--no-ff`, más esta rama de documentación:
+
+| Rama | Merge | Qué cerró |
+|---|---|---|
+| `fix/gemini-schema` | `fc5b254` | A1: el sanitizador Gemini ya no muta el schema compartido (crash con hedge) y devuelve copia. |
+| `fix/identity` | `76dd635` | H10/H16: `internal/tenant`, `X-Tenant-ID` sin autoridad, `anonymous` con auth off, rate limit por peer, `X-Request-ID` validado. |
+| `fix/ledger` | `2c7b9b8` | H2/H3: migración 0003 sin unique global de idempotencia, dead-letter acotado, métrica y alerta. |
+| `fix/dataplane` | `e2e95de` | A2–A9: timeout de primer chunk con breaker/fallback, error primario preservado, `resilience.hedge.timeout`, modelo efectivo, CORS único, replay con Request-ID, `max_ttl: 0`, OpenAPI 405/500. |
+| `fix/billing` | `0db433d` | H4/H15: cache-write de Anthropic tarifado, label `model` acotado. |
+| `chore/ops-ci` | `eaa8ca5` | H5–H8: Postgres real en CI, `deploy-validate`, `PrometheusRule`/job en Helm, tracing sin passwd, compose limpio, digests Docker, Dependabot y `go mod tidy`. |
+| `fix/auth-throttle` | `2691240` | H1/H11/H13: throttle que valida antes de bloquear, `trusted_proxies` desplegado, admin loopback por defecto, reload documentado. |
+| `fix/control-security` | `e469ffb` | H9/H14: `/metrics` con token opcional y rotación de keys caducadas rechazada. |
+| `docs/release-v1.3` | esta rama | A10/H12/H17/H18: README, ROADMAP, RUNBOOK, SECURITY, ARCHITECTURE, PROVIDERS, OpenAPI, CHANGELOG y VERSION. |
+
+**Commits:** **53** desde `e232acc` hasta `e469ffb` (45 sin merge + 8 merges), más 7 commits de esta rama de docs = **60**.
+
+**Gates medidos (2026-12-01, Go 1.26 en Docker):**
+
+- `go vet ./...` limpio; `go test ./... -race -count=1 -shuffle=on` verde.
+- Cobertura **67.8 %** con `-coverpkg=github.com/Francisco-cor/LLM-API-Gateway/...`; floor de CI 65 %.
+- `golangci-lint v2.15.0`: 0 issues.
+- `make deploy-validate`: `helm lint --strict` OK; kubeconform 5/5 (chart) y 10/10 (K8s) válidos; `promtool` 23 reglas; compose dev/prod OK; actionlint y shellcheck OK.
+- Integración Redis+Postgres: **28 PASS, 0 SKIP** con `REQUIRE_REDIS=1`/`REQUIRE_POSTGRES=1`.
+- `go.mod`: **10 módulos directos**; **23 familias** `gateway_*` en `internal/metrics/metrics.go`.
+
+**Pendiente real:** R-08 (config CRUD/versionado), R-11/R-14 (cuotas y burn rate), R-30 (UI), R-28 (SLOs/Alertmanager), R-27 (backpressure/load), R-24/R-25 (secret manager/PII) y R-29 (Terraform/kind).
 
 ## 10. Enlaces
 

@@ -207,6 +207,29 @@ degrading.
   target itself and bypass the dial-time guard. Use network policy for egress.
 - TLS verification is the Go default; the dial override does not disable it.
 
+## Fallback, sampling hints and hedge
+
+Fallback does **not** translate OpenAI sampling hints into Anthropic or Gemini
+semantics. `seed`, `logprobs`, `n` and penalties are passthroughs whose support
+depends on the adapter:
+
+- Anthropic rejects `n>1`, `seed`, non-zero `presence_penalty`/`frequency_penalty`,
+  `logprobs` and non-text `response_format` with `400 unsupported_parameter`.
+- Gemini rejects `n>1`.
+- OpenAI forwards these fields as provided.
+
+When the primary fails and a fallback cannot adapt the request, the gateway keeps
+the **primary** provider error: a fallback's translation `400` cannot mask a
+primary 429/502/503. This is why a request that works on OpenAI may still fail
+over on Anthropic; capability hints and sampling fields need to be accepted by
+every candidate in `fallback_chain`.
+
+Hedging is non-streaming only and races the primary against up to two fallbacks
+after `resilience.hedge.delay` (300 ms). `resilience.hedge.timeout` (60 s default)
+bounds the whole hedged dispatch. Streaming never hedges; a first-chunk timeout is
+a provider failure that opens the breaker and tries fallback, and the gateway
+returns `504` only when every candidate times out before its first chunk.
+
 ## Limitations
 
 - Native Anthropic/Gemini adapters translate the OpenAI pivot; they do not

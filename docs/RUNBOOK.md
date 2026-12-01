@@ -2,7 +2,7 @@
 
 > **Audiencia:** quien esté de guardia con acceso al cluster, al admin API y a Redis/Prometheus.
 > **Principio:** primero confirmar el síntoma con datos, después mitigar, después entender. No reinicies “por si acaso”: el gateway drena y el estado de budget/limiter vive en Redis o en memoria.
-> SLOs y alertas de este documento son **propuestos**: el gateway todavía no mide todos los SLI necesarios (ver §7).
+> SLOs de este documento son **propuestos**; las alertas de §7 son las reglas reales de `deploy/prometheus/rules/gateway.yaml`.
 
 ---
 
@@ -65,7 +65,7 @@ Semántica exacta:
 - `/health` y `/livez` devuelven **200 siempre** mientras el proceso viva; `ready` refleja el drenaje.
 - `/readyz` devuelve **503** si `ready=false` (drenando) o si **0 proveedores** están sanos; en caso contrario 200. Cachea el resultado `health.readiness_cache_ttl` (15 s por defecto, 30 s en `config.prod.yaml`).
 - `/health/providers` devuelve **200 incluso con `overall: degraded`**; no es un probe de Kubernetes. Con `health.skip_expensive_checks: true`, Anthropic aparece como `skipped`; `/readyz` lo cuenta como sano, pero `/health/providers` marca `overall: degraded` porque cualquier estado distinto de `healthy` degrada el agregado. **Es esperado, no es un incidente.**
-- `/metrics` es Prometheus y **no está autenticado** (el middleware de auth lo excluye). En producción, restringe el acceso por red o métrica interna (roadmap R-26).
+- `/metrics` es Prometheus. Es público por defecto; si defines `server.metrics_token` exige `Authorization: Bearer <token>` (401 sin él), y `/livez`/`/readyz` siguen públicos. Restringe además el acceso por red.
 
 ---
 
@@ -102,7 +102,7 @@ curl -sS -X POST http://127.0.0.1:8081/admin/reload \
   -H "Authorization: Bearer $ADMIN_API_KEY"
 ```
 
-**Importante:** `server.port`, `server.read_timeout`/`write_timeout`, `admin.port`, `admin.bind_address`, `admin.pprof_enabled`, `ledger.*`, `control_plane.*` y `logging.format` requieren reinicio. Al recargar **se aplica el resto de la configuración** y esos campos se reportan como deferred/warnings; el proceso sigue con el valor anterior hasta el reinicio (no es un error). `POST /admin/reload` los devuelve en `warnings`; `SIGHUP` y el watcher solo los registran en el log. `logging.format` mantiene el handler actual con un warning y no aparece en `warnings`. La **admin key sí se rota en caliente** (§4.6). También se recargan `auth.enabled`, la pepper, CORS, `logging.level`, rate limit (incluido token bucket), cache, resiliencia, rutas, health, budget, pricing y proveedores. `PATCH /admin/config` solo expone rate limit, cache, health, resiliencia, routing y logging; auth/CORS/proveedores se cambian editando el archivo y recargando. **El PATCH es solo en memoria**: no reescribe el YAML (evita filtrar secretos resueltos y funciona con ConfigMap read-only); para persistir, edita el archivo y recarga.
+**Importante:** `server.port`, `server.read_timeout`/`write_timeout`, `server.metrics_token`, `admin.port`, `admin.bind_address`, `admin.pprof_enabled`, `ledger.*`, `control_plane.*` y `logging.format` requieren reinicio. Al recargar **se aplica el resto de la configuración** y esos campos se reportan como deferred/warnings; el proceso sigue con el valor anterior hasta el reinicio (no es un error). `POST /admin/reload` los devuelve en `warnings`; `SIGHUP` y el watcher solo los registran en el log. `logging.format` mantiene el handler actual con un warning y no aparece en `warnings`. La **admin key sí se rota en caliente** (§4.6). También se recargan `auth.enabled`, la pepper, CORS, `logging.level`, rate limit (incluido token bucket), cache, resiliencia, rutas, health, budget, pricing y proveedores. `PATCH /admin/config` solo expone rate limit, cache, health, resiliencia, routing y logging; auth/CORS/proveedores se cambian editando el archivo y recargando. **El PATCH es solo en memoria**: no reescribe el YAML (evita filtrar secretos resueltos y funciona con ConfigMap read-only); para persistir, edita el archivo y recarga.
 
 ### 3.1 Modo strict
 
@@ -284,7 +284,7 @@ curl -sS http://localhost:8080/metrics | grep -E 'gateway_stream_(ttft|duration)
 4. Marca la vieja como `expires_at` pasada o elimínala y recarga.
 5. Verifica 401 con la vieja y 200 con la nueva.
 
-**Keys del control plane (Postgres):** `POST /admin/tenants/{slug}/keys/{id}/rotate?overlap=15m` crea la nueva key y programa la vieja para dejar de autenticar en `now + overlap` (máximo 24h). La respuesta trae `key` (solo una vez) y `previous_key_retires_at`. Despliega la nueva antes del corte; con `overlap=0` la vieja se revoca de inmediato. La propagación a réplicas es ≤ `control_plane.reload_interval` (5s por defecto). No necesitas `SIGHUP`.
+**Keys del control plane (Postgres):** `POST /admin/tenants/{slug}/keys/{id}/rotate?overlap=15m` crea la nueva key y programa la vieja para dejar de autenticar en `now + overlap` (máximo 24h). La respuesta trae `key` (solo una vez) y `previous_key_retires_at`. Despliega la nueva antes del corte; con `overlap=0` la vieja se revoca de inmediato. La propagación a réplicas es ≤ `control_plane.reload_interval` (5s por defecto). No necesitas `SIGHUP`. Una key de origen ya caducada se rechaza con `400` (`source key expired at ...; create a new key instead`): crea una key nueva, no rotes una credencial muerta.
 
 **Pepper (`auth.key_pepper` / `AUTH_KEY_PEPPER`):** se re-hashean las keys al recargar; cambiar la pepper no requiere migración en disco, pero invalida cualquier hash calculado con la anterior. Rota pepper y keys en la misma recarga para no dejar una ventana con hashes mixtos.
 
@@ -378,14 +378,14 @@ Con `auth.enabled: true`:
 - Una key sin el scope recibe **403** con `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."` y `code: insufficient_scope`. No es un problema de credencial: no rotes la key, corrige los scopes.
 - Key ausente, inválida o expirada → **401** `invalid_api_key`. Tras 20 fallos por IP en un minuto, el gateway devuelve **429** `too_many_authentication_failures` con `Retry-After` (estado local al proceso).
 - `auth.enabled` se puede activar/desactivar con `SIGHUP`/reload; el middleware ya está instalado.
-- El tenant se deriva **solo** de la key autenticada: se ignora y se sobrescribe cualquier `X-Tenant-ID` del cliente. Con auth desactivada, `X-Tenant-ID` es controlado por el cliente y solo es aceptable en desarrollo.
+- El tenant se deriva **solo** de la key autenticada: se ignora y se sobrescribe cualquier `X-Tenant-ID` del cliente. Con auth desactivada no hay tenant: todo va a `anonymous` y `X-Tenant-ID` se ignora (solo se copia al log para correlación); el rate limit se ancla al peer.
 - Las keys deben tener ≥ 32 caracteres si `admin.allow_insecure` es false. En dev se permite una key corta; en strict nunca.
 
 ### 4.11 429 `too_many_authentication_failures` (throttle de credenciales)
 
-**Síntomas:** clientes con una API key **válida** reciben 429 con `{"error":{"code":"too_many_authentication_failures"}}` y `Retry-After`, a menudo varios a la vez; el rate limit propio del tenant no está agotado.
+**Síntomas:** clientes **sin credencial o con una API key inválida** reciben 429 con `{"error":{"code":"too_many_authentication_failures"}}` y `Retry-After`, a menudo varios a la vez. Una key **válida** ya no recibe este 429: si la ves, comprueba que el `code` no sea `rate_limit_exceeded` (limiter del tenant) ni `insufficient_quota` (budget).
 
-**Causa:** el limiter de credenciales fallidas cuenta 401 por IP y ventana (20 fallos/minuto por defecto, estado local a cada proceso). Solo bloquea intentos con credencial inválida, pero el bucket es por IP de origen. Si todo el tráfico entra por ingress-nginx y `server.trusted_proxies` está vacío, `RemoteAddr` es la IP del pod del ingress para todos los clientes: 20 fallos anónimos llenan el bucket y cualquier cliente de esa réplica empieza a recibir 429 hasta que expire la ventana. Mira el cuerpo/`code` para distinguirlo del rate limit (`rate_limit_exceeded`) y del budget (`insufficient_quota`).
+**Causa:** el limiter de credenciales fallidas cuenta 401 por IP y ventana (20 fallos/minuto por defecto, estado local a cada proceso). La credencial se valida **antes** de consultar el throttle: una key válida pasa y resetea su contador, y solo los intentos inválidos se bloquean. El bucket sigue siendo por IP de origen: si todo el tráfico entra por ingress-nginx y `server.trusted_proxies` está vacío, `RemoteAddr` es la IP del pod del ingress para todos los clientes, así que 20 fallos anónimos pueden dejar sin servicio a los clientes **inválidos** de esa réplica (los válidos siguen pasando). Mira el cuerpo/`code` para distinguirlo del rate limit y del budget.
 
 **Comprobación:** el 429 de auth incluye `Retry-After`; el de rate limit también, así que confirma el `code` del cuerpo. Para ver la IP con la que se contabiliza cada petición, usa el log de acceso del ingress o reproduce con `curl -i` desde dos orígenes distintos.
 
@@ -527,7 +527,7 @@ psql "$LEDGER_POSTGRES_URL" -c "
 
 ## 5. Diagnóstico rápido con métricas
 
-Métricas reales (`internal/metrics/metrics.go`):
+Métricas reales (**23 familias** en `internal/metrics/metrics.go`):
 
 | Métrica | Tipo | Labels | Uso |
 |---|---|---|---|
@@ -608,7 +608,7 @@ reutilizan la misma `Idempotency-Key` con cuerpos distintos o que reintentan dem
 `result="miss"` con `replay` bajo significa que la ventana `idempotency.ttl` es corta para su
 patrón de reintentos.
 
-**No existe** hoy una métrica de budget restante, de tamaño de cola, de Redis up/down ni de latencia separada del upstream. No inventes paneles con esos nombres; están en el backlog (R-14, R-27, R-28).
+**No existe** hoy una métrica de budget restante, de Redis up/down ni de latencia separada del upstream (sí existe `gateway_ledger_queue_depth`). No inventes paneles con esos nombres; están en el backlog (R-14, R-27, R-28).
 
 ### 5.1 Scrape autenticado de `/metrics`
 
@@ -640,33 +640,37 @@ No medidos todavía; se publican para orientar la instrumentación y las alertas
 | Disponibilidad de API | `1 - (5xx / total)` en `/v1/*`, excluyendo 429 y errores 4xx del cliente | 99,9 % | 30 días | Un 502 por agotar fallbacks cuenta como no disponible |
 | Readiness | `/readyz` responde 200 | 99,95 % | 30 días | Requiere blackbox exporter |
 | Latencia de overhead | p95 de `gateway_request_duration_seconds` menos latencia del upstream | < 50 ms | 7 días | **No medible hoy**: el histograma incluye upstream; hace falta un timer interno |
-| Corrección de cuota | desvío ledger vs budget | < 0,5 % | diario | Requiere ledger (fase 3) |
-| Propagación de config | tiempo hasta que todas las réplicas ven una versión | < 5 s p95 | 30 días | Requiere versión en el snapshot (fase 2) |
-| Frescura del ledger | eventos perdidos / aceptados | < 0,1 % | 7 días | Requiere buffer + métrica de descarte |
+| Corrección de cuota | desvío ledger vs budget | < 0,5 % | diario | La reconciliación y la métrica ya existen; falta SLO medido y cuotas contra ledger |
+| Propagación de config | tiempo hasta que todas las réplicas ven una versión | < 5 s p95 | 30 días | Las claves se propagan por revisión; la configuración de proveedores/rutas sigue en YAML |
+| Frescura del ledger | eventos perdidos / aceptados | < 0,1 % | 7 días | Hay cola acotada, métricas y dead-letter; falta SLO medido en producción |
 
 Política de error budget: si se consume > 50 % del budget mensual en 7 días, se congelan cambios no urgentes y se prioriza estabilidad; si se consume el 100 %, solo se despliegan fixes.
 
 ---
 
-## 7. Alertas propuestas (Prometheus)
+## 7. Alertas desplegadas (Prometheus)
 
-Ajusta `job`, namespace y umbrales. Sin `for:` generoso, el ruido hace que nadie mire.
+Las reglas canónicas viven en [`deploy/prometheus/rules/gateway.yaml`](../deploy/prometheus/rules/gateway.yaml): **10 recording rules + 13 alertas**. El chart las copia a `deploy/helm/llm-api-gateway/files/rules/gateway.yaml`, CI compara ambas copias con `cmp`, y `make deploy-validate` las valida con `promtool check rules`. Se renderizan con `prometheusRule.enabled=true`; el `ServiceMonitor` fija `job="gateway"` por relabel, y por eso las expresiones filtran `job=~"gateway(-prod)?\|.*llm-api-gateway.*"` o usan una recording rule que ya lo hace.
 
-| Alerta | Expresión | Umbral | Acción |
-|---|---|---|---|
-| `GatewayDown` | `up{job="llm-api-gateway"} == 0` | 2 m | Comprobar pod, logs, `/health`; reiniciar si el proceso murió |
-| `ReadinessFailing` | `probe_success{job="llm-gateway-readyz"} == 0` | 5 m | `/readyz`, `/health/providers`, Redis, claves |
-| `High5xxRate` | 5xx / total | > 2 % durante 10 m | §4.2; distinguir 502 de proveedor vs bug |
-| `ProviderErrorSpike` | `sum by (provider)(rate(gateway_provider_errors_total[5m]))` | > 0,1/s durante 10 m | Identificar proveedor; fallback; estado upstream |
-| `CircuitOpen` | `max by (provider)(gateway_circuit_state) == 1` | 5 m | §4.3; no reiniciar en bucle |
-| `RateLimitSpike` | 429 / total | > 20 % durante 10 m | Puede ser abuso o límite mal dimensionado; revisar tenant |
-| `LatencyHigh` | p95 total | > 5 s durante 10 m | Depende del proveedor; comparar con su status |
-| `CostBurnHigh` | `sum(increase(gateway_cost_usd_total[1h])) * 24` | > 30 % del budget mensual configurado | Revisar tenants/modelos; el agregado no es por tenant |
-| `UsageLedgerDropped` | `rate(gateway_usage_events_dropped_total[5m])` | > 0 | **Métrica futura** (fase 3); si existe, investigar buffer/Postgres |
-| `RedisDown` | `redis_up == 0` (redis_exporter) | 2 m | §4.1; el budget fallará cerrado si `require_shared_store: true` |
-| `StreamTruncated` | `sum by (provider)(rate(gateway_provider_errors_total{code="stream_truncated"}[10m]))` | > 0 durante 10 m | §4.5; el cliente recibe `event: error` sin `[DONE]` |
-| `AdminAuthFailures` | `count_over_time` de `admin_audit` con `action=auth_failure` | > 10 en 10 m | §4.9; revisar IP/key, no rotar a ciegas |
-| `CacheHitRatioLow` | hit ratio con tráfico > 1 req/s | < 10 % durante 1 h | Solo si la caché está habilitada; revisar TTL/keys |
+Alertmanager no se despliega: sin `alerting` en `deploy/prometheus.yml`, estas alertas se ven en Prometheus pero no notifican.
+
+| Alerta | Expresión real | `for` | Sev | Acción |
+|---|---|---|---|---|
+| `GatewayDown` | `up{job=~"gateway(-prod)?\|.*llm-api-gateway.*"} == 0` | 2 m | critical | §2; pod, logs, `/livez` |
+| `High5xxRate` | `gateway:error_ratio5m > 0.02` | 10 m | critical | §4.2; distinguir 502 de proveedor vs bug |
+| `ProviderErrorSpike` | `gateway:provider_error_rate5m > 0.1` | 10 m | warning | §4.2; proveedor, fallback, status upstream |
+| `CircuitOpen` | `max by (provider) (gateway_circuit_state{job=~"gateway(-prod)?\|.*llm-api-gateway.*"}) == 1` | 5 m | warning | §4.3; no reiniciar en bucle |
+| `RateLimitSpike` | `gateway:rate_limited_ratio5m > 0.2` | 10 m | warning | §4.4/§4.11; abuso o límite mal dimensionado |
+| `LatencyHigh` | `gateway:latency_p95_5m > 5` | 10 m | warning | §4.2; el histograma incluye upstream |
+| `CostBurnHigh` | `gateway:monthly_cost_run_rate_usd > 30` | 15 m | warning | §4.4; 30 % del `monthly_usd` por defecto (100 USD); ajusta el umbral |
+| `StreamTruncated` | `sum by (provider) (rate(gateway_provider_errors_total{job=~"gateway(-prod)?\|.*llm-api-gateway.*",code="stream_truncated"}[10m])) > 0` | 10 m | warning | §4.5; timeouts/idle del upstream |
+| `FallbackSkipped` | `gateway:fallback_skipped_rate5m > 0` | 15 m | info | §5; `capabilities`, aliases o `fallback_chain` |
+| `CacheHitRatioLow` | `gateway:cache_hit_ratio5m < 0.1 and gateway:request_rate5m > 1` | 1 h | info | §5; solo si `cache.enabled` |
+| `LedgerBudgetDrift` | `max by (tenant) (gateway_ledger_reconciliation_drift_ratio) > 0.005` | 2 h | warning | §4.15; eventos perdidos, precios o mes |
+| `LedgerDeadLetters` | `increase(gateway_ledger_events_total{job=~"gateway(-prod)?\|.*llm-api-gateway.*",result="deadletter"}[5m]) > 0` | 5 m | warning | §4.13; replay del dead-letter |
+| `IdempotencyConflictSpike` | `gateway:idempotency_anomaly_rate5m > 0.05` | 15 m | warning | §5; reuso de `Idempotency-Key` o reintentos |
+
+`ReadinessFailing` y `RedisDown` siguen **comentadas** en el fichero porque requieren blackbox/redis_exporter que el repositorio no despliega; no las presentes como activas.
 
 Comandos de verificación por alerta:
 
