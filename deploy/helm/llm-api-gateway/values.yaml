@@ -192,10 +192,11 @@ config:
     format: json
   admin:
     port: 8081
-    # The admin Service is disabled by default. If you enable admin.enabled,
-    # this must stay 0.0.0.0 for the Service to reach the listener; additionally
-    # restrict port 8081 with NetworkPolicy or an mTLS proxy and rotate the key.
-    bind_address: 0.0.0.0
+    # Loopback by default: `kubectl port-forward` works with it and needs no
+    # Service. Enabling admin.enabled renders a Service that only reaches the
+    # listener when this is 0.0.0.0; switch it only together with a
+    # NetworkPolicy or mTLS proxy restricting port 8081, and rotate the key.
+    bind_address: 127.0.0.1
     api_key: ${ADMIN_API_KEY}
     allow_insecure: false
     pprof_enabled: false

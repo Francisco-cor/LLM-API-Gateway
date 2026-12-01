@@ -302,12 +302,13 @@ Streams have no retry, no hedge, no cache and no resume. A mid-stream cut cannot
 
 - `deployment.yaml`: 3 replicas, RollingUpdate, `terminationGracePeriodSeconds: 45`, probes `/livez` (10 s), `/readyz` (5 s), `/health` (startup), requests `500m/256Mi`, limits `1000m/512Mi`, `readOnlyRootFilesystem`, `runAsNonRoot: 65532`, dropped capabilities, `automountServiceAccountToken: false`, seccomp `RuntimeDefault` and a hostname `topologySpreadConstraint`.
 - `serviceaccount.yaml`: dedicated SA with the token not mounted.
-- `networkpolicy.yaml`: default-deny plus explicit ingress (ingress-nginx → 8080, monitoring → 8080, operations → 8081) and egress (DNS, Redis 6379, HTTPS 443 excluding RFC1918, OTLP 4317).
+- `networkpolicy.yaml`: default-deny plus explicit ingress (ingress-nginx → 8080, monitoring → 8080, namespaces labeled `llm-gateway.io/role=operations` → 8081) and egress (DNS, Redis 6379, HTTPS 443 excluding RFC1918, OTLP 4317).
 - `hpa.yaml`: 3 → 10 replicas, CPU 70 %, memory 80 %.
 - `pdb.yaml`: `minAvailable: 2`.
-- `service.yaml`: HTTP 80 → 8080; separate admin Service 8081.
+- `service.yaml`: HTTP 80 → 8080; no admin Service (the admin binds loopback and is reached with `kubectl port-forward`).
 - `servicemonitor.yaml`: scrapes `/metrics` on 8080 every 15 s.
-- `configmap.yaml`: production profile with auth and budget, `redis_url: ${REDIS_URL}`, `admin.bind_address: 0.0.0.0`, pprof off. The Deployment sets `GATEWAY_ENV=prod` (strict validation) and `GATEWAY_REPLICAS=3`.
+- `namespace.yaml`: creates `llm-gateway` with the `llm-gateway.io/role: operations` label; `kustomization.yaml` sets `namespace: llm-gateway` for every resource.
+- `configmap.yaml`: production profile with auth and budget, `redis_url: ${REDIS_URL}`, `admin.bind_address: 127.0.0.1`, pprof off. The Deployment sets `GATEWAY_ENV=prod` (strict validation) and `GATEWAY_REPLICAS=3`.
 
 Compose also ships a `prod` profile (`docker compose --profile prod up gateway-prod`): it mounts `config.prod.yaml`, sets `GATEWAY_ENV=prod`/`GATEWAY_REPLICAS`, runs read-only with a `/tmp` tmpfs, publishes only 8080, and requires the provider, gateway, admin and Redis variables. Release tags build `linux/amd64` + `linux/arm64`, publish an SPDX SBOM, and sign the image digest with cosign keyless.
 

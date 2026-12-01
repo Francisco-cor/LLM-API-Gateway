@@ -16,7 +16,7 @@
 | Redis | `6379` | rate limit distribuido, cache, budget | `internal/redisstore` |
 | Postgres | — | control plane opt-in (tenants/API keys, auditoría, revisión) y ledger de uso append-only | `internal/controlplane`, `internal/ledger`, `migrations/` |
 
-**Gotcha de Docker Compose:** `docker-compose.yaml` publica `8081`, pero `config.yaml` no define `admin.port`/`admin.bind_address`; el default es `127.0.0.1:8081` **dentro del contenedor**. Desde el host no se alcanza. Para operar el admin en local usa `config.dev.yaml` o define `admin.bind_address: 0.0.0.0` en un perfil propio y protégelo con red/firewall. En Kubernetes, `deploy/k8s/configmap.yaml` fija `0.0.0.0` y el Service `llm-api-gateway-admin` es `ClusterIP`.
+**Gotcha de Docker Compose:** `docker-compose.yaml` publica `8081`, pero `config.yaml` no define `admin.port`/`admin.bind_address`; el default es `127.0.0.1:8081` **dentro del contenedor**. Desde el host no se alcanza. Para operar el admin en local usa `config.dev.yaml` o define `admin.bind_address: 0.0.0.0` en un perfil propio y protégelo con red/firewall. En Kubernetes, `deploy/k8s/configmap.yaml` fija `127.0.0.1` y el base no crea Service admin: opera con `kubectl -n llm-gateway port-forward deploy/llm-api-gateway 8081:8081` (funciona con loopback). Para exponerlo en la red del cluster, cambia a `0.0.0.0` solo con una NetworkPolicy/mTLS que restrinja el 8081 y el namespace de operadores etiquetado `llm-gateway.io/role=operations`.
 
 ---
 
