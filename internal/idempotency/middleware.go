@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/metrics"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
 )
 
 const (
@@ -134,18 +135,12 @@ func validKey(key string) bool {
 	return true
 }
 
-// tenantID scopes keys to the authenticated identity so one tenant cannot
-// replay another tenant's response. Auth sets X-Tenant-ID; when auth is off,
-// the Authorization header (if any) is hashed instead of trusting a client
-// supplied tenant header.
+// tenantID scopes replay keys to the authenticated identity so one tenant
+// cannot replay or overwrite another tenant's response. The X-Tenant-ID header
+// and Authorization are never consulted: with auth disabled both are
+// client-controlled, and unauthenticated traffic shares the anonymous scope.
 func tenantID(r *http.Request) string {
-	if tenant := strings.TrimSpace(r.Header.Get("X-Tenant-ID")); tenant != "" {
-		return tenant
-	}
-	if auth := r.Header.Get("Authorization"); auth != "" {
-		return Fingerprint([]byte(auth))
-	}
-	return "anonymous"
+	return tenant.OrAnonymous(r.Context())
 }
 
 func streams(body []byte) bool {
