@@ -62,6 +62,13 @@ func sanitizeGeminiSchema(parameters any) (any, error) {
 	if len(root) == 0 {
 		return nil, nil
 	}
+	// The sanitizer rewrites nodes in place and the caller's ChatRequest is
+	// shared by retries, fallbacks and hedge branches, so deep-copy it first:
+	// a JSON round-trip beats a hand-maintained recursive cloner here.
+	root, err := cloneSchemaJSON(root)
+	if err != nil {
+		return nil, fmt.Errorf("parameters must be JSON-serializable: %w", err)
+	}
 	s := &schemaSanitizer{root: root, refs: make(map[string]bool)}
 	out, err := s.node(root, 0, true)
 	if err != nil {
@@ -367,6 +374,20 @@ func appendUniqueStrings(existing any, incoming any) []any {
 	add(existing)
 	add(incoming)
 	return out
+}
+
+// cloneSchemaJSON deep-copies a decoded schema through JSON so nested maps and
+// slices are independent of the caller's request.
+func cloneSchemaJSON(source map[string]any) (map[string]any, error) {
+	data, err := json.Marshal(source)
+	if err != nil {
+		return nil, err
+	}
+	var clone map[string]any
+	if err := json.Unmarshal(data, &clone); err != nil {
+		return nil, err
+	}
+	return clone, nil
 }
 
 func cloneSchemaMap(source map[string]any) map[string]any {
