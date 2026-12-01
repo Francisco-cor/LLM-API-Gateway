@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v1.4.0] - 2026-12-01
+
+### Changed
+
+- **Project renamed to Portico.** The repository is now
+  `github.com/Francisco-cor/portico`, the Go module is
+  `github.com/Francisco-cor/portico`, the binary and entrypoint are `portico`
+  (`cmd/portico`), the container image is
+  `ghcr.io/francisco-cor/portico`, and the Helm chart lives in
+  `deploy/helm/portico`. The old GitHub URL redirects; the module path change is
+  a pre-2.0 breaking import path.
+- **Deployment identifiers follow the product name:** Compose services
+  `portico`/`portico-prod`, Kubernetes namespace `portico`, resource names
+  `portico-*`, namespace label `portico.io/role`, Grafana dashboard
+  `portico.json`, Prometheus rules file `deploy/prometheus/rules/portico.yaml`
+  and job labels `portico`/`portico-prod`. The rules still accept legacy
+  `gateway`/`gateway-prod`/`llm-api-gateway` job labels so an existing install
+  keeps alerting during migration.
+- **Compatibility kept on purpose:** `GATEWAY_*` environment variables,
+  `gateway_*` Prometheus metrics, `gateway:*` recording rules, `X-Gateway-*`
+  headers, the `gateway` job label in older installs, the config schema, HTTP
+  routes and error codes are unchanged. They describe the data-plane role, not
+  the product name, and renaming them would break running deployments and
+  dashboards. The chart value `gatewayEnv` is now `porticoEnv`; the environment
+  variable it sets is still `GATEWAY_ENV`.
+- **Version:** `v1.4.0`; OpenAPI `1.4.0`.
+
 ## [v1.3.0] - 2026-12-01
 
 ### Added
@@ -115,7 +142,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The usage ledger section is restart-only; a reload keeps the running value and
   reports `ledger` in the deferred-restart warnings.
 - K8s/Helm bind the admin to `127.0.0.1` by default (the admin Service is off;
-  operators use `kubectl port-forward`) and label the `llm-gateway` namespace so
+  operators use `kubectl port-forward`) and label the `portico` namespace so
   the operations NetworkPolicy applies.
 - The compose prod profile renders on a clean clone (no `:?` required
   variables); the RUNBOOK quickstart copies `.env.example`.
@@ -186,9 +213,9 @@ PII redaction, mTLS/SSO and measured SLOs/load tests.
 - **Tolerant upstream decoding:** provider responses may contain extra message
   fields (`annotations`, `reasoning_content`, vendor-specific attributes)
   without turning a valid 200 into a 502 or aborting an SSE stream.
-- **Build metadata:** `cmd/gateway -version` and the startup log expose the
+- **Build metadata:** `cmd/portico -version` and the startup log expose the
   version/commit injected with `-ldflags`; CI verifies `VERSION` against the tag.
-- **Deployment:** production-ready Helm chart (`deploy/helm/llm-api-gateway`),
+- **Deployment:** production-ready Helm chart (`deploy/helm/portico`),
   Grafana dashboard, Prometheus recording/alerting rules, kubeconform/helm
   validation, lowercase GHCR release references, signed checksums and SBOM
   attestation.
@@ -237,7 +264,7 @@ PII redaction, mTLS/SSO and measured SLOs/load tests.
 
 ### Changed
 
-- **Module path** is now `github.com/Francisco-cor/LLM-API-Gateway`, matching the
+- **Module path** is now `github.com/Francisco-cor/portico`, matching the
   public repository (pre-2.0 breaking import path).
 - **`PATCH /admin/config` is in-memory only.** It no longer rewrites the config
   file, so it cannot leak env-expanded secrets and works with a read-only
@@ -585,9 +612,10 @@ PII redaction, mTLS/SSO and measured SLOs/load tests.
 - Initial scaffold: `Provider` interface, 3 providers, naive fallback,
   in-memory limiter, `slog`, Docker multi-stage.
 
-[Unreleased]: https://github.com/Francisco-cor/LLM-API-Gateway/compare/v1.3.0...HEAD
-[v1.3.0]: https://github.com/Francisco-cor/LLM-API-Gateway/releases/tag/v1.3.0
-[v1.2.0]: https://github.com/Francisco-cor/LLM-API-Gateway/releases/tag/v1.2.0
-[v1.1.1]: https://github.com/Francisco-cor/LLM-API-Gateway/releases/tag/v1.1.1
-[v1.1.0]: https://github.com/Francisco-cor/LLM-API-Gateway/releases/tag/v1.1.0
-[v1.0.0]: https://github.com/Francisco-cor/LLM-API-Gateway/releases/tag/v1.0.0
+[Unreleased]: https://github.com/Francisco-cor/portico/compare/v1.4.0...HEAD
+[v1.4.0]: https://github.com/Francisco-cor/portico/releases/tag/v1.4.0
+[v1.3.0]: https://github.com/Francisco-cor/portico/releases/tag/v1.3.0
+[v1.2.0]: https://github.com/Francisco-cor/portico/releases/tag/v1.2.0
+[v1.1.1]: https://github.com/Francisco-cor/portico/releases/tag/v1.1.1
+[v1.1.0]: https://github.com/Francisco-cor/portico/releases/tag/v1.1.0
+[v1.0.0]: https://github.com/Francisco-cor/portico/releases/tag/v1.0.0
