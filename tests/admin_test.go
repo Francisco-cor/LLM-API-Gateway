@@ -802,19 +802,31 @@ func TestAdmin_FailedAuthIsRateLimited(t *testing.T) {
 	var last *httptest.ResponseRecorder
 	for i := 0; i < 20; i++ {
 		last = do("203.0.113.50:1234", "bad")
-		if last.Code != http.StatusUnauthorized {
-			t.Fatalf("attempt %d got %d, want 401", i, last.Code)
+		want := http.StatusUnauthorized
+		if i == 19 {
+			want = http.StatusTooManyRequests
+		}
+		if last.Code != want {
+			t.Fatalf("attempt %d got %d, want %d", i, last.Code, want)
 		}
 	}
-	blocked := do("203.0.113.50:1235", "admin_secret_0123456789abcdef01234567")
-	if blocked.Code != http.StatusTooManyRequests {
-		t.Fatalf("blocked admin IP with valid key got %d, want 429", blocked.Code)
-	}
-	if blocked.Header().Get("Retry-After") == "" {
+	if last.Header().Get("Retry-After") == "" {
 		t.Fatal("429 response is missing Retry-After")
+	}
+	// A valid admin key is never throttled by another operator's failures.
+	valid := do("203.0.113.50:1235", "admin_secret_0123456789abcdef01234567")
+	if valid.Code != http.StatusOK {
+		t.Fatalf("valid admin key on a blocked IP got %d, want 200", valid.Code)
+	}
+	if valid.Header().Get("Retry-After") != "" {
+		t.Fatal("accepted admin key must not carry Retry-After")
 	}
 	if got := do("198.51.100.60:9999", "admin_secret_0123456789abcdef01234567"); got.Code != http.StatusOK {
 		t.Fatalf("different IP got %d, want 200", got.Code)
+	}
+	// The successful auth reset the blocked bucket.
+	if got := do("203.0.113.50:1236", "bad"); got.Code != http.StatusUnauthorized {
+		t.Fatalf("failure after reset got %d, want 401", got.Code)
 	}
 }
 
@@ -917,15 +929,69 @@ func TestAdmin_TrustedProxyKeepsOperatorBucketsSeparate(t *testing.T) {
 	}
 
 	for i := 0; i < 20; i++ {
-		if got := do("203.0.113.20", "bad"); got.Code != http.StatusUnauthorized {
-			t.Fatalf("operator A attempt %d got %d, want 401", i, got.Code)
+		want := http.StatusUnauthorized
+		if i == 19 {
+			want = http.StatusTooManyRequests
+		}
+		if got := do("203.0.113.20", "bad"); got.Code != want {
+			t.Fatalf("operator A attempt %d got %d, want %d", i, got.Code, want)
 		}
 	}
-	if got := do("203.0.113.20", "admin_secret_0123456789abcdef01234567"); got.Code != http.StatusTooManyRequests {
-		t.Fatalf("blocked operator A got %d, want 429", got.Code)
+	// A valid key from A is accepted even though A's bucket is blocked.
+	if got := do("203.0.113.20", "admin_secret_0123456789abcdef01234567"); got.Code != http.StatusOK {
+		t.Fatalf("valid admin key from blocked operator A got %d, want 200", got.Code)
 	}
 	if got := do("203.0.113.21", "admin_secret_0123456789abcdef01234567"); got.Code != http.StatusOK {
 		t.Fatalf("operator B behind the same proxy got %d, want 200 (proxy-wide lockout)", got.Code)
+	}
+	// The anti-brute-force limit still applies to bad credentials from A.
+	if got := do("203.0.113.20", "bad"); got.Code != http.StatusUnauthorized {
+		t.Fatalf("failure after A's valid key got %d, want 401 (reset expected)", got.Code)
+	}
+}
+
+// TestAdmin_ValidKeyNotThrottledByAnotherOperator is the admin counterpart of
+// the data-plane regression: an operator behind the ingress must not inherit
+// another operator's lockout when presenting the correct key.
+func TestAdmin_ValidKeyNotThrottledByAnotherOperator(t *testing.T) {
+	cfg, err := config.Load(writeTempConfig(t, minimalValidConfig()))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	srv := admin.New(slog.New(slog.NewTextHandler(io.Discard, nil)), "admin_secret_0123456789abcdef01234567", "", cfg, nil, nil, nil)
+	srv.SetTrustedProxies([]string{"10.0.0.0/8"})
+	h := srv.Handler()
+
+	do := func(xff, key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/admin/config", nil)
+		req.RemoteAddr = "10.0.0.5:4000"
+		req.Header.Set("X-Forwarded-For", xff)
+		req.Header.Set("Authorization", "Bearer "+key)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	for i := 0; i < 20; i++ {
+		want := http.StatusUnauthorized
+		if i == 19 {
+			want = http.StatusTooManyRequests
+		}
+		if got := do("203.0.113.30", "bad"); got.Code != want {
+			t.Fatalf("operator A attempt %d got %d, want %d", i, got.Code, want)
+		}
+	}
+	if got := do("203.0.113.30", "still-bad"); got.Code != http.StatusTooManyRequests {
+		t.Fatalf("blocked operator A got %d, want 429", got.Code)
+	}
+	if got := do("203.0.113.31", "admin_secret_0123456789abcdef01234567"); got.Code != http.StatusOK {
+		t.Fatalf("operator B valid key got %d, want 200", got.Code)
+	}
+	if got := do("203.0.113.30", "admin_secret_0123456789abcdef01234567"); got.Code != http.StatusOK {
+		t.Fatalf("operator A valid key got %d, want 200", got.Code)
+	}
+	if got := do("203.0.113.30", "bad-again"); got.Code != http.StatusUnauthorized {
+		t.Fatalf("failure after a valid key got %d, want 401", got.Code)
 	}
 }
 
