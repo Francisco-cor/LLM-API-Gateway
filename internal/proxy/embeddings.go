@@ -19,6 +19,7 @@ import (
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/ratelimit"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/resilience"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -207,6 +208,7 @@ func (h *EmbeddingsHandler) breakerFor(name string) *resilience.Breaker {
 
 func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	startedAt := time.Now()
+	tenantID := tenant.OrAnonymous(r.Context())
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
@@ -316,7 +318,7 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeBudgetError(w, estimateErr)
 			return
 		}
-		budgetReservation, err = h.budgetMgr.Reserve(r.Header.Get("X-Tenant-ID"), estimatedTokens, estimate.USD)
+		budgetReservation, err = h.budgetMgr.Reserve(tenantID, estimatedTokens, estimate.USD)
 		if err != nil {
 			writeBudgetError(w, err)
 			return
@@ -371,7 +373,7 @@ func (h *EmbeddingsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		metrics.ObserveCost(provName, req.Model, estimate.USD, estimate.Known)
 		if budgetReservation != nil {
 			if err := budgetReservation.CommitWithRetry(actualTokens, estimate.USD, 3); err != nil {
-				h.log.Warn("embedding budget adjustment exceeded estimate", "tenant", r.Header.Get("X-Tenant-ID"), "error", err)
+				h.log.Warn("embedding budget adjustment exceeded estimate", "tenant", tenantID, "error", err)
 			}
 			budgetCommitted = true
 		}

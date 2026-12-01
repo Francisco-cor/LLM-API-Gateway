@@ -12,11 +12,11 @@ import (
 
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/config"
 	"github.com/Francisco-cor/LLM-API-Gateway/internal/provider"
+	"github.com/Francisco-cor/LLM-API-Gateway/internal/tenant"
 )
 
 type contextKey string
 
-const tenantKey contextKey = "tenant"
 const scopesKey contextKey = "scopes"
 
 const (
@@ -123,10 +123,11 @@ func MiddlewareWithOptions(store *Store, next http.Handler, opts Options) http.H
 		}
 		// Ignore any client-supplied tenant header. The authenticated key is the
 		// sole authority for tenant identity when auth is enabled.
-		ctx := context.WithValue(r.Context(), tenantKey, key.Tenant)
+		ctx := tenant.WithContext(r.Context(), key.Tenant)
 		ctx = context.WithValue(ctx, scopesKey, append([]string(nil), key.Scopes...))
-		// also set tenant header for rate limiter downstream (optional)
-		r.Header.Set("X-Tenant-ID", key.Tenant)
+		// Mirror the authenticated tenant in the header for logs. Downstream
+		// accounting reads the context, never this header.
+		r.Header.Set(tenant.Header, key.Tenant)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -142,12 +143,10 @@ func isPublicPath(path string) bool {
 	return false
 }
 
-// TenantFromContext returns tenant id if set.
+// TenantFromContext returns the authenticated tenant id if set. It is kept as
+// a compatibility delegate; new code should use tenant.FromContext.
 func TenantFromContext(ctx context.Context) string {
-	if v, ok := ctx.Value(tenantKey).(string); ok {
-		return v
-	}
-	return ""
+	return tenant.FromContext(ctx)
 }
 
 // ScopesFromContext returns a copy of the authenticated key scopes.
