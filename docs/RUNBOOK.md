@@ -2,7 +2,7 @@
 
 > **Audiencia:** quien esté de guardia con acceso al cluster, al admin API y a Redis/Prometheus.
 > **Principio:** primero confirmar el síntoma con datos, después mitigar, después entender. No reinicies “por si acaso”: el gateway drena y el estado de budget/limiter vive en Redis o en memoria.
-> SLOs de este documento son **propuestos**; las alertas de §7 son las reglas reales de `deploy/prometheus/rules/gateway.yaml`.
+> SLOs de este documento son **propuestos**; las alertas de §7 son las reglas reales de `deploy/prometheus/rules/portico.yaml`.
 
 ---
 
@@ -10,13 +10,13 @@
 
 | Componente | Puerto por defecto | Qué hace | Dónde mirar |
 |---|---|---|---|
-| Gateway HTTP | `8080` | `/v1/*`, `/health*`, `/metrics` | `cmd/gateway/main.go` |
+| Gateway HTTP | `8080` | `/v1/*`, `/health*`, `/metrics` | `cmd/portico/main.go` |
 | Admin API | `8081`, bind `127.0.0.1` por defecto | `/admin/*`, pprof opt-in | `internal/admin/server.go` |
 | pprof | **no tiene puerto propio** | Rutas `/debug/pprof/*` dentro del admin, solo si `admin.pprof_enabled: true` | `internal/admin/server.go` |
 | Redis | `6379` | rate limit distribuido, cache, budget | `internal/redisstore` |
 | Postgres | — | control plane opt-in (tenants/API keys, auditoría, revisión) y ledger de uso append-only | `internal/controlplane`, `internal/ledger`, `migrations/` |
 
-**Gotcha de Docker Compose:** `docker-compose.yaml` publica `8081`, pero `config.yaml` no define `admin.port`/`admin.bind_address`; el default es `127.0.0.1:8081` **dentro del contenedor**. Desde el host no se alcanza. Para operar el admin en local usa `config.dev.yaml` o define `admin.bind_address: 0.0.0.0` en un perfil propio y protégelo con red/firewall. En Kubernetes, `deploy/k8s/configmap.yaml` fija `127.0.0.1` y el base no crea Service admin: opera con `kubectl -n llm-gateway port-forward deploy/llm-api-gateway 8081:8081` (funciona con loopback). Para exponerlo en la red del cluster, cambia a `0.0.0.0` solo con una NetworkPolicy/mTLS que restrinja el 8081 y el namespace de operadores etiquetado `llm-gateway.io/role=operations`.
+**Gotcha de Docker Compose:** `docker-compose.yaml` publica `8081`, pero `config.yaml` no define `admin.port`/`admin.bind_address`; el default es `127.0.0.1:8081` **dentro del contenedor**. Desde el host no se alcanza. Para operar el admin en local usa `config.dev.yaml` o define `admin.bind_address: 0.0.0.0` en un perfil propio y protégelo con red/firewall. En Kubernetes, `deploy/k8s/configmap.yaml` fija `127.0.0.1` y el base no crea Service admin: opera con `kubectl -n portico port-forward deploy/portico 8081:8081` (funciona con loopback). Para exponerlo en la red del cluster, cambia a `0.0.0.0` solo con una NetworkPolicy/mTLS que restrinja el 8081 y el namespace de operadores etiquetado `portico.io/role=operations`.
 
 ---
 
@@ -24,23 +24,23 @@
 
 ```bash
 # local
-go run ./cmd/gateway -config config.dev.yaml
+go run ./cmd/portico -config config.dev.yaml
 
 # binario
-make build && ./bin/gateway -config config.dev.yaml
+make build && ./bin/portico -config config.dev.yaml
 
 # docker (el contenedor trae su propio config.yaml)
-docker build -t llm-api-gateway .
+docker build -t portico .
 docker run --rm -p 8080:8080 \
   -e OPENAI_API_KEY="$OPENAI_API_KEY" \
   -e ADMIN_API_KEY="$ADMIN_API_KEY" \
-  llm-api-gateway
+  portico
 
 # compose (usa .env y config.yaml)
 cp .env.example .env   # edítalo: al menos una API key; sin .env, los servicios dev arrancan sin claves
 docker compose up --build -d
 docker compose ps
-docker compose logs -f gateway
+docker compose logs -f portico
 ```
 
 Comprobaciones en orden:
@@ -80,7 +80,7 @@ curl -sS -X POST http://127.0.0.1:8081/admin/reload \
 # {"status":"reloaded"}  | 400 {"error":"..."} con la config anterior intacta
 
 # 2. SIGHUP
-kill -HUP "$(pgrep -f 'gateway -config')"
+kill -HUP "$(pgrep -f 'portico -config')"
 
 # 3. watcher de archivo (poll 1 s + debounce 100 ms)
 $EDITOR config.yaml   # al guardar, recarga sola
@@ -117,7 +117,7 @@ curl -sS -X POST http://127.0.0.1:8081/admin/reload \
 Los K8s manifests ya definen `GATEWAY_ENV=prod`; Compose lo usa en el perfil `prod`. Para reproducir un fallo típico:
 
 ```bash
-GATEWAY_ENV=prod ./bin/gateway -config config.dev.yaml
+GATEWAY_ENV=prod ./bin/portico -config config.dev.yaml
 # strict config validation: strict validation failed:
 #   auth.enabled must be true in strict mode
 #   ...
@@ -128,9 +128,9 @@ No hay un flag para “degradar” strict en caliente: quitar `GATEWAY_ENV` exig
 Rollback de despliegue:
 
 ```bash
-kubectl -n <ns> rollout history deploy/llm-api-gateway
-kubectl -n <ns> rollout undo deploy/llm-api-gateway
-kubectl -n <ns> rollout status deploy/llm-api-gateway --timeout=120s
+kubectl -n <ns> rollout history deploy/portico
+kubectl -n <ns> rollout undo deploy/portico
+kubectl -n <ns> rollout status deploy/portico --timeout=120s
 ```
 
 ---
@@ -156,7 +156,7 @@ redis-cli -u "$REDIS_URL" ping
 redis-cli -u "$REDIS_URL" info clients | head
 redis-cli -u "$REDIS_URL" --scan --pattern 'ratelimit:*' | head
 redis-cli -u "$REDIS_URL" --scan --pattern 'budget:*' | head
-kubectl -n <ns> logs deploy/llm-api-gateway --since=15m | grep -Ei 'redis|budget_unavailable'
+kubectl -n <ns> logs deploy/portico --since=15m | grep -Ei 'redis|budget_unavailable'
 ```
 
 Mitigación:
@@ -194,7 +194,7 @@ curl -sS http://localhost:8080/metrics | \
 curl -sS http://localhost:8080/metrics | grep gateway_circuit_state
 
 # logs recientes
-kubectl -n <ns> logs deploy/llm-api-gateway --since=10m | \
+kubectl -n <ns> logs deploy/portico --since=10m | \
   grep -E 'provider failed|fallback|circuit open|429|5[0-9][0-9]'
 ```
 
@@ -216,7 +216,7 @@ Mitigación:
 
 ```bash
 curl -sS http://localhost:8080/metrics | grep 'gateway_circuit_state'
-kubectl -n <ns> logs deploy/llm-api-gateway --since=10m | grep -i circuit
+kubectl -n <ns> logs deploy/portico --since=10m | grep -i circuit
 ```
 
 ### 4.4 Presupuesto agotado (`429 insufficient_quota`) o backend no disponible (`503 budget_unavailable`)
@@ -265,7 +265,7 @@ Causas típicas:
 Qué hacer:
 
 ```bash
-kubectl -n <ns> logs deploy/llm-api-gateway --since=10m | \
+kubectl -n <ns> logs deploy/portico --since=10m | \
   grep -E 'stream provider error|stream truncated|stream completed|stream circuit open'
 curl -sS http://localhost:8080/metrics | grep -E 'gateway_stream_(ttft|duration)_seconds|gateway_provider_errors_total'
 ```
@@ -366,7 +366,7 @@ curl -sS -X PATCH http://127.0.0.1:8081/admin/config \
 - Los PATCH se serializan con un mutex: el read-modify-apply no se entrecruza con otro PATCH.
 - Cada intento autenticado (éxito, fallo, bloqueo, reload, PATCH, conflicto) emite un registro `admin_audit` con actor fingerprint, acción y detalle. Los secretos y valores del patch se resumen/redactan. Busca `admin_audit` en logs:
   ```bash
-  kubectl -n <ns> logs deploy/llm-api-gateway --since=1h | grep admin_audit
+  kubectl -n <ns> logs deploy/portico --since=1h | grep admin_audit
   ```
 - El rate limit de fallos de admin es por IP de proceso (20 fallos/minuto → 429 con `Retry-After`). No es estado compartido.
 
@@ -426,10 +426,10 @@ psql "$LEDGER_POSTGRES_URL" -c "select count(*), max(created_at) from usage_even
 psql "$LEDGER_POSTGRES_URL" -c "select * from schema_migrations order by version;"
 
 # errores recientes del gateway
-kubectl -n <ns> logs deploy/llm-api-gateway --since=15m | grep -i ledger
+kubectl -n <ns> logs deploy/portico --since=15m | grep -i ledger
 
 # eventos dead-letter (una línea por evento perdido, con todos los campos)
-kubectl -n <ns> logs deploy/llm-api-gateway --since=24h \
+kubectl -n <ns> logs deploy/portico --since=24h \
   | grep 'usage ledger event dead-lettered' > dead-letters.log
 ```
 
@@ -506,7 +506,7 @@ curl -s localhost:8080/metrics | grep gateway_control_plane_
 
 ```bash
 curl -s localhost:8080/metrics | grep gateway_ledger_reconciliation
-kubectl -n <ns> logs deploy/llm-api-gateway --since=2h | grep -Ei 'reconciliation|drifted'
+kubectl -n <ns> logs deploy/portico --since=2h | grep -Ei 'reconciliation|drifted'
 
 psql "$LEDGER_POSTGRES_URL" -c "
   select tenant, sum(total_tokens), sum(cost_usd)::float8
@@ -622,7 +622,7 @@ scrape_configs:
     metrics_path: /metrics
     bearer_token_file: /etc/prometheus/secrets/metrics-token
     static_configs:
-      - targets: ["llm-gateway.monitoring.svc:8080"]
+      - targets: ["portico.monitoring.svc:8080"]
 ```
 
 Con el chart de Helm basta `serviceMonitor.bearerTokenSecret: {name: <secret>, key: metrics-token}`: el template renderiza el bloque `authorization` del `ServiceMonitor`. El Secret debe contener el mismo valor que `server.metrics_token`; el chart ya mapea `METRICS_TOKEN` desde `secretEnv` (referencia opcional).
@@ -650,24 +650,24 @@ Política de error budget: si se consume > 50 % del budget mensual en 7 días, s
 
 ## 7. Alertas desplegadas (Prometheus)
 
-Las reglas canónicas viven en [`deploy/prometheus/rules/gateway.yaml`](../deploy/prometheus/rules/gateway.yaml): **10 recording rules + 13 alertas**. El chart las copia a `deploy/helm/llm-api-gateway/files/rules/gateway.yaml`, CI compara ambas copias con `cmp`, y `make deploy-validate` las valida con `promtool check rules`. Se renderizan con `prometheusRule.enabled=true`; el `ServiceMonitor` fija `job="gateway"` por relabel, y por eso las expresiones filtran `job=~"gateway(-prod)?\|.*llm-api-gateway.*"` o usan una recording rule que ya lo hace.
+Las reglas canónicas viven en [`deploy/prometheus/rules/portico.yaml`](../deploy/prometheus/rules/portico.yaml): **10 recording rules + 13 alertas**. El chart las copia a `deploy/helm/portico/files/rules/portico.yaml`, CI compara ambas copias con `cmp`, y `make deploy-validate` las valida con `promtool check rules`. Se renderizan con `prometheusRule.enabled=true`; el `ServiceMonitor` fija `job="gateway"` por relabel, y por eso las expresiones filtran `job=~"portico(-prod)?\|gateway(-prod)?\|.*llm-api-gateway.*"` o usan una recording rule que ya lo hace.
 
 Alertmanager no se despliega: sin `alerting` en `deploy/prometheus.yml`, estas alertas se ven en Prometheus pero no notifican.
 
 | Alerta | Expresión real | `for` | Sev | Acción |
 |---|---|---|---|---|
-| `GatewayDown` | `up{job=~"gateway(-prod)?\|.*llm-api-gateway.*"} == 0` | 2 m | critical | §2; pod, logs, `/livez` |
+| `GatewayDown` | `up{job=~"portico(-prod)?\|gateway(-prod)?\|.*llm-api-gateway.*"} == 0` | 2 m | critical | §2; pod, logs, `/livez` |
 | `High5xxRate` | `gateway:error_ratio5m > 0.02` | 10 m | critical | §4.2; distinguir 502 de proveedor vs bug |
 | `ProviderErrorSpike` | `gateway:provider_error_rate5m > 0.1` | 10 m | warning | §4.2; proveedor, fallback, status upstream |
-| `CircuitOpen` | `max by (provider) (gateway_circuit_state{job=~"gateway(-prod)?\|.*llm-api-gateway.*"}) == 1` | 5 m | warning | §4.3; no reiniciar en bucle |
+| `CircuitOpen` | `max by (provider) (gateway_circuit_state{job=~"portico(-prod)?\|gateway(-prod)?\|.*llm-api-gateway.*"}) == 1` | 5 m | warning | §4.3; no reiniciar en bucle |
 | `RateLimitSpike` | `gateway:rate_limited_ratio5m > 0.2` | 10 m | warning | §4.4/§4.11; abuso o límite mal dimensionado |
 | `LatencyHigh` | `gateway:latency_p95_5m > 5` | 10 m | warning | §4.2; el histograma incluye upstream |
 | `CostBurnHigh` | `gateway:monthly_cost_run_rate_usd > 30` | 15 m | warning | §4.4; 30 % del `monthly_usd` por defecto (100 USD); ajusta el umbral |
-| `StreamTruncated` | `sum by (provider) (rate(gateway_provider_errors_total{job=~"gateway(-prod)?\|.*llm-api-gateway.*",code="stream_truncated"}[10m])) > 0` | 10 m | warning | §4.5; timeouts/idle del upstream |
+| `StreamTruncated` | `sum by (provider) (rate(gateway_provider_errors_total{job=~"portico(-prod)?\|gateway(-prod)?\|.*llm-api-gateway.*",code="stream_truncated"}[10m])) > 0` | 10 m | warning | §4.5; timeouts/idle del upstream |
 | `FallbackSkipped` | `gateway:fallback_skipped_rate5m > 0` | 15 m | info | §5; `capabilities`, aliases o `fallback_chain` |
 | `CacheHitRatioLow` | `gateway:cache_hit_ratio5m < 0.1 and gateway:request_rate5m > 1` | 1 h | info | §5; solo si `cache.enabled` |
 | `LedgerBudgetDrift` | `max by (tenant) (gateway_ledger_reconciliation_drift_ratio) > 0.005` | 2 h | warning | §4.15; eventos perdidos, precios o mes |
-| `LedgerDeadLetters` | `increase(gateway_ledger_events_total{job=~"gateway(-prod)?\|.*llm-api-gateway.*",result="deadletter"}[5m]) > 0` | 5 m | warning | §4.13; replay del dead-letter |
+| `LedgerDeadLetters` | `increase(gateway_ledger_events_total{job=~"portico(-prod)?\|gateway(-prod)?\|.*llm-api-gateway.*",result="deadletter"}[5m]) > 0` | 5 m | warning | §4.13; replay del dead-letter |
 | `IdempotencyConflictSpike` | `gateway:idempotency_anomaly_rate5m > 0.05` | 15 m | warning | §5; reuso de `Idempotency-Key` o reintentos |
 
 `ReadinessFailing` y `RedisDown` siguen **comentadas** en el fichero porque requieren blackbox/redis_exporter que el repositorio no despliega; no las presentes como activas.
@@ -675,7 +675,7 @@ Alertmanager no se despliega: sin `alerting` en `deploy/prometheus.yml`, estas a
 Comandos de verificación por alerta:
 
 ```bash
-kubectl -n <ns> get pods -l app=llm-api-gateway
+kubectl -n <ns> get pods -l app=portico
 kubectl -n <ns> describe pod <pod>
 kubectl -n <ns> logs <pod> --since=15m
 curl -sS http://<pod>:8080/health | jq

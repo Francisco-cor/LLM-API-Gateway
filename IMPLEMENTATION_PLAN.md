@@ -1,4 +1,4 @@
-# Plan de implementación — LLM-API-Gateway v1.1.1 → v1.2.0 (generalista, open source)
+# Plan de implementación — portico v1.1.1 → v1.2.0 (generalista, open source)
 
 **Base:** `main` @ `db9adcb` · **Fecha:** 2026-11-28 · **Autor:** lead + 9 subagentes de auditoría
 **Objetivo del usuario:** analizar a fondo, encontrar fallos y mejoras, **hacer el proyecto generalista y útil para cualquiera**, implementar los arreglos en fases con ramas/worktrees, y mergear todo a `main` en decenas de commits atómicos.
@@ -11,7 +11,7 @@ Este documento es el contrato de ejecución. Los informes completos de auditorí
 
 El data plane ya es sólido, pero el proyecto está **cerrado a tres proveedores** y tiene tres clases de fallos que impiden presentarlo como gateway generalista:
 
-1. **Construcción de proveedores hardcodeada** (`cmd/gateway/main.go:661-684`), configuración incapaz de expresar `type/preset/base_url/paths/auth/headers/query`, proveedores locales sin API key imposibles, defaults de capacidad indexados por el nombre del mapa y no por el tipo.
+1. **Construcción de proveedores hardcodeada** (`cmd/portico/main.go:661-684`), configuración incapaz de expresar `type/preset/base_url/paths/auth/headers/query`, proveedores locales sin API key imposibles, defaults de capacidad indexados por el nombre del mapa y no por el tipo.
 2. **Bugs de correctitud/dinero**: la clave de caché omite `top_k`; el commit de budget Redis no es idempotente y se reintenta (2–3× cobro); el lease de idempotencia no se renueva; `PATCH /admin/config` reescribe secretos resueltos en el YAML y falla en el mount read-only de K8s; el throttle 401 por `RemoteAddr` permite bloquear a todos los tenants tras el ingress.
 3. **Fricción open source**: rutas de módulo/identidad inconsistentes, docs de operación solo en español, sin Helm/dashboards/alertas, sin CODE_OF_CONDUCT/GOVERNANCE/SUPPORT, release sin versión inyectada y gates de CI que fallan abiertos (integración Redis se salta).
 
@@ -119,7 +119,7 @@ REQUIRE_REDIS=1 REDIS_URL=redis://127.0.0.1:6380/0 \
 3. **Respuesta tolerante, petición estricta donde importa.** Se elimina `DisallowUnknownFields` del mensaje de respuesta; la validación de config/admin sigue estricta.
 4. **Secretos fuera del data plane.** El PATCH deja de persistir por defecto; la persistencia es opt-in y nunca serializa secretos resueltos.
 5. **Fail-closed donde hay dinero o control.** Budget/rate-limit/auth mantienen fail-closed; las mejoras no introducen fallbacks silenciosos nuevos.
-6. **Módulo alineado con el repositorio.** Se renombra `github.com/fcordero/llm-api-gateway` → `github.com/Francisco-cor/LLM-API-Gateway` en un commit mecánico inicial (pre-2.0), antes de las ramas, para evitar conflictos.
+6. **Módulo alineado con el repositorio.** Se renombra `github.com/fcordero/portico` → `github.com/Francisco-cor/portico` en un commit mecánico inicial (pre-2.0), antes de las ramas, para evitar conflictos.
 7. **Un commit = un cambio coherente + test.** Nada de “varios fixes” en un commit; los mensajes siguen Conventional Commits.
 8. **Nada se declara medido sin reproducirlo.** Los benchmarks/docs se actualizan solo con comandos ejecutados.
 
@@ -132,11 +132,11 @@ REQUIRE_REDIS=1 REDIS_URL=redis://127.0.0.1:6380/0 \
 
 ### Tareas
 
-- [ ] **F1.0** Renombrar el módulo y todos los imports a `github.com/Francisco-cor/LLM-API-Gateway`; `go mod tidy`; actualizar docs/badges/comentarios. Commit `chore(module): align import path with the public repository`.
+- [ ] **F1.0** Renombrar el módulo y todos los imports a `github.com/Francisco-cor/portico`; `go mod tidy`; actualizar docs/badges/comentarios. Commit `chore(module): align import path with the public repository`.
 - [ ] **F1.1 Config de proveedor**: `type`, `preset`, `auth{type,header,scheme}`, `headers`, `query`, `paths{chat,embeddings,models,health}`, `discover`; defaults y resolución en `setDefaults`; validación (tipos/presets desconocidos, headers CRLF, paths, plantilla `{model}`, auth colisión, `base_url` sin resolver, keyless).
 - [ ] **F1.2 Presets** en `internal/config/presets.go`: openai, anthropic, gemini, groq, deepseek, openrouter, together, fireworks, mistral, xai, ollama, vllm, lmstudio, llamacpp, azure. Solo defaults; nunca modelos, claves ni precios.
 - [ ] **F1.3 Adaptador genérico**: generalizar `internal/provider/openai.go` a `OpenAICompatible` con nombre/config, auth bearer/header/none, paths con `{model}`, query, headers extra, health/discovery opcionales, `SupportsEncodingFormat`, y URL building seguro (`url.Parse`, sin concatenar query).
-- [ ] **F1.4 Factory** en `cmd/gateway/main.go`: loop determinista sobre `cfg.Providers`; `provider.New(spec)`; error de arranque que liste el tipo desconocido; descubrimiento y embedder por interfaz; capacidades con `(type, preset)`, no con el nombre; warning claro para proveedores deshabilitados.
+- [ ] **F1.4 Factory** en `cmd/portico/main.go`: loop determinista sobre `cfg.Providers`; `provider.New(spec)`; error de arranque que liste el tipo desconocido; descubrimiento y embedder por interfaz; capacidades con `(type, preset)`, no con el nombre; warning claro para proveedores deshabilitados.
 - [ ] **F1.5 Respuesta tolerante**: quitar `DisallowUnknownFields` de `ChatMessage.UnmarshalJSON`; conservar `reasoning_content`/`annotations` como campos opcionales o descartarlos sin fallar; actualizar `internal/types/types_test.go`; test de 200 con campos extra y de chunk SSE con `reasoning_content`.
 - [ ] **F1.6 Admin**: redactar `auth`, `headers` y `query` sensibles; exponer `type`/`preset` en `/admin/providers`; test de no fuga.
 - [ ] **F1.7 Tests**: config (presets, validación, keyless, Azure, env), provider (fake upstream por preset: path, auth, query, header, body, discovery, health), capabilities, redacción.
@@ -203,7 +203,7 @@ Todas parten de `main` **después** del merge de Fase 1. Las ramas no comparten 
 
 ### C. `fix/control-plane` — config, auth, admin, reload, seguridad de control
 
-**Archivos:** `internal/config/*`, `internal/auth/*`, `internal/admin/*`, `internal/logger/*`, `internal/metrics/*`, `internal/tracing/*`, `cmd/gateway/{main,cors}.go`, `tests/{auth,admin,config}_test.go`.
+**Archivos:** `internal/config/*`, `internal/auth/*`, `internal/admin/*`, `internal/logger/*`, `internal/metrics/*`, `internal/tracing/*`, `cmd/portico/{main,cors}.go`, `tests/{auth,admin,config}_test.go`.
 
 - [ ] PATCH: persistencia **opt-in** (`admin.persist_patches: false` por defecto), overlay de claves PATCH-ables, nunca serializar secretos resueltos; respuesta `persisted: false`; test de `${ENV}` preservado y de directorio read-only.
 - [ ] Throttle: `server.trusted_proxies`/`trust_forwarded_for` con CIDR; resolver IP derecha-no-confiable; aplicar a auth y admin; test de XFF spoofeado vs proxy confiable. (S2)
@@ -271,11 +271,11 @@ Parte de `main` tras mergear Fase 2. Sin solape de archivos.
 
 **Archivos:** `Dockerfile`, `docker-compose*.yaml`, `deploy/**`, `.github/workflows/{ci,release}.yaml`, `.github/dependabot.yml`, `docs/RUNBOOK.md`, `BENCH.md`, `SECURITY.md` (solo sección deploy), `Makefile` (solo targets docker/deploy).
 
-- [ ] **Release bloqueante:** GHCR debe ir en minúsculas (`ghcr.io/francisco-cor/llm-api-gateway`); `github.repository` conserva mayúsculas y el primer tag falla antes de build/syft/cosign. Añadir `workflow_dispatch` y smoke del binario.
+- [ ] **Release bloqueante:** GHCR debe ir en minúsculas (`ghcr.io/francisco-cor/portico`); `github.repository` conserva mayúsculas y el primer tag falla antes de build/syft/cosign. Añadir `workflow_dispatch` y smoke del binario.
 - [ ] **Compose bloqueante:** Redis sin password y publicado en `prod` (permite borrar/resetear budget/rate-limit); añadir `--requirepass`, `redis://:${REDIS_PASSWORD}@...`, `profiles: [dev]` para el 6379 público, `cap_drop`, `read_only`, `no-new-privileges`; no exigir los tres vendors (`OPENAI/ANTHROPIC/GEMINI:?`); resolver el choque de 8080; Grafana/Jaeger en perfiles separados y bind loopback.
-- [ ] **K8s bloqueante:** base no aplicable (imagen `llm-api-gateway:latest` + `IfNotPresent`, ServiceMonitor CRD obligatorio, namespaces/labels hardcodeados). Separar `base/` + `overlays/`, `images:` con GHCR/digest, ServiceMonitor en componente opcional, selectores configurables, `Namespace`, probes/grace coherentes, admin loopback o NetworkPolicy real.
-- [ ] Helm chart `deploy/helm/llm-api-gateway` (values, probes, HPA, PDB, ServiceMonitor opcional, NetworkPolicy, SA, NOTES, upgrade/rollback).
-- [ ] Grafana dashboard JSON + Prometheus alert rules con nombres de job reales (`gateway`, no `llm-api-gateway`), `rule_files`/`alerting`; scrape del service correcto; sin flags OTLP deprecados; provisioning de dashboards.
+- [ ] **K8s bloqueante:** base no aplicable (imagen `portico:latest` + `IfNotPresent`, ServiceMonitor CRD obligatorio, namespaces/labels hardcodeados). Separar `base/` + `overlays/`, `images:` con GHCR/digest, ServiceMonitor en componente opcional, selectores configurables, `Namespace`, probes/grace coherentes, admin loopback o NetworkPolicy real.
+- [ ] Helm chart `deploy/helm/portico` (values, probes, HPA, PDB, ServiceMonitor opcional, NetworkPolicy, SA, NOTES, upgrade/rollback).
+- [ ] Grafana dashboard JSON + Prometheus alert rules con nombres de job reales (`gateway`, no `portico`), `rule_files`/`alerting`; scrape del service correcto; sin flags OTLP deprecados; provisioning de dashboards.
 - [ ] Compose: perfiles `local`/`prod`/`obs`, Ollama opcional, fake upstream para demo, límites reales (`mem_limit`/`cpus`/`pids_limit`), no `deploy.resources` fuera de swarm.
 - [ ] CI: kubeconform/helm lint/template, `docker compose config`, timeouts en todos los jobs, integración estricta, `docker` needs completo, OpenAPI↔handler test, dependabot docker, smoke arm64.
 - [ ] Release: versión/commit inyectados (`internal/version` + `-version` + `/health`), `VERSION == tag`, multi-arch, `latest` o digest en el manifiesto, checksums y SBOM firmados/atestiguados, naming GHCR en minúsculas.
@@ -317,7 +317,7 @@ Parte de `main` tras mergear Fase 2. Sin solape de archivos.
 1. **Merge ordenado:** Fase 1 → A/B/C/D (secuencial, `--no-ff`) → E/F/G/H. Resolver conflictos a mano; nunca aceptar “ours/theirs” a ciegas.
 2. **Validación después de cada merge:** `go vet`, `go test -race`, lint, `make openapi-lint`, conformance; integración Redis real con `REQUIRE_REDIS=1` y **cero SKIPs**.
 3. **Revisión final del diff:** buscar secretos, `TODO`, código muerto, cambios accidentales en `.gitignore`/artefactos, imports del módulo viejo.
-4. **Versionado:** `VERSION` → `v1.2.0`; CHANGELOG con secciones Added/Changed/Fixed/Security; `gateway -version` imprime versión/commit.
+4. **Versionado:** `VERSION` → `v1.2.0`; CHANGELOG con secciones Added/Changed/Fixed/Security; `portico -version` imprime versión/commit.
 5. **Higiene:** borrar worktrees y ramas mergeadas; `.audit/` no se commitea; `HANDOFF.md`/`AUDITORIA` siguen ignorados; árbol limpio.
 6. **Informe final:** tabla de commits, gates ejecutados, hallazgos cerrados y pendientes con motivo.
 
@@ -466,7 +466,7 @@ Los presets **no** incluyen modelos, precios ni claves. Los defaults de capacida
 | `docker compose config` | válido con envs de producción |
 | actionlint | verde |
 | Links Markdown | 0 roto |
-| `gateway -version` con ldflags | `v1.2.0`/commit |
+| `portico -version` con ldflags | `v1.2.0`/commit |
 | Conformance SDK oficial Python + Node (fake upstream) | verde (chat, stream, tools, embeddings, models, 404, idempotencia) |
 
 **Ronda 2026-11-29 — cierre de pendientes:** se implementaron el ledger append-only en Postgres (writer asíncrono, migraciones, idempotencia y métricas), la sanitización de JSON Schema para Gemini, `providers.*.stream_idle_timeout`, `X-RateLimit-Limit/Remaining/Reset` en respuestas 200 y 429, y SSRF con DNS pinning + redirects denegados. Tests: `internal/translate/schema_test.go`, `internal/provider/ssrf_test.go`, `internal/ledger/*_test.go`, `tests/integration/ledger_test.go` y aserciones de headers en `internal/proxy/middleware_test.go`.

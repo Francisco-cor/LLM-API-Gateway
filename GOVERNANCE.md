@@ -1,6 +1,6 @@
 # Governance
 
-LLM-API-Gateway is an MIT-licensed open-source project. This document describes
+Portico is an MIT-licensed open-source project. This document describes
 how decisions are made and how contributors can become maintainers.
 
 ## Roles

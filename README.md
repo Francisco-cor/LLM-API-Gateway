@@ -1,14 +1,14 @@
-# LLM API Gateway
+# Portico
 
-[![CI](https://github.com/Francisco-cor/LLM-API-Gateway/actions/workflows/ci.yaml/badge.svg)](https://github.com/Francisco-cor/LLM-API-Gateway/actions/workflows/ci.yaml)
+[![CI](https://github.com/Francisco-cor/portico/actions/workflows/ci.yaml/badge.svg)](https://github.com/Francisco-cor/portico/actions/workflows/ci.yaml)
 [![Go 1.26](https://img.shields.io/badge/go-1.26-blue.svg)](go.mod)
-[![Version: 1.3.0](https://img.shields.io/badge/version-1.3.0-blue.svg)](VERSION)
+[![Version: 1.4.0](https://img.shields.io/badge/version-1.4.0-blue.svg)](VERSION)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**One OpenAI-compatible endpoint in front of OpenAI, Anthropic and Gemini.** Point an OpenAI SDK at the gateway, keep your client code, and get fallback, streaming, rate limits, budgets, caching and observability without adopting a Python proxy stack.
+**Portico — one OpenAI-compatible endpoint in front of OpenAI, Anthropic, Gemini and any OpenAI-compatible backend.** Point an OpenAI SDK at the gateway, keep your client code, and get fallback, streaming, rate limits, budgets, caching and observability without adopting a Python proxy stack.
 
-> **Status: `v1.3.0` — production-oriented beta with a generic provider layer, not a finished product.**
-> The data plane is solid and tested. Provider, routing and budget configuration still lives in YAML, but an **opt-in Postgres control plane** provides tenant/API-key CRUD, an append-only audit trail, revision-based propagation to every replica and key rotation with an overlap window. An **opt-in usage ledger** records provider-billed events asynchronously, dead-letters anything it cannot write and reconciles against budget counters. This round hardened identity (`internal/tenant`, peer-based limits when auth is off), made the auth throttle unable to lock out a valid credential, added an optional bearer token for `/metrics` and shipped deployment gates in CI. There is still **no config CRUD, operator UI or invoicing**; the Helm chart ships in `deploy/helm/llm-api-gateway`. The honest gap list and the plan are in **[`docs/ROADMAP.md`](docs/ROADMAP.md)**. If you need a self-service UI or billing today, read [“When this is not for you”](#when-this-is-not-for-you) first.
+> **Status: `v1.4.0` — production-oriented beta with a generic provider layer, not a finished product.**
+> The data plane is solid and tested. Provider, routing and budget configuration still lives in YAML, but an **opt-in Postgres control plane** provides tenant/API-key CRUD, an append-only audit trail, revision-based propagation to every replica and key rotation with an overlap window. An **opt-in usage ledger** records provider-billed events asynchronously, dead-letters anything it cannot write and reconciles against budget counters. This round hardened identity (`internal/tenant`, peer-based limits when auth is off), made the auth throttle unable to lock out a valid credential, added an optional bearer token for `/metrics` and shipped deployment gates in CI. The project is now **Portico**: the old GitHub URL redirects, the Go module is `github.com/Francisco-cor/portico`, and the binary/image/chart are `portico`. Wire-compatible identifiers (`GATEWAY_*` env vars, `gateway_*` metrics, `X-Gateway-*` headers) keep their names on purpose. There is still **no config CRUD, operator UI or invoicing**; the Helm chart ships in `deploy/helm/portico`. The honest gap list and the plan are in **[`docs/ROADMAP.md`](docs/ROADMAP.md)**. If you need a self-service UI or billing today, read [“When this is not for you”](#when-this-is-not-for-you) first.
 
 ---
 
@@ -32,8 +32,8 @@ It is a single Go binary with a small dependency set (see `go.mod`) and no frame
 ### Docker Compose
 
 ```bash
-git clone https://github.com/Francisco-cor/LLM-API-Gateway.git
-cd LLM-API-Gateway
+git clone https://github.com/Francisco-cor/portico.git
+cd portico
 
 cp .env.example .env
 # Edit .env: set at least one of OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY.
@@ -52,26 +52,26 @@ The default `config.yaml` has `auth.enabled: false`, so the demo below needs no 
 ### Docker
 
 ```bash
-docker build -t llm-api-gateway .
+docker build -t portico .
 docker run --rm -p 8080:8080 \
   -e OPENAI_API_KEY="$OPENAI_API_KEY" \
   -e ADMIN_API_KEY="$ADMIN_API_KEY" \
-  llm-api-gateway
+  portico
 ```
 
 ### Local Go
 
 ```bash
 export OPENAI_API_KEY="sk-..."                # or ANTHROPIC_API_KEY / GEMINI_API_KEY
-go run ./cmd/gateway -config config.dev.yaml   # auth disabled, admin loopback, text logs
+go run ./cmd/portico -config config.dev.yaml   # auth disabled, admin loopback, text logs
 # or: make dev                                   # air live-reload if installed, else go run
 ```
 
 Production-like startup with strict validation (also enforced on every reload):
 
 ```bash
-GATEWAY_ENV=prod ./gateway -config config.prod.yaml
-# equivalent: ./gateway -strict -config config.prod.yaml
+GATEWAY_ENV=prod ./portico -config config.prod.yaml
+# equivalent: ./portico -strict -config config.prod.yaml
 ```
 
 `--strict` / `GATEWAY_ENV=prod` additionally require `auth.enabled: true`, an admin key, `admin.allow_insecure: false`, pprof off, no wildcard CORS, `https` provider URLs (unless `allow_private: true`) and a Redis URL for shared limits. Validation errors are printed one per line and the process does not start.
@@ -163,7 +163,7 @@ More runnable clients: [`examples/curl`](examples/curl), [`examples/openai-pytho
 | Idempotency | Yes | `Idempotency-Key` on non-streaming chat/embeddings; successful responses replayed, `409` on key reuse or in-flight duplicate; bounded local store, shared through Redis when configured |
 | Conformance | Yes | Official `openai` Python and Node SDKs against the real gateway + fake upstream: chat, streaming usage, tools, embeddings, models, 404 mapping, idempotency (`make conformance`) |
 | HTTP hardening | Yes | **8 MiB** request cap (vision/audio), 8 MiB upstream cap, trailing-JSON rejection, CORS allowlist, `nosniff`/`DENY`/`no-referrer`; config and admin stay strict on unknown fields |
-| Deployment | Helm + manifests | Dockerfile (non-root, read-only root FS) with base images pinned by digest, production Helm chart (`deploy/helm/llm-api-gateway`) with probes/HPA/PDB/ServiceMonitor/PrometheusRule/NetworkPolicy/ServiceAccount, raw K8s manifests as an example, Grafana dashboard and Prometheus alerts, **`make deploy-validate`** (helm/kubeconform/promtool/compose/actionlint/shellcheck), CI with a real Postgres, multi-arch image, SBOM and cosign signing on tag. **No Terraform** |
+| Deployment | Helm + manifests | Dockerfile (non-root, read-only root FS) with base images pinned by digest, production Helm chart (`deploy/helm/portico`) with probes/HPA/PDB/ServiceMonitor/PrometheusRule/NetworkPolicy/ServiceAccount, raw K8s manifests as an example, Grafana dashboard and Prometheus alerts, **`make deploy-validate`** (helm/kubeconform/promtool/compose/actionlint/shellcheck), CI with a real Postgres, multi-arch image, SBOM and cosign signing on tag. **No Terraform** |
 | Control plane (opt-in) | Yes | Postgres tenants/API keys with admin CRUD, SHA-256 key hashes, atomic rotation with configurable overlap, an audit trail and a revision counter replicas poll (`control_plane.reload_interval`, default 5s) for key creation/revocation without restart. Rotation refuses an already expired source key. YAML remains the source for providers/routing; static keys merge with DB keys |
 | Persistence / tenancy / billing | **Partial** | Opt-in Postgres control plane (tenants/keys) and append-only usage ledger with dead-letter and reconciliation; no provider/route config CRUD, operator UI or invoicing. See roadmap |
 
@@ -202,14 +202,14 @@ flowchart LR
 ### Helm
 
 ```bash
-helm install llm-gateway ./deploy/helm/llm-api-gateway \
-  --namespace llm-gateway --create-namespace \
-  --set existingSecret=llm-gateway-secrets
+helm install portico ./deploy/helm/portico \
+  --namespace portico --create-namespace \
+  --set existingSecret=portico-secrets
 ```
 
 The chart mounts the config as a ConfigMap, keeps the admin Service internal by
 default and makes ServiceMonitor/NetworkPolicy/HPA opt-in. See
-[`deploy/helm/llm-api-gateway/values.yaml`](deploy/helm/llm-api-gateway/values.yaml)
+[`deploy/helm/portico/values.yaml`](deploy/helm/portico/values.yaml)
 for every value and [`docs/RUNBOOK.md`](docs/RUNBOOK.md) for upgrade/rollback.
 
 ---
@@ -328,7 +328,7 @@ With `server.metrics_token` set, `GET /metrics` requires `Authorization: Bearer 
 
 Hot reload covers providers, fallback, aliases, weights, capability overrides, limits, token limits, overrides, budget, pricing, cache, idempotency policy, auth (including `auth.enabled` and the pepper), CORS, `logging.level`, `server.trusted_proxies`, the admin API key, health options and resilience. `PATCH /admin/config` exposes the subset listed above; auth, CORS and providers require a file reload (`SIGHUP`/`POST /admin/reload`). It does **not** cover `server.port`, `server.read_timeout`/`write_timeout`, `server.metrics_token`, `admin.port`, `admin.bind_address`, `admin.pprof_enabled`, `ledger.*`, `control_plane.*` or `logging.format`; those require a restart and a reload that tries to change them is applied partially and reported as deferred warnings (format only logs a warning and keeps the current handler). The file watcher retries a failed apply with backoff; a Redis outage does not block the rest of the reload.
 
-Runbooks for Redis outage, usage-ledger lag/dead-letters, provider 429/5xx, open circuits, exhausted budget, truncated streams, strict mode, admin key rotation, ETag conflicts, scopes and profiling: [`docs/RUNBOOK.md`](docs/RUNBOOK.md). The alert rules shipped in [`deploy/prometheus/rules/gateway.yaml`](deploy/prometheus/rules/gateway.yaml) are documented there; SLOs are still proposed and not measured yet.
+Runbooks for Redis outage, usage-ledger lag/dead-letters, provider 429/5xx, open circuits, exhausted budget, truncated streams, strict mode, admin key rotation, ETag conflicts, scopes and profiling: [`docs/RUNBOOK.md`](docs/RUNBOOK.md). The alert rules shipped in [`deploy/prometheus/rules/portico.yaml`](deploy/prometheus/rules/portico.yaml) are documented there; SLOs are still proposed and not measured yet.
 
 ---
 
@@ -372,13 +372,13 @@ make vulncheck
 
 The contract suite runs against `httptest`-backed providers with no external network: response shape, SSE `[DONE]` and truncated-stream errors, the 400/404/413/429/502/503/504 mapping, unknown-model 404, tolerant unknown fields, validation and `Retry-After`. The integration suite is opt-in with `-tags=integration`; `REQUIRE_REDIS=1`/`REQUIRE_POSTGRES=1` turn an unreachable datastore into a failure instead of a skip (0 SKIPs in this round).
 
-CI runs tests with `-race`, measures module coverage with `-coverpkg=<module>/...`, enforces a **65 % floor**, runs golangci-lint v2, govulncheck and the Redis+Postgres integration job (`REQUIRE_REDIS=1`, `REQUIRE_POSTGRES=1`), validates deployment assets with `make deploy-validate`, checks `go.mod`/`go.sum` are tidy and builds the image. This round measured **67.8 %** (`go test ./... -race -coverpkg=github.com/Francisco-cor/LLM-API-Gateway/...`, 2026-12-01, `main` @ `e469ffb`, Go 1.26 in Docker). The pattern is module-qualified because a relative `./...` also instruments the standard library on current Go. Coverage is a floor, not a quality claim.
+CI runs tests with `-race`, measures module coverage with `-coverpkg=<module>/...`, enforces a **65 % floor**, runs golangci-lint v2, govulncheck and the Redis+Postgres integration job (`REQUIRE_REDIS=1`, `REQUIRE_POSTGRES=1`), validates deployment assets with `make deploy-validate`, checks `go.mod`/`go.sum` are tidy and builds the image. This round measured **67.8 %** (`go test ./... -race -coverpkg=github.com/Francisco-cor/portico/...`, 2026-12-01, `main` @ `e469ffb`, Go 1.26 in Docker). The pattern is module-qualified because a relative `./...` also instruments the standard library on current Go. Coverage is a floor, not a quality claim.
 
 ---
 
 ## Comparison (honest)
 
-| | This gateway `v1.3.0` | LiteLLM Proxy | Portkey / hosted gateways |
+| | Portico `v1.4.0` | LiteLLM Proxy | Portkey / hosted gateways |
 |---|---|---|---|
 | Language / deploy | Go single binary + Redis | Python; Postgres/Redis; container | Hosted/self-hosted hybrid |
 | OpenAI compatibility | Chat, embeddings, models, SSE, tools, `json_schema` passthrough | Broad, many endpoints | Broad |

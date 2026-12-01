@@ -1,6 +1,6 @@
 {
   "info": {
-    "name": "LLM API Gateway",
+    "name": "Portico",
     "description": "OpenAI-compatible collection for gateway :8080 and admin :8081 (pprof is opt-in under the admin listener, not :6060). Import to Postman. Set variables gateway_url=http://localhost:8080, admin_url=http://localhost:8081, admin_key.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },

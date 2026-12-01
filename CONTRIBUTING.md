@@ -14,11 +14,11 @@ No provider key is required to run the test suite: tests use `httptest` fakes. A
 ## Local setup
 
 ```bash
-git clone https://github.com/Francisco-cor/LLM-API-Gateway.git
-cd LLM-API-Gateway
+git clone https://github.com/Francisco-cor/portico.git
+cd portico
 cp .env.example .env            # fill at least one provider key; do not commit .env
 export OPENAI_API_KEY="sk-..."  # or ANTHROPIC_API_KEY / GEMINI_API_KEY
-go run ./cmd/gateway -config config.dev.yaml
+go run ./cmd/portico -config config.dev.yaml
 ```
 
 `config.dev.yaml` disables tenant auth and binds the admin API to loopback. Do not use it as a production profile.
@@ -26,7 +26,7 @@ go run ./cmd/gateway -config config.dev.yaml
 Useful commands:
 
 ```bash
-make build        # go build -o bin/gateway ./cmd/gateway
+make build        # go build -o bin/portico ./cmd/portico
 make run          # build + run with config.yaml
 make dev          # air if installed, else go run (config.yaml)
 make test         # go test ./... -count=1 -shuffle=on
@@ -37,7 +37,7 @@ make lint         # golangci-lint run ./...
 make lint-fix     # golangci-lint run --fix ./...
 make bench        # go test ./... -bench=. -benchmem
 make vulncheck    # govulncheck ./...
-make docker       # docker build -t llm-api-gateway .
+make docker       # docker build -t portico .
 make docker-run   # docker-compose up -d
 make clean
 ```
@@ -122,7 +122,7 @@ A new native adapter needs:
 
 1. `internal/provider/<name>.go` implementing `Provider` (`Name`, `Send`, `SendStream`, `Models`, `HealthCheck`) and, if applicable, `Embedder`.
 2. Translation functions in `internal/translate/` if the provider is not OpenAI-shaped.
-3. A factory case in `internal/provider` / `cmd/gateway:buildProviders` plus a `type` allowlist entry in `internal/config`.
+3. A factory case in `internal/provider` / `cmd/portico:buildProviders` plus a `type` allowlist entry in `internal/config`.
 4. Tests with `httptest`: success, upstream 429/5xx, malformed body, timeout, streaming, usage.
 5. A contract fixture that proves the OpenAI-shaped response and error mapping.
 6. Docs: `docs/PROVIDERS.md`, README provider table, and a note about unsupported OpenAI fields (for example `logprobs` or `seed`).

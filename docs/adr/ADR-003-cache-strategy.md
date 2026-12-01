@@ -9,7 +9,7 @@ Same prompt pays 2×. Need exact-hit cache with low overhead; semantic optional.
 - **Interface** `cache.Cache{Get,Set,Delete,Stats}` (`cache/cache.go`) with `memory` LRU (`container/list` + `map`) 1000 TTL 5m (`cache/memory.go`), `redis` backend (`cache/redis.go`) and a `semantic` wrapper (`cache/semantic.go`, cosine 0.97 default).
 - **Key** `BuildKey(req)` → `sha256(canonical JSON)` over response-shaping fields (`cache/key.go`), salted with the client identity by `BuildKeyForIdentity`. Embedding keys are separate (`cache/embedding_key.go`). See `BENCH.md` for the microbenchmark; no fixed nanosecond claim is made here.
 - **Policy:** only `200` non-streaming; `X-Cache:HIT/MISS` + `X-Gateway-Provider:cache`; respect `X-Cache-Skip:true` + `X-Cache-TTL:100ms`. The gateway does **not** read upstream `Cache-Control`; it only sets `Cache-Control: no-cache` on SSE responses.
-- **Wiring** `buildCache` (`cmd/gateway/main.go`): memory → Redis if the shared store is active → semantic wrapper if enabled. The backend is chosen when the cache is built; a Redis outage at runtime produces misses, not an automatic memory fallback.
+- **Wiring** `buildCache` (`cmd/portico/main.go`): memory → Redis if the shared store is active → semantic wrapper if enabled. The backend is chosen when the cache is built; a Redis outage at runtime produces misses, not an automatic memory fallback.
 - **Hot reload** `SetCache(cache, ttl)` on the chat/embeddings handlers.
 
 ## Alternatives
