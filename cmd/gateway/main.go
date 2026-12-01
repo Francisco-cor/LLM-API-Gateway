@@ -329,7 +329,8 @@ func main() {
 	hedgeCfg := struct {
 		Enabled bool
 		Delay   time.Duration
-	}{Enabled: cfg.Resilience.Hedge.Enabled, Delay: cfg.Resilience.Hedge.Delay}
+		Timeout time.Duration
+	}{Enabled: cfg.Resilience.Hedge.Enabled, Delay: cfg.Resilience.Hedge.Delay, Timeout: cfg.Resilience.Hedge.Timeout}
 
 	health := proxy.NewHealthHandler()
 	healthOptions := buildHealthOptions(cfg)
@@ -553,7 +554,8 @@ func main() {
 		newHedgeCfg := struct {
 			Enabled bool
 			Delay   time.Duration
-		}{Enabled: newCfg.Resilience.Hedge.Enabled, Delay: newCfg.Resilience.Hedge.Delay}
+			Timeout time.Duration
+		}{Enabled: newCfg.Resilience.Hedge.Enabled, Delay: newCfg.Resilience.Hedge.Delay, Timeout: newCfg.Resilience.Hedge.Timeout}
 		handlerOpts.SetRetryConfig(newRetryCfg)
 		handlerOpts.SetCircuitConfig(newCircuitCfg)
 		handlerOpts.SetHedgeConfig(newHedgeCfg)

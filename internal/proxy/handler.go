@@ -53,6 +53,11 @@ const (
 	// indistinguishable from a dead connection.
 	streamIdleTimeout = 120 * time.Second
 
+	// defaultHedgeTimeout bounds hedged dispatch when resilience.hedge.timeout
+	// is unset. It is deliberately a request-scale budget, not a retry-backoff
+	// derivative.
+	defaultHedgeTimeout = 60 * time.Second
+
 	// singleFlightBudget bounds a coalesced provider call after the leader's
 	// request context is detached. The call is shared by every waiter, so it
 	// cannot inherit any single caller's cancellation; it still needs its own
@@ -99,6 +104,8 @@ type Handler struct {
 type hedgeConfig struct {
 	Enabled bool
 	Delay   time.Duration
+	// Timeout bounds the whole hedged race. Zero means defaultHedgeTimeout.
+	Timeout time.Duration
 }
 
 // errHedgeUnavailable signals that hedging did not run (fewer than two healthy
@@ -214,7 +221,18 @@ func (h *Handler) SetHedge(enabled bool, delay time.Duration) {
 	if delay <= 0 {
 		delay = 300 * time.Millisecond
 	}
-	h.SetHedgeConfig(hedgeConfig{Enabled: enabled, Delay: delay})
+	h.SetHedgeConfig(hedgeConfig{Enabled: enabled, Delay: delay, Timeout: defaultHedgeTimeout})
+}
+
+// SetHedgeTimeout updates only the hedged-dispatch budget. A non-positive
+// value restores the built-in 60s default.
+func (h *Handler) SetHedgeTimeout(timeout time.Duration) {
+	if timeout <= 0 {
+		timeout = defaultHedgeTimeout
+	}
+	h.mu.Lock()
+	h.hedgeCfg.Timeout = timeout
+	h.mu.Unlock()
 }
 
 // SetTokenAware enables or disables the per-request token bucket during a
@@ -1485,7 +1503,6 @@ func (h *Handler) sendWithRetry(ctx context.Context, p provider.Provider, req pr
 func (h *Handler) dispatchHedge(ctx context.Context, req provider.ChatRequest, requestID, primaryName string, reqs capability.Requirements) (provider.ChatResponse, string, map[string]bool, error) {
 	fallbackChain := h.getFallbackChain()
 	hedgeCfg := h.getHedgeConfig()
-	retryCfg := h.getRetryConfig()
 	var candidates []provider.Provider
 	for _, name := range fallbackChain {
 		if name == primaryName {
@@ -1509,7 +1526,11 @@ func (h *Handler) dispatchHedge(ctx context.Context, req provider.ChatRequest, r
 	}
 	h.log.Info("hedge enabled, racing fallbacks", "request_id", requestID, "p1", candidates[0].Name(), "p2", candidates[1].Name())
 
-	ctx, cancel := context.WithTimeout(ctx, retryCfg.MaxDelay*2+5*time.Second)
+	hedgeTimeout := hedgeCfg.Timeout
+	if hedgeTimeout <= 0 {
+		hedgeTimeout = defaultHedgeTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, hedgeTimeout)
 	defer cancel()
 
 	type hedgeResult struct {

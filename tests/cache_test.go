@@ -109,6 +109,7 @@ func TestHandler_CacheHITMISS(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{},
 		nil, nil, nil, false, m, 5*time.Minute)
 

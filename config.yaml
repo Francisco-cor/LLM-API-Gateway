@@ -172,6 +172,7 @@ resilience:
   hedge:
     enabled: false
     delay: 300ms
+    timeout: 60s
 
 cache:
   enabled: false

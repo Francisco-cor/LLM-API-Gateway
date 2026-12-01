@@ -255,6 +255,7 @@ func TestHandler_FallbackTranslateErrorDoesNotMaskPrimaryOutage(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{})
 
 	cases := map[string]string{
@@ -485,6 +486,7 @@ func TestHandler_CacheTTLHeaderIsClamped(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{}, nil, nil, nil, false, c, time.Minute)
 	handler.SetCacheMaxTTL(2 * time.Minute)
 
@@ -515,6 +517,7 @@ func TestHandler_SingleflightCoalescesMisses(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{}, nil, nil, nil, false, c, time.Minute)
 
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"same"}]}`)
@@ -578,6 +581,7 @@ func TestHandler_HedgeDoesNotRetryAttemptedProviders(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{Enabled: true, Delay: 5 * time.Millisecond})
 
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
@@ -595,6 +599,68 @@ func TestHandler_HedgeDoesNotRetryAttemptedProviders(t *testing.T) {
 		t.Fatalf("providers called more than once (primary=%d loser=%d winner=%d): hedge loser was retried by fallback",
 			primary.calls.Load(), loser.calls.Load(), winner.calls.Load())
 	}
+}
+
+// The hedged race has its own request-scale budget. Deriving it from the retry
+// backoff (the old max_delay*2+5s) abandoned completions that were still
+// running normally and turned them into a 504.
+func TestHandler_HedgeTimeoutBudget(t *testing.T) {
+	const providerDelay = 6 * time.Second
+	primary := &countingProvider{
+		name:   "openai",
+		models: []string{"gpt-4o"},
+		err:    &provider.ProviderError{ProviderName: "openai", StatusCode: http.StatusInternalServerError, Message: "down", Retryable: true},
+	}
+	slow := func(name, model string) *countingProvider {
+		return &countingProvider{
+			name:   name,
+			models: []string{model},
+			delay:  providerDelay,
+			resp:   provider.ChatResponse{ID: name + "-slow", Model: model},
+		}
+	}
+	anthropic := slow("anthropic", "claude-sonnet-4-6")
+	gemini := slow("gemini", "gemini-pro")
+	registry := proxy.NewRegistryWithAliases(
+		[]provider.Provider{primary, anthropic, gemini},
+		map[string][]string{"gpt-4o": {"claude-sonnet-4-6", "gemini-pro"}},
+	)
+	newHandler := func(timeout time.Duration) *proxy.Handler {
+		return proxy.NewHandlerWithResilience(registry, []string{"openai", "anthropic", "gemini"}, discardLogger(),
+			resilience.RetryConfig{MaxAttempts: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+			resilience.DefaultCircuitConfig(),
+			struct {
+				Enabled bool
+				Delay   time.Duration
+				Timeout time.Duration
+			}{Enabled: true, Delay: time.Millisecond, Timeout: timeout})
+	}
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+
+	t.Run("budget below provider latency", func(t *testing.T) {
+		handler := newHandler(time.Second)
+		start := time.Now()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+		if w.Code != http.StatusGatewayTimeout {
+			t.Fatalf("status = %d, want 504: %s", w.Code, w.Body.String())
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("hedge timeout took %v, want about 1s", elapsed)
+		}
+	})
+
+	t.Run("budget above provider latency", func(t *testing.T) {
+		handler := newHandler(20 * time.Second)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("X-Gateway-Provider"); got != "anthropic" && got != "gemini" {
+			t.Fatalf("provider = %q, want a hedged fallback", got)
+		}
+	})
 }
 
 // getCountingCache exposes how many exact-cache lookups a request made. The
@@ -668,6 +734,7 @@ func TestHandler_SingleflightSurvivesLeaderCancel(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{}, nil, nil, nil, false, c, time.Minute)
 
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"same"}]}`)
@@ -768,6 +835,7 @@ func TestHandler_StreamPostChunkFailuresOpenCircuit(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{})
 
 	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`)
@@ -824,6 +892,7 @@ func TestHandler_CapabilityFallbackReleasesHalfOpenProbe(t *testing.T) {
 		struct {
 			Enabled bool
 			Delay   time.Duration
+			Timeout time.Duration
 		}{})
 
 	plain := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
