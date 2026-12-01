@@ -244,10 +244,67 @@ jobs:
         # stdlib fake; the gateway binary is the real data plane.
         run: ./tests/conformance/run.sh
 
+  deploy-validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Install validation tools
+        run: |
+          set -euo pipefail
+          helm_version=3.17.3
+          curl -fsSLo "$RUNNER_TEMP/helm.tar.gz" \
+            "https://get.helm.sh/helm-v${helm_version}-linux-amd64.tar.gz"
+          # Prove the tarball really decompresses before trusting it.
+          tar -tzf "$RUNNER_TEMP/helm.tar.gz" > /dev/null
+          tar -xzf "$RUNNER_TEMP/helm.tar.gz" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" /usr/local/bin/helm
+          helm version --short
+          go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          sudo apt-get install -y shellcheck
+      - name: Helm lint
+        run: helm lint --strict deploy/helm/llm-api-gateway
+      - name: Render chart and validate manifests
+        # PrometheusRule and ServiceMonitor CRDs are not installed here, hence
+        # -ignore-missing-schemas; the render still has to be strict YAML.
+        run: |
+          set -euo pipefail
+          helm template gw deploy/helm/llm-api-gateway \
+            --set serviceMonitor.enabled=true \
+            --set prometheusRule.enabled=true > "$RUNNER_TEMP/render.yaml"
+          kubeconform -strict -ignore-missing-schemas -summary "$RUNNER_TEMP/render.yaml"
+          kubeconform -strict -ignore-missing-schemas -summary deploy/k8s/*.yaml
+      - name: Prometheus rules parse
+        run: |
+          docker run --rm -v "$PWD/deploy/prometheus:/p:ro" \
+            --entrypoint promtool prom/prometheus:v3.5.0 \
+            check rules /p/rules/gateway.yaml
+      - name: Chart rules match the canonical copy
+        run: cmp deploy/prometheus/rules/gateway.yaml deploy/helm/llm-api-gateway/files/rules/gateway.yaml
+      - name: Compose config renders on a clean clone
+        run: |
+          docker compose config -q
+          docker compose --profile prod config -q
+      - name: Lint workflows and shell scripts
+        run: |
+          actionlint .github/workflows/*.yaml
+          # tests/ is out of scope for this change; its pre-existing info-level
+          # notes (SC2015) must not block a deploy gate. Warnings still fail.
+          shellcheck --severity=warning tests/conformance/run.sh
+
   docker:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    needs: [test, lint, openapi, vulncheck, integration, conformance]
+    needs: [test, lint, openapi, vulncheck, integration, conformance, deploy-validate]
     permissions:
       contents: read
     steps:
